@@ -15,13 +15,13 @@ import {
   isValidP2pCertHash,
   parseIceServers,
   sanitizeP2pEndpoints,
-} from '../dist/protocol/index.js';
-import { RelayServer } from '../dist/relay-server.js';
+} from '../src/protocol/index.js';
+import { RelayServer } from '../src/relay-server.js';
 import {
   StunServer,
   buildStunBindingResponse,
   parseStunBindingRequest,
-} from '../dist/server/stun-server.js';
+} from '../src/server/stun-server.js';
 import { nextJson, openWebSocket, postJson, relayConfig } from './helpers.js';
 
 function relayTempDir(t) {

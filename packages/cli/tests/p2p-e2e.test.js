@@ -13,9 +13,9 @@ import {
   encodeP2pStreamJson,
 } from 'herdr-remote-relay/protocol';
 import { RelayServer } from 'herdr-remote-relay';
-import { HostConnector } from '../dist/connector/host-connector.js';
-import { generateWebTransportCert } from '../dist/connector/p2p-cert.js';
-import { parseCustomDirectUrls } from '../dist/connector/p2p-discovery.js';
+import { HostConnector } from '../src/connector/host-connector.js';
+import { generateWebTransportCert } from '../src/connector/p2p-cert.js';
+import { parseCustomDirectUrls } from '../src/connector/p2p-discovery.js';
 import { nextJson, openWebSocket, postJson, relayConfig } from '../../relay/tests/helpers.js';
 import { isolateState, tempDir } from './helpers.js';
 
