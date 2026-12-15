@@ -16,8 +16,8 @@ export interface RelayHostReadyMessage {
   clientCount: number;
   /** What this relay does for hosts; older relays leave it out. */
   capabilities?: string[];
-  /** Default STUN servers configured on this relay for host endpoint discovery. */
-  iceServers?: P2p.IceServerConfig[];
+  /** P2P WebRTC / STUN / AutoNAT configuration advertised by the relay. */
+  p2p?: P2p.HostReadyP2pConfig;
 }
 
 /** How many browsers watch; the host stops its telemetry at zero. */
@@ -33,16 +33,8 @@ export interface RelaySessionStartMessage extends StreamAddressed {
   role: ClientRole;
   /** Present when the host negotiated v2 frames and an index was free. */
   streamIndex?: number;
-  /** When true, buffer initial PTY output while direct WebTransport races to connect. */
-  p2pPending?: boolean;
-  /** Unique id binding direct WebTransport auth and cutover for this session. */
-  p2pSessionId?: string;
-  /** Single-use secret token the browser presents inside `p2p_hello`. */
-  p2pToken?: string;
-  /** Browser's public IP as seen by the relay, for best-effort NAT pinhole packets. */
-  clientIp?: string;
-  /** STUN servers to use for host external endpoint discovery. */
-  iceServers?: P2p.IceServerConfig[];
+  /** Background WebRTC P2P negotiation parameters (WSS-first, never blocks PTY output). */
+  p2p?: P2p.HostP2pSessionParams;
 }
 
 export interface RelaySessionStopMessage extends StreamAddressed {
@@ -142,6 +134,5 @@ export type RelayToHostMessage =
   | Fs.RelayFsRenameRequestMessage
   | Fs.RelayFsDeleteRequestMessage
   | Clipboard.RelayClipboardReadReplyMessage
-  | P2p.RelayP2pPrepareMessage
-  | P2p.RelayP2pTransportMessage
+  | P2p.RelayP2pToHostMessage
   | RelayErrorMessage;

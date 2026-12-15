@@ -164,14 +164,9 @@ async function bundleCli(out) {
     outdir: path.join(out, 'dist'),
     splitting: true,
     chunkNames: 'chunks/[hash]',
-    // node-pty and @fails-components/webtransport carry native binaries and stay
-    // installed dependencies. Ink loads React devtools only under DEV=true.
-    external: [
-      'node-pty',
-      '@fails-components/webtransport',
-      '@fails-components/webtransport-transport-http3-quiche',
-      'react-devtools-core',
-    ],
+    // node-pty carries native binaries and stays an installed dependency.
+    // Ink loads React devtools only under DEV=true.
+    external: ['node-pty', 'react-devtools-core'],
   });
   // font-subset.ts looks for the wasm beside the bundle before asking harfbuzzjs.
   copy(
@@ -200,9 +195,6 @@ async function bundleCli(out) {
     dependencies: {
       'herdr-remote-relay': source.version,
       'node-pty': source.dependencies['node-pty'],
-      '@fails-components/webtransport': source.dependencies['@fails-components/webtransport'],
-      '@fails-components/webtransport-transport-http3-quiche':
-        source.dependencies['@fails-components/webtransport-transport-http3-quiche'],
     },
     bundleDependencies: ['herdr-remote-relay'],
     scripts: { postinstall: 'node dist/postinstall.js' },

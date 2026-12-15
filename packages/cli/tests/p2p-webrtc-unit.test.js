@@ -1,0 +1,720 @@
+import assert from 'node:assert/strict';
+import { test } from 'vitest';
+import {
+  P2P_DC_BUFFERED_HIGH_BYTES,
+  P2P_DC_BUFFERED_LOW_BYTES,
+  P2P_DC_CHUNK_BYTES,
+  P2pFrameDecoder,
+  encodeP2pBinary,
+} from 'herdr-remote-relay/protocol';
+import { AutoNatProbeManager } from '../src/connector/p2p-autonat.js';
+import { P2pDataChannelBridge } from '../src/connector/p2p-datachannel.js';
+import { DirectEndpointHost } from '../src/connector/p2p-endpoint-host.js';
+import { resolveDirectPortRange } from '../src/connector/p2p-loader.js';
+import { P2pPeers } from '../src/connector/p2p-peers.js';
+import { WebRtcHostSession } from '../src/connector/p2p-webrtc.js';
+
+function createFakeWerift() {
+  const instances = [];
+  class FakePeerConnection {
+    constructor(config) {
+      this.config = config;
+      this.addedRemoteCandidates = [];
+      this.iceGatheringState = 'new';
+      this.iceConnectionState = 'new';
+      this.connectionState = 'new';
+      this.localDescription = null;
+      this.closed = false;
+      instances.push(this);
+    }
+
+    async setRemoteDescription(desc) {
+      this.remoteDescription = desc;
+    }
+
+    async createAnswer() {
+      return { type: 'answer', sdp: 'v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n' };
+    }
+
+    async setLocalDescription(desc) {
+      this.localDescription = desc;
+    }
+
+    async addIceCandidate(candidate) {
+      this.addedRemoteCandidates.push(candidate);
+    }
+
+    async getStats() {
+      return new Map();
+    }
+
+    async close() {
+      this.closed = true;
+    }
+  }
+  return { werift: { RTCPeerConnection: FakePeerConnection }, instances };
+}
+
+function makeHostContext(overrides = {}) {
+  return {
+    natType: 'port_restricted',
+    ipv6Status: 'none',
+    upnpMapped: { udp: false, tcp: false },
+    upnpAvailable: undefined,
+    iceTcpEnabled: true,
+    probedStunUrls: [],
+    blockedInterfaceIps: new Set(['172.17.0.1']),
+    portMapper: null,
+    allowLoopbackForTest: false,
+    ...overrides,
+  };
+}
+
+test('symmetric NAT browser port prediction withholds remote end_of_candidates until predicted candidates are added', async () => {
+  const { werift, instances } = createFakeWerift();
+  const localSignals = [];
+  const detectedNats = [];
+
+  const session = new WebRtcHostSession(
+    werift,
+    {
+      sessionId: 'p2p_sym_browser_1',
+      attemptId: 'att_1',
+      token: 'tok_0123456789abcdef',
+      iceServers: [{ urls: 'stun:relay.example.com:3478' }],
+      strategy: 'predict_browser_ports',
+    },
+    makeHostContext(),
+    {
+      onLocalSignal: (sig) => localSignals.push(sig),
+      onChannelOpen: () => {},
+      onFrame: () => {},
+      onFailure: () => {},
+      onBrowserNatDetected: (natType, stride) => detectedNats.push({ natType, stride }),
+    },
+  );
+  session.start();
+  assert.equal(instances.length, 1);
+  const pc = instances[0];
+
+  // Verify werift config disables default Google STUN, enables Trickle + ICE-TCP, and blocks Clash/Docker pairs.
+  assert.equal(pc.config.iceUseDefaultStunServer, false);
+  assert.equal(pc.config.iceGatheringCompletion, 'standard');
+  assert.equal(pc.config.iceUseTcp, true);
+  assert.equal(pc.config.iceTcpPassive, true);
+  assert.equal(pc.config.iceAdditionalHostAddresses, undefined);
+  assert.equal(
+    pc.config.iceFilterCandidatePair({
+      localCandidate: { host: '198.18.0.1' },
+      remoteCandidate: { host: '203.0.113.10' },
+    }),
+    false,
+  );
+  assert.equal(
+    pc.config.iceFilterCandidatePair({
+      localCandidate: { host: '172.17.0.1' },
+      remoteCandidate: { host: '203.0.113.10' },
+    }),
+    false,
+  );
+  assert.equal(
+    pc.config.iceFilterCandidatePair({
+      localCandidate: { host: '192.168.1.10' },
+      remoteCandidate: { host: '203.0.113.10' },
+    }),
+    true,
+  );
+
+  session.handleRemoteSignal({ kind: 'offer', sdp: 'v=0\r\n' });
+  // Clash Fake-IP remote candidate must be dropped before reaching werift.
+  session.handleRemoteSignal({
+    kind: 'candidate',
+    candidate: 'candidate:fake 1 udp 1686052607 198.18.0.5 41000 typ srflx raddr 0.0.0.0 rport 0',
+    sdpMid: '0',
+    sdpMLineIndex: 0,
+  });
+  // Two browser srflx candidates from distinct STUN servers with stride +2.
+  session.handleRemoteSignal({
+    kind: 'candidate',
+    candidate: 'candidate:s1 1 udp 1686052607 203.0.113.10 40000 typ srflx raddr 0.0.0.0 rport 0',
+    sdpMid: '0',
+    sdpMLineIndex: 0,
+  });
+  session.handleRemoteSignal({
+    kind: 'candidate',
+    candidate: 'candidate:s2 1 udp 1686052607 203.0.113.10 40002 typ srflx raddr 0.0.0.0 rport 0',
+    sdpMid: '0',
+    sdpMLineIndex: 0,
+  });
+  session.handleRemoteSignal({ kind: 'end_of_candidates' });
+
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.deepEqual(detectedNats, [{ natType: 'symmetric_sequential', stride: 2 }]);
+  const nullIndex = pc.addedRemoteCandidates.indexOf(null);
+  assert.ok(nullIndex > 2, 'end_of_candidates null must arrive AFTER predicted candidates');
+  assert.equal(
+    pc.addedRemoteCandidates.length - 1,
+    nullIndex,
+    'no candidates may be added after end_of_candidates null',
+  );
+
+  const beforeNull = pc.addedRemoteCandidates.slice(0, nullIndex).map((c) => c.candidate);
+  assert.equal(
+    beforeNull.some((line) => line.includes('198.18.0.5')),
+    false,
+  );
+  assert.ok(beforeNull.some((line) => line.includes('203.0.113.10 40004 typ srflx')));
+  assert.ok(beforeNull.some((line) => line.includes('203.0.113.10 40006 typ srflx')));
+
+  session.close();
+});
+
+test('host symmetric_sequential strategy trickles predicted local srflx ports to browser', async () => {
+  const { werift, instances } = createFakeWerift();
+  const localSignals = [];
+
+  const session = new WebRtcHostSession(
+    werift,
+    {
+      sessionId: 'p2p_sym_host_1',
+      attemptId: 'att_2',
+      token: 'tok_0123456789abcdef',
+      iceServers: [],
+      strategy: 'predict_host_ports',
+    },
+    makeHostContext({ natType: 'symmetric_sequential', portStride: 3 }),
+    {
+      onLocalSignal: (sig) => localSignals.push(sig),
+      onChannelOpen: () => {},
+      onFrame: () => {},
+      onFailure: () => {},
+    },
+  );
+  session.start();
+  const pc = instances[0];
+
+  // Blocked local candidates (Clash Fake-IP + Docker) are suppressed from outbound signaling.
+  pc.onicecandidate({
+    candidate: {
+      candidate: 'candidate:blk 1 udp 2122260223 198.18.0.0 41234 typ host',
+      sdpMid: '0',
+      sdpMLineIndex: 0,
+    },
+  });
+  pc.onicecandidate({
+    candidate: {
+      candidate: 'candidate:doc 1 udp 2122260223 172.17.0.1 41235 typ host',
+      sdpMid: '0',
+      sdpMLineIndex: 0,
+    },
+  });
+  // Local srflx candidate triggers 10 predicted srflx candidates at stride +3.
+  pc.onicecandidate({
+    candidate: {
+      candidate:
+        'candidate:loc 1 udp 1686052607 198.51.100.5 50000 typ srflx raddr 192.168.1.10 rport 50000',
+      sdpMid: '0',
+      sdpMLineIndex: 0,
+    },
+  });
+
+  const cands = localSignals.filter((s) => s.kind === 'candidate').map((s) => s.candidate);
+  assert.equal(
+    cands.some((c) => c.includes('198.18.0.0') || c.includes('172.17.0.1')),
+    false,
+  );
+  assert.ok(cands.some((c) => c.includes('198.51.100.5 50000 typ srflx')));
+  assert.ok(cands.some((c) => c.includes('198.51.100.5 50003 typ srflx')));
+  assert.ok(cands.some((c) => c.includes('198.51.100.5 50030 typ srflx')));
+  assert.equal(cands.length, 11);
+
+  session.close();
+});
+
+test('UPnP mapped candidates are trickled for bound UDP and TCP passive ports without iceAdditionalHostAddresses', async () => {
+  const { werift, instances } = createFakeWerift();
+  const localSignals = [];
+  const mappedCalls = [];
+  const unmappedCalls = [];
+
+  const fakeMapper = {
+    async mapPort(req) {
+      mappedCalls.push(req);
+      return {
+        protocol: req.protocol,
+        externalIp: '203.0.113.55',
+        externalPort: req.internalPort,
+        internalPort: req.internalPort,
+        leaseDurationSec: 3_600,
+        method: 'upnp',
+      };
+    },
+    async unmapPort(protocol, internalPort) {
+      unmappedCalls.push({ protocol, internalPort });
+    },
+  };
+
+  const session = new WebRtcHostSession(
+    werift,
+    {
+      sessionId: 'p2p_upnp_1',
+      attemptId: 'att_3',
+      token: 'tok_0123456789abcdef',
+      iceServers: [],
+      strategy: 'standard',
+    },
+    makeHostContext({ portMapper: fakeMapper, upnpAvailable: true }),
+    {
+      onLocalSignal: (sig) => localSignals.push(sig),
+      onChannelOpen: () => {},
+      onFrame: () => {},
+      onFailure: () => {},
+    },
+    { upnpMapTimeoutMs: 500 },
+  );
+  session.start();
+  const pc = instances[0];
+  assert.equal(pc.config.iceAdditionalHostAddresses, undefined);
+
+  pc.onicecandidate({
+    candidate: {
+      candidate: 'candidate:h1 1 udp 2122260223 192.168.1.10 45001 typ host',
+      sdpMid: '0',
+      sdpMLineIndex: 0,
+    },
+  });
+  pc.onicecandidate({
+    candidate: {
+      candidate: 'candidate:h2 1 tcp 1772093439 192.168.1.10 45002 typ host tcptype passive',
+      sdpMid: '0',
+      sdpMLineIndex: 0,
+    },
+  });
+  // Active TCP host candidates (port 9) must NOT be mapped via UPnP.
+  pc.onicecandidate({
+    candidate: {
+      candidate: 'candidate:h3 1 tcp 1776287743 192.168.1.10 9 typ host tcptype active',
+      sdpMid: '0',
+      sdpMLineIndex: 0,
+    },
+  });
+  pc.onicecandidate({ candidate: null });
+
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(mappedCalls.length, 2);
+  const endIdx = localSignals.findIndex((s) => s.kind === 'end_of_candidates');
+  assert.ok(endIdx >= 5, 'end_of_candidates must wait for UPnP candidates to trickle first');
+
+  const beforeEnd = localSignals
+    .slice(0, endIdx)
+    .filter((s) => s.kind === 'candidate')
+    .map((s) => s.candidate);
+  assert.ok(
+    beforeEnd.some(
+      (c) =>
+        c.includes('1 udp ') &&
+        c.includes('203.0.113.55 45001 typ srflx raddr 192.168.1.10 rport 45001'),
+    ),
+  );
+  assert.ok(
+    beforeEnd.some(
+      (c) =>
+        c.includes('1 tcp ') &&
+        c.includes('203.0.113.55 45002 typ srflx raddr 192.168.1.10 rport 45002 tcptype passive'),
+    ),
+  );
+
+  session.close();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(unmappedCalls.length, 2);
+});
+
+test('DirectEndpointHost handles offline backoff retry, AutoNAT probe results, and interface-change rescans', async (t) => {
+  const published = [];
+  let stunCalls = 0;
+  let ifaceSet = {
+    lan: [{ address: '192.168.1.10', interfaceName: 'eth0', family: 'IPv4', scope: 'lan' }],
+    vpn: [],
+    ipv6: [{ address: '2001:db8::1', interfaceName: 'eth0', family: 'IPv6', scope: 'ipv6' }],
+    publicIpv4: [],
+  };
+
+  const fakeMapper = {
+    async mapPort(req) {
+      return {
+        protocol: req.protocol,
+        externalIp: '198.51.100.77',
+        externalPort: req.internalPort,
+        internalPort: req.internalPort,
+        leaseDurationSec: 3_600,
+        method: 'upnp',
+      };
+    },
+    async unmapPort() {},
+    async close() {},
+  };
+
+  const fakeResponder = {
+    handleUdpPacket: () => null,
+    setNonce: () => {},
+    udpAddress: () => ({ address: '0.0.0.0', port: 51001, family: 'IPv4' }),
+    tcpAddress: () => ({ address: '0.0.0.0', port: 51002, family: 'IPv4' }),
+    close: async () => {},
+  };
+
+  const host = new DirectEndpointHost({
+    enabled: true,
+    portMapper: fakeMapper,
+    collectInterfaces: () => ifaceSet,
+    getRawInterfaces: () => ({}),
+    probeStun: async () => {
+      stunCalls += 1;
+      if (stunCalls === 1) return [];
+      return [
+        {
+          url: 'stun:relay.example.com:3478',
+          host: 'relay.example.com',
+          ip: '203.0.113.1',
+          port: 3478,
+          rttMs: 12,
+          mappedAddress: { ip: '198.51.100.77', port: 44000 },
+        },
+      ];
+    },
+    classifyNat: async () => ({
+      natType: 'port_restricted',
+      mappedIp: '198.51.100.77',
+      mappedPort: 44000,
+      samples: [],
+      filtering: 'port_restricted',
+      mapping: 'endpoint_independent',
+    }),
+    probeIpv6: async () => ({ status: 'firewalled' }),
+    createResponder: async () => fakeResponder,
+    backoffDelaysMs: [40],
+    rescanIntervalMs: 50,
+    onPublishStatus: (status) => published.push(status),
+    log: () => {},
+  });
+  t.onTestFinished(() => host.stop());
+
+  await host.onRelayReady({
+    enabled: true,
+    stunHost: 'relay.example.com',
+    stunPort: 3478,
+    stunAltPort: 3479,
+    iceServers: [],
+    companionStunServers: [],
+    probeNonce: 'nonce-abc-123',
+  });
+
+  // First attempt was offline -> published udp_blocked with probeCandidates.
+  assert.equal(published[0].natType, 'udp_blocked');
+  assert.ok(published[0].probeCandidates?.length >= 2);
+
+  // Wait for backoff retry to succeed -> publishes port_restricted.
+  await new Promise((r) => setTimeout(r, 90));
+  assert.ok(published.some((s) => s.natType === 'port_restricted'));
+
+  // Relay returns AutoNAT v2 dial-back result: IPv6 reachable, UPnP UDP unreachable (double NAT).
+  host.handleProbeResult([
+    { ip: '2001:db8::1', port: 51001, proto: 'udp', reachable: true },
+    { ip: '198.51.100.77', port: 51001, proto: 'udp', reachable: false },
+    { ip: '198.51.100.77', port: 51002, proto: 'tcp', reachable: false },
+  ]);
+  const afterProbe = published[published.length - 1];
+  assert.equal(afterProbe.ipv6Status, 'open');
+  assert.deepEqual(afterProbe.upnpMapped, { udp: false, tcp: false });
+  assert.equal(afterProbe.probeCandidates, undefined);
+
+  // Interface change triggers automatic rescan.
+  const callsBeforeChange = stunCalls;
+  ifaceSet = {
+    ...ifaceSet,
+    lan: [{ address: '192.168.2.20', interfaceName: 'wlan0', family: 'IPv4', scope: 'lan' }],
+  };
+  await new Promise((r) => setTimeout(r, 90));
+  assert.ok(stunCalls > callsBeforeChange, 'interface change should trigger NAT re-discovery');
+});
+
+test('resolveDirectPortRange enforces min !== max and P2pDataChannelBridge pauses & drains on bufferedAmountLow', () => {
+  assert.equal(resolveDirectPortRange(undefined, {}), undefined);
+  assert.deepEqual(resolveDirectPortRange(48_787, {}), [48_787, 48_850]);
+  assert.deepEqual(resolveDirectPortRange(65_535, {}), [65_534, 65_535]);
+  assert.deepEqual(
+    resolveDirectPortRange(undefined, { HERDR_REMOTE_DIRECT_PORT: '50000' }),
+    [50_000, 50_063],
+  );
+
+  const sentChunks = [];
+  const fakeDc = {
+    readyState: 'open',
+    bufferedAmount: 0,
+    bufferedAmountLowThreshold: 0,
+    send(buf) {
+      sentChunks.push(Buffer.from(buf));
+      this.bufferedAmount += buf.byteLength;
+    },
+    close() {
+      this.readyState = 'closed';
+    },
+  };
+
+  const bridge = new P2pDataChannelBridge({
+    onOpen: () => {},
+    onFrame: () => {},
+    onClose: () => {},
+  });
+  bridge.attach(fakeDc);
+  assert.equal(fakeDc.bufferedAmountLowThreshold, P2P_DC_BUFFERED_LOW_BYTES);
+
+  // Send 1 MiB binary payload (> P2P_DC_BUFFERED_HIGH_BYTES = 512 KiB) -> pauses cleanly and drains on low event.
+  const payload = Buffer.alloc(1024 * 1024, 0x5a);
+  assert.equal(bridge.sendFrame(encodeP2pBinary(payload)), true);
+  assert.ok(fakeDc.bufferedAmount >= P2P_DC_BUFFERED_HIGH_BYTES);
+  assert.ok(sentChunks.every((chunk) => chunk.byteLength <= P2P_DC_CHUNK_BYTES));
+  const pausedChunkCount = sentChunks.length;
+  assert.ok(bridge.getBufferedAmount() > fakeDc.bufferedAmount);
+
+  // Simulate SCTP draining below low watermark twice until all chunks flush.
+  while (bridge.getBufferedAmount() > 0) {
+    fakeDc.bufferedAmount = 0;
+    fakeDc.onbufferedamountlow?.();
+  }
+  assert.ok(sentChunks.length > pausedChunkCount);
+
+  const decoder = new P2pFrameDecoder();
+  const decoded = [];
+  for (const chunk of sentChunks) decoded.push(...decoder.push(chunk));
+  assert.equal(decoded.length, 1);
+  assert.equal(decoded[0].kind, 'binary');
+  assert.deepEqual(Buffer.from(decoded[0].data), payload);
+  bridge.close();
+});
+
+test('AutoNatProbeManager cleans up responders and UPnP leases when stale mid-prepare', async () => {
+  const lanInterfaces = {
+    lan: [{ address: '192.168.1.10', interfaceName: 'eth0', family: 'IPv4', scope: 'lan' }],
+    vpn: [],
+    ipv6: [{ address: '2001:db8::1', interfaceName: 'eth0', family: 'IPv6', scope: 'ipv6' }],
+    publicIpv4: [],
+  };
+
+  // Case 1: becomes stale while awaiting PortMapper.mapPort for UDP & TCP.
+  let staleAfterMap = false;
+  let v4Closed1 = false;
+  const unmapped1 = [];
+  const manager1 = new AutoNatProbeManager({
+    allowLoopback: false,
+    createResponder: async () => ({
+      handleUdpPacket: () => null,
+      setNonce: () => {},
+      udpAddress: () => ({ address: '0.0.0.0', port: 52001, family: 'IPv4' }),
+      tcpAddress: () => ({ address: '0.0.0.0', port: 52002, family: 'IPv4' }),
+      close: async () => {
+        v4Closed1 = true;
+      },
+    }),
+    log: () => {},
+  });
+  const mapper1 = {
+    async mapPort(req) {
+      staleAfterMap = true;
+      return {
+        protocol: req.protocol,
+        externalIp: '198.51.100.88',
+        externalPort: req.internalPort,
+        internalPort: req.internalPort,
+        leaseDurationSec: 3_600,
+        method: 'upnp',
+      };
+    },
+    async unmapPort(protocol, internalPort) {
+      unmapped1.push({ protocol, internalPort });
+    },
+  };
+  const res1 = await manager1.prepare({
+    nonce: 'nonce-stale-map',
+    interfaces: lanInterfaces,
+    ipv6Status: 'open',
+    portMapper: mapper1,
+    isStale: () => staleAfterMap,
+  });
+  assert.deepEqual(res1, { candidates: [] });
+  assert.equal(v4Closed1, true);
+  assert.deepEqual(
+    unmapped1.sort((a, b) => a.protocol.localeCompare(b.protocol)),
+    [
+      { protocol: 'tcp', internalPort: 52002 },
+      { protocol: 'udp', internalPort: 52001 },
+    ],
+  );
+
+  // Case 2: becomes stale while awaiting v6Responder bind -> closes v4 + v6 and unmaps UPnP.
+  let staleAfterV6 = false;
+  let v4Closed2 = false;
+  let v6Closed2 = false;
+  let responderCalls = 0;
+  const unmapped2 = [];
+  const manager2 = new AutoNatProbeManager({
+    allowLoopback: false,
+    createResponder: async () => {
+      responderCalls += 1;
+      if (responderCalls === 1) {
+        return {
+          handleUdpPacket: () => null,
+          setNonce: () => {},
+          udpAddress: () => ({ address: '0.0.0.0', port: 53001, family: 'IPv4' }),
+          tcpAddress: () => ({ address: '0.0.0.0', port: 53002, family: 'IPv4' }),
+          close: async () => {
+            v4Closed2 = true;
+          },
+        };
+      }
+      staleAfterV6 = true;
+      return {
+        handleUdpPacket: () => null,
+        setNonce: () => {},
+        udpAddress: () => ({ address: '::', port: 53003, family: 'IPv6' }),
+        tcpAddress: () => null,
+        close: async () => {
+          v6Closed2 = true;
+        },
+      };
+    },
+    log: () => {},
+  });
+  const mapper2 = {
+    async mapPort(req) {
+      return {
+        protocol: req.protocol,
+        externalIp: '198.51.100.89',
+        externalPort: req.internalPort,
+        internalPort: req.internalPort,
+        leaseDurationSec: 3_600,
+        method: 'upnp',
+      };
+    },
+    async unmapPort(protocol, internalPort) {
+      unmapped2.push({ protocol, internalPort });
+    },
+  };
+  const res2 = await manager2.prepare({
+    nonce: 'nonce-stale-v6',
+    interfaces: lanInterfaces,
+    ipv6Status: 'open',
+    portMapper: mapper2,
+    isStale: () => staleAfterV6,
+  });
+  assert.deepEqual(res2, { candidates: [] });
+  assert.equal(v4Closed2, true);
+  assert.equal(v6Closed2, true);
+  assert.deepEqual(
+    unmapped2.sort((a, b) => a.protocol.localeCompare(b.protocol)),
+    [
+      { protocol: 'tcp', internalPort: 53002 },
+      { protocol: 'udp', internalPort: 53001 },
+    ],
+  );
+});
+
+test('DirectEndpointHost and P2pPeers handle discovery and weriftLoader rejections without unhandled rejections', async (t) => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  t.onTestFinished(() => process.off('unhandledRejection', onUnhandled));
+
+  // 1. DirectEndpointHost catches bind/discovery rejections, publishes degraded status, and retries.
+  const published = [];
+  let classifyCalls = 0;
+  const host = new DirectEndpointHost({
+    enabled: true,
+    portMapper: null,
+    collectInterfaces: () => ({
+      lan: [{ address: '192.168.1.10', interfaceName: 'eth0', family: 'IPv4', scope: 'lan' }],
+      vpn: [],
+      ipv6: [],
+      publicIpv4: [],
+    }),
+    getRawInterfaces: () => ({}),
+    probeStun: async () => [
+      {
+        url: 'stun:relay.example.com:3478',
+        host: 'relay.example.com',
+        ip: '203.0.113.1',
+        port: 3478,
+        rttMs: 10,
+        mappedAddress: { ip: '198.51.100.77', port: 44000 },
+      },
+    ],
+    classifyNat: async () => {
+      classifyCalls += 1;
+      if (classifyCalls === 1) throw new Error('EACCES: udp socket bind denied');
+      return {
+        natType: 'full_cone',
+        mappedIp: '198.51.100.77',
+        mappedPort: 44000,
+        samples: [],
+        filtering: 'open',
+        mapping: 'endpoint_independent',
+      };
+    },
+    backoffDelaysMs: [30],
+    rescanIntervalMs: 5_000,
+    onPublishStatus: (status) => published.push(status),
+    log: () => {},
+  });
+  t.onTestFinished(() => host.stop());
+
+  await host.onRelayReady({
+    enabled: true,
+    stunHost: 'relay.example.com',
+    stunPort: 3478,
+    iceServers: [],
+    companionStunServers: [],
+  });
+  assert.ok(published.length >= 1);
+  assert.equal(published[0].ready, true);
+  assert.equal(published[0].natType, 'unknown');
+
+  await new Promise((r) => setTimeout(r, 70));
+  assert.ok(published.some((s) => s.natType === 'full_cone'));
+
+  // 2. P2pPeers catches rejecting weriftLoader and emits host_unavailable fallback report.
+  const sentJson = [];
+  const peers = new P2pPeers(
+    {
+      sendRelayJson: (payload) => sentJson.push(payload),
+      sendRelayFrame: () => {},
+      onClientBinary: () => {},
+      onClientJson: () => {},
+    },
+    {
+      enabled: true,
+      disableDiscovery: true,
+      weriftLoader: async () => {
+        throw new Error('werift import failed');
+      },
+    },
+  );
+  t.onTestFinished(() => peers.stopAll());
+
+  peers.initSession('stream_err_1', {
+    p2p: {
+      sessionId: 'p2p_load_fail_1',
+      attemptId: 'att_1',
+      token: 'tok_0123456789abcdef',
+      iceServers: [],
+      strategy: 'standard',
+    },
+  });
+  await new Promise((r) => setTimeout(r, 30));
+
+  const report = sentJson.find((m) => m.type === 'p2p_report');
+  assert.ok(report, 'expected host_unavailable p2p_report after weriftLoader rejection');
+  assert.equal(report.mode, 'relay');
+  assert.equal(report.fallbackReason, 'host_unavailable');
+  assert.equal(unhandled.length, 0);
+});

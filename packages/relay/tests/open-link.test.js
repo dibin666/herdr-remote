@@ -67,7 +67,7 @@ test('a link the host opens reaches only the window whose stream clicked it', as
   assert.deepEqual((await hostReady).value.capabilities, [
     'open_link',
     'clipboard_forward',
-    'p2p_webtransport',
+    'p2p_webrtc',
   ]);
 
   const a = await openWindow(relay, hostWs, 'browser-a');

@@ -35,7 +35,6 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import net from 'node:net';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 
 const [cli, relayBin] = process.argv.slice(2);
 const require = createRequire(path.join(cli, 'package.json'));
@@ -58,16 +57,6 @@ const output = await new Promise((resolve, reject) => {
   setTimeout(() => reject(new Error('node-pty did not exit')), 10_000);
 });
 assert.match(output, /pty-ok/);
-
-// Native WebTransport QUIC server dependency loads from the installed package.
-const wtCandidates = [
-  path.join(cli, 'node_modules', '@fails-components', 'webtransport', 'lib', 'index.node.js'),
-  path.resolve(cli, '..', '@fails-components', 'webtransport', 'lib', 'index.node.js'),
-];
-const wtEntry = wtCandidates.find((candidate) => fs.existsSync(candidate));
-assert.ok(wtEntry, `expected @fails-components/webtransport under ${cli}`);
-const wt = await import(pathToFileURL(wtEntry).href);
-assert.equal(typeof wt.Http3Server, 'function', 'Http3Server exported');
 
 new WebAssembly.Module(fs.readFileSync(path.join(cli, 'dist', 'harfbuzz-subset.wasm')));
 

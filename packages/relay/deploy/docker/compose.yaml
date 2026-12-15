@@ -8,8 +8,9 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:8787:8787"
-      # Optional: expose UDP 3478 + set RELAY_STUN_PORT=3478 to enable built-in STUN.
-      # - "3478:3478/udp"
+      # Optional: expose UDP 3478-3479 + set RELAY_STUN_PORT=3478 to enable built-in
+      # dual-port RFC 5780 STUN (RELAY_STUN_ALT_PORT defaults to stunPort + 1 = 3479).
+      # - "3478-3479:3478-3479/udp"
     environment:
       RELAY_BIND: 0.0.0.0
       RELAY_PORT: "8787"
@@ -19,6 +20,10 @@ services:
       RELAY_TRUST_PROXY: "1"
       RELAY_AUTH_STATE_FILE: /data/relay-auth.json
       # RELAY_STUN_PORT: "3478"
+      # RELAY_STUN_ALT_PORT: "3479"
+      # RELAY_TURN_URLS: "turn:turn.example.com:3478?transport=udp,turns:turn.example.com:5349?transport=tcp"
+      # RELAY_TURN_SECRET: "replace-with-coturn-static-auth-secret"
+      # RELAY_TURN_TTL_SEC: "3600"
     volumes:
       - relay-state:/data
 

@@ -11,6 +11,7 @@ import {
   type ClientResizeMessage,
   type ClientRole,
   type ServerJsonMessage,
+  type ServerReadyMessage,
 } from '@protocol/messages';
 import { P2pTransport } from './p2pTransport';
 import { RelaySocket } from './relaySocket';
@@ -50,14 +51,7 @@ export class HerdrClientAdapter extends RelaySocket {
         this.emit('roleChange', msg.role, msg.controllerId, msg.hostId, msg.clientId);
         if (typeof msg.clientCount === 'number') this.emit('peerCount', msg.clientCount);
         this.emit('terminalFont', msg.terminalFont ?? null);
-        if (msg.p2p?.enabled) this.p2p.start(msg.p2p);
-        else {
-          const reason =
-            msg.relayMode === 'remote' && !P2pTransport.isBrowserSupported()
-              ? 'webtransport_unsupported'
-              : undefined;
-          this.p2p.setStaticMode(msg.relayMode === 'local' ? 'local' : 'relay', reason);
-        }
+        this.applySessionP2p(msg);
         break;
       }
 
@@ -81,7 +75,7 @@ export class HerdrClientAdapter extends RelaySocket {
       }
 
       case 'host_reconnecting': {
-        this.p2p.stop(false);
+        this.p2p.stop(true);
         this.temporaryFailureCode = 'host_reconnecting';
         this.setState(
           'reconnecting',
@@ -110,14 +104,7 @@ export class HerdrClientAdapter extends RelaySocket {
           msg.paneActionsSupported,
         );
         this.emit('terminalFont', msg.terminalFont ?? null);
-        if (msg.p2p?.enabled) this.p2p.start(msg.p2p);
-        else {
-          const reason =
-            msg.relayMode === 'remote' && !P2pTransport.isBrowserSupported()
-              ? 'webtransport_unsupported'
-              : undefined;
-          this.p2p.setStaticMode(msg.relayMode === 'local' ? 'local' : 'relay', reason);
-        }
+        this.applySessionP2p(msg);
         break;
       }
 
@@ -252,8 +239,18 @@ export class HerdrClientAdapter extends RelaySocket {
         break;
       }
 
+      case 'p2p_signal': {
+        this.p2p.handleSignal(msg.sessionId, msg.attemptId, msg.signal);
+        break;
+      }
+
+      case 'p2p_state': {
+        this.p2p.handleServerState(msg);
+        break;
+      }
+
       case 'p2p_cutover': {
-        this.p2p.handleCutover(msg.sessionId);
+        this.p2p.handleCutover(msg.sessionId, msg.attemptId);
         break;
       }
 
@@ -262,9 +259,30 @@ export class HerdrClientAdapter extends RelaySocket {
     }
   }
 
+  private applySessionP2p(msg: {
+    p2p?: ServerReadyMessage['p2p'];
+    relayMode?: 'local' | 'remote';
+  }): void {
+    if (msg.p2p?.enabled) {
+      this.p2p.start(msg.p2p);
+      return;
+    }
+    if (msg.relayMode === 'local') {
+      this.p2p.setStaticMode('local');
+      return;
+    }
+    const reason =
+      msg.p2p && !msg.p2p.enabled
+        ? 'p2p_disabled'
+        : msg.relayMode === 'remote' && !P2pTransport.isBrowserSupported()
+          ? 'webrtc_unsupported'
+          : undefined;
+    this.p2p.setStaticMode('relay', reason);
+  }
+
   public sendHello(): void {
     const capabilities: string[] = [CAPABILITY.hostHandoff];
-    if (P2pTransport.isBrowserSupported()) capabilities.push(CAPABILITY.p2pWebtransport);
+    if (P2pTransport.isBrowserSupported()) capabilities.push(CAPABILITY.p2pWebrtc);
     const msg: ClientHelloMessage = {
       type: 'hello',
       protocol: 1,

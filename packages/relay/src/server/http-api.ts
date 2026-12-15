@@ -8,6 +8,7 @@ import { URL } from 'node:url';
 import type { PairStartResponse } from '../protocol/http.js';
 import { PROTOCOL_VERSION } from '../protocol/index.js';
 import { PACKAGE_ROOT } from '../relay-config.js';
+import { isTurnConfigured } from './p2p-strategy.js';
 import {
   allowPairAttempt,
   authorizedAdmin,
@@ -54,8 +55,7 @@ function setResponseHeaders(res: ServerResponse, contentType = 'application/json
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader(
     'Content-Security-Policy',
-    // `https:` in connect-src allows WebTransport to dial direct host QUIC endpoints.
-    "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; connect-src 'self' ws: wss: https:; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'",
+    "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; connect-src 'self' ws: wss:; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'",
   );
 }
 
@@ -100,6 +100,7 @@ const healthz: Handler = (relay, _req, res) => {
 
 const info: Handler = (relay, _req, res) => {
   const publicUrl = String(relay.config.relay.publicUrl || '').replace(/\/+$/, '');
+  const stunPorts = relay.stunServer?.getPorts();
   sendJsonResponse(res, 200, {
     ok: true,
     version: VERSION,
@@ -112,7 +113,9 @@ const info: Handler = (relay, _req, res) => {
     publicUrl,
     remoteAdminUrl: relay.relayMode === 'remote' ? `${publicUrl}/admin` : null,
     p2pEnabled: relay.p2pEnabled,
-    stunPort: relay.stunServer?.address()?.port ?? 0,
+    stunPort: stunPorts?.port ?? 0,
+    stunAltPort: stunPorts?.altPort ?? 0,
+    turnEnabled: isTurnConfigured(relay),
   });
 };
 

@@ -31,11 +31,15 @@ import {
   forwardFsReady,
 } from './fs-proxy.js';
 import { forwardPasteFileChunkRequest, settlePasteUpload } from './paste-proxy.js';
+import { generateProbeNonce } from './p2p-probe.js';
 import {
+  buildHostReadyP2pConfig,
   forwardHostP2pCutover,
-  handleHostP2pEndpoints,
-  resolveRelayIceServers,
+  handleHostP2pReport,
+  handleHostP2pSignal,
+  handleHostP2pStatus,
 } from './p2p-proxy.js';
+import { updateWsRtt } from './p2p-strategy.js';
 import {
   broadcastAgentStatus,
   broadcastTerminalFont,
@@ -51,7 +55,15 @@ import {
   releaseSession,
   startSession,
 } from './sessions.js';
-import { closeSocket, isOpen, jsonSend, parseJson, randomId, rejectHandshake } from './sockets.js';
+import {
+  closeSocket,
+  isOpen,
+  jsonSend,
+  parseJson,
+  randomId,
+  rejectHandshake,
+  sendWsPing,
+} from './sockets.js';
 import { broadcastToClients, notifyHostClientCount, sendClientBinary } from './transport.js';
 import type { RelayContext, RelayHost, RelaySocket } from './types.js';
 
@@ -65,6 +77,7 @@ interface PendingHost {
 }
 
 function createHostRecord(
+  relay: RelayContext,
   message: HostHelloMessage,
   ws: RelaySocket,
   pending: PendingHost,
@@ -72,6 +85,7 @@ function createHostRecord(
 ): RelayHost {
   const capabilities: unknown[] = Array.isArray(message.capabilities) ? message.capabilities : [];
   const herdrPrefixKeys = sanitizeHerdrPrefixKeys(message.herdrPrefixKeys);
+  const p2pWebrtc = capabilities.includes(CAPABILITY.p2pWebrtc);
   return {
     id: message.hostId,
     ws,
@@ -106,7 +120,8 @@ function createHostRecord(
     pasteStream: capabilities.includes(CAPABILITY.pasteStream),
     fsBrowse: capabilities.includes(CAPABILITY.fsBrowse),
     paneActions: capabilities.includes(CAPABILITY.paneActions),
-    p2pWebtransport: capabilities.includes(CAPABILITY.p2pWebtransport),
+    p2pWebrtc,
+    ...(relay.p2pEnabled && p2pWebrtc ? { p2pProbeNonce: generateProbeNonce() } : {}),
     streamIndices: new Map(),
     nextStreamIndex: 0,
     shutdownRequested: false,
@@ -130,7 +145,14 @@ export function handleHostConnection(
   ws.isAlive = true;
   ws.on('pong', () => {
     ws.isAlive = true;
-    if (pending.host) pending.host.lastSeenAt = Date.now();
+    const now = Date.now();
+    if (pending.host) {
+      pending.host.lastSeenAt = now;
+      if (typeof ws.lastPingSentAt === 'number') {
+        pending.host.wsRttMs = updateWsRtt(pending.host.wsRttMs, now - ws.lastPingSentAt);
+        ws.lastPingSentAt = undefined;
+      }
+    }
   });
   ws.on('ping', () => {
     ws.isAlive = true;
@@ -188,13 +210,14 @@ export function handleHostConnection(
         }
       }
 
-      const host = createHostRecord(message, ws, pending, retainedClients);
+      const host = createHostRecord(relay, message, ws, pending, retainedClients);
       pending.host = host;
       // Install the new record before closing the old socket. Its delayed
       // close handler then fails the identity check instead of detaching the
       // freshly authenticated host.
       relay.hosts.set(host.id, host);
       if (oldHost && handoff) closeSocket(oldHost.ws, 1000, 'host_replaced');
+      const hostReadyP2p = buildHostReadyP2pConfig(relay, host);
       jsonSend(ws, {
         type: 'host_ready',
         protocol: PROTOCOL_VERSION,
@@ -203,11 +226,12 @@ export function handleHostConnection(
         capabilities: [
           CAPABILITY.openLink,
           CAPABILITY.clipboardForward,
-          ...(relay.p2pEnabled ? [CAPABILITY.p2pWebtransport] : []),
+          ...(relay.p2pEnabled ? [CAPABILITY.p2pWebrtc] : []),
         ],
-        ...(relay.p2pEnabled ? { iceServers: resolveRelayIceServers(relay) } : {}),
+        ...(hostReadyP2p ? { p2p: hostReadyP2p } : {}),
       });
       notifyHostClientCount(host);
+      sendWsPing(ws);
       if (handoff) {
         for (const clientId of host.clients) {
           const client = relay.clients.get(clientId);
@@ -297,8 +321,8 @@ function handleHostMessage(
     broadcastTerminalFont(relay, host, message);
     return;
   }
-  if (message.type === 'host_p2p_endpoints') {
-    handleHostP2pEndpoints(relay, host, message);
+  if (message.type === 'host_p2p_status') {
+    handleHostP2pStatus(relay, host, message);
     return;
   }
   // Session events target the single client that owns this stream.
@@ -355,6 +379,10 @@ function handleHostMessage(
     // clipboard and answers through clipboard_read_reply.
     const requestId = sanitizeClipboardRequestId(message.requestId);
     if (requestId) jsonSend(client.ws, { type: 'clipboard_read', requestId });
+  } else if (message.type === 'p2p_signal') {
+    handleHostP2pSignal(relay, host, client, message);
+  } else if (message.type === 'p2p_report') {
+    handleHostP2pReport(relay, host, client, message);
   } else if (message.type === 'p2p_cutover') {
     forwardHostP2pCutover(client, message);
   } else if (message.type === 'error') {

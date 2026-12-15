@@ -1,7 +1,9 @@
 import type React from 'react';
 import type { ConnectedClientInfo, HostInfo, HostStatus, PairedDeviceInfo } from '@protocol/http';
+import type { P2pNatType } from '@protocol/p2p';
 import { describeUserAgent } from './userAgent';
 import { useSettings } from '@/context/TerminalContext';
+import { formatNatType } from '@/features/status/TransportBadge';
 import { cn } from '@/shared/lib/cn';
 import { Badge, Panel, Segments, StatusDot } from '@/shared/ui';
 import { formatRelative, formatTimestamp, windowsByDevice } from './format';
@@ -25,6 +27,7 @@ interface HostRow {
   /** herdr-remote on the host: undefined when offline, null when too old to say. */
   version?: string | null;
   latestVersion?: string | null;
+  p2pNatType?: P2pNatType;
   devices: PairedDeviceInfo[];
   /** True when nothing but the pairing roster remembers this host. */
   fromRosterOnly: boolean;
@@ -69,6 +72,7 @@ function buildHostRows(hosts: HostInfo[] = [], devices: PairedDeviceInfo[] = [])
       // An older relay leaves the field out entirely; only its null means old.
       version: host.version,
       latestVersion: host.latestVersion,
+      p2pNatType: host.p2pNatType,
       devices: paired,
       fromRosterOnly: false,
     };
@@ -174,6 +178,11 @@ export const HostsTable: React.FC<HostsTableProps> = ({ hosts, devices, clients 
                       {t('admin.hostPtys', { count: row.activePtyCount })}
                     </span>
                   ),
+                  !row.fromRosterOnly && row.p2pNatType && row.p2pNatType !== 'unknown' ? (
+                    <span key="nat" className="text-tui-muted">
+                      {t('transport.hostNat', { nat: formatNatType(row.p2pNatType, t) })}
+                    </span>
+                  ) : null,
                 ]}
               />
             </div>

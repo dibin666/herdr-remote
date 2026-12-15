@@ -29,6 +29,17 @@ export function jsonSend(socket: RelaySocket | null | undefined, payload: unknow
   if (isOpen(socket)) socket.send(JSON.stringify(payload));
 }
 
+/** Send a protocol-level WebSocket ping and stamp `lastPingSentAt` for RTT measurement. */
+export function sendWsPing(socket: RelaySocket | null | undefined): void {
+  if (!isOpen(socket) || typeof socket.ping !== 'function') return;
+  socket.lastPingSentAt = Date.now();
+  try {
+    socket.ping();
+  } catch {
+    // A socket failing mid-ping is terminated by the next heartbeat sweep.
+  }
+}
+
 export function closeSocket(
   socket: RelaySocket | null | undefined,
   code = 1000,

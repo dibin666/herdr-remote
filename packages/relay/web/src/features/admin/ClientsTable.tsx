@@ -1,5 +1,6 @@
 import type React from 'react';
 import type { ConnectedClientInfo } from '@protocol/http';
+import { sanitizeP2pFallbackReason } from '@protocol/p2p';
 import { describeUserAgent } from './userAgent';
 import { useSettings } from '@/context/TerminalContext';
 import { describeTransport } from '@/features/status/TransportBadge';
@@ -67,16 +68,26 @@ export const ClientsTable: React.FC<ClientsTableProps> = ({ clients }) => {
         const info = describeTransport(
           c.transportMode ?? 'relay',
           {
-            endpointScope: c.p2pEndpointScope,
+            scope: c.p2pScope,
             protocol: c.p2pProtocol,
-            ipVersion: c.p2pIpVersion,
-            fallbackReason: c.p2pFallbackReason,
+            ipFamily: c.p2pIpFamily,
+            candidateType: c.p2pCandidateType,
+            strategy: c.p2pStrategy,
+            hostNatType: c.p2pHostNatType,
+            browserNatType: c.p2pBrowserNatType,
+            fallbackReason: sanitizeP2pFallbackReason(c.p2pFallbackReason),
+            fatal: c.p2pFatal,
+            rttMs: c.p2pRttMs,
           },
           t,
         );
         const tone = info.badgeTone === 'muted' ? 'idle' : info.badgeTone;
+        const tooltip =
+          c.transportMode === 'direct' && typeof c.p2pRttMs === 'number'
+            ? `${info.title} · ${c.p2pRttMs}ms`
+            : info.title;
         return (
-          <span title={info.title}>
+          <span title={tooltip}>
             <Badge tone={tone} className="text-tui-sm">
               {info.compactLabel}
             </Badge>

@@ -3,19 +3,22 @@ import crypto from 'node:crypto';
 import net from 'node:net';
 import path from 'node:path';
 import { test } from 'vitest';
-import { WebTransport } from '@fails-components/webtransport';
+import { RTCPeerConnection } from 'werift';
 import {
   CAPABILITY,
-  P2P_DIRECT_PATH,
-  P2pStreamDecoder,
+  P2P_DC_BUFFERED_HIGH_BYTES,
+  P2P_DC_BUFFERED_LOW_BYTES,
+  P2P_DC_CHUNK_BYTES,
+  P2P_DC_LABEL,
+  P2pFrameDecoder,
   PROTOCOL_VERSION,
-  encodeP2pStreamBinary,
-  encodeP2pStreamJson,
+  chunkP2pFrame,
+  encodeP2pBinary,
+  encodeP2pJson,
 } from 'herdr-remote-relay/protocol';
 import { RelayServer } from 'herdr-remote-relay';
 import { HostConnector } from '../src/connector/host-connector.js';
-import { generateWebTransportCert } from '../src/connector/p2p-cert.js';
-import { parseCustomDirectUrls } from '../src/connector/p2p-discovery.js';
+import { P2pPeers } from '../src/connector/p2p-peers.js';
 import { nextJson, openWebSocket, postJson, relayConfig } from '../../relay/tests/helpers.js';
 import { isolateState, tempDir } from './helpers.js';
 
@@ -59,7 +62,7 @@ class FakePty {
   }
 }
 
-async function waitFor(predicate, timeoutMs = 6000) {
+async function waitFor(predicate, timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;
@@ -68,7 +71,7 @@ async function waitFor(predicate, timeoutMs = 6000) {
   throw new Error('Timed out waiting for condition');
 }
 
-async function setupHarness(t) {
+async function setupHarness(t, p2pOverrides = {}) {
   isolateState(t);
   FakePty.instances = [];
   const dir = tempDir(t);
@@ -87,13 +90,16 @@ async function setupHarness(t) {
   const cfg = relayConfig();
   cfg.relay.mode = 'remote';
   cfg.relay.iceServers = [];
-  const relay = new RelayServer(cfg, { stateFile: path.join(dir, 'relay-auth.json') });
+  const relay = new RelayServer(cfg, {
+    stateFile: path.join(dir, 'relay-auth.json'),
+    allowPrivateP2pProbeForTest: true,
+  });
   const address = await relay.listen(0, '127.0.0.1');
   t.onTestFinished(() => relay.close());
 
   const connector = new HostConnector({
     relayUrl: `ws://127.0.0.1:${address.port}/ws/host`,
-    hostId: 'host-wt',
+    hostId: 'host-webrtc',
     hostToken: 'host-secret-token',
     socketPath,
     herdrCommand: process.execPath,
@@ -104,92 +110,175 @@ async function setupHarness(t) {
     lockPath: path.join(dir, 'host.lock'),
     p2p: {
       disableDiscovery: true,
-      customDirectUrls: '127.0.0.1',
+      allowLoopbackForTest: true,
+      webrtcOptions: { iceInterfaceAddresses: { udp4: '127.0.0.1' } },
+      ...p2pOverrides,
     },
     onFatal: () => {},
   });
   connector.start();
   t.onTestFinished(() => connector.stop());
 
-  await waitFor(() => {
-    const host = relay.hosts.get('host-wt');
-    return Boolean(host?.p2pCertHash && host?.p2pEndpoints?.length);
-  });
+  await waitFor(() => Boolean(relay.hosts.get('host-webrtc')?.p2pStatus?.ready));
 
   const pair = await postJson(`http://127.0.0.1:${address.port}/api/pair/start`, {
-    'X-Herdr-Host-Id': 'host-wt',
+    'X-Herdr-Host-Id': 'host-webrtc',
     'X-Herdr-Host-Token': 'host-secret-token',
   });
   assert.ok(pair.code);
   return { relay, address, connector, pairCode: pair.code };
 }
 
-async function openDirectStream(t, url, certHashBase64) {
-  const wt = new WebTransport(url, {
-    serverCertificateHashes: [
-      { algorithm: 'sha-256', value: Buffer.from(certHashBase64, 'base64') },
-    ],
+/**
+ * Browser-side real `werift` offerer matching `packages/relay/web`'s signaling
+ * and 16 KiB chunked DataChannel framing contract.
+ */
+async function createBrowserWebRtcPeer(t, clientWs, bootstrap, { candidateFilter } = {}) {
+  const pc = new RTCPeerConnection({
+    iceServers: [],
+    iceUseDefaultStunServer: false,
+    iceGatheringCompletion: 'standard',
+    iceUseTcp: true,
+    iceTcpPassive: true,
+    iceInterfaceAddresses: { udp4: '127.0.0.1' },
   });
-  t.onTestFinished(() => {
-    try {
-      wt.close();
-    } catch {
-      // Transport already closed.
-    }
-  });
-  await wt.ready;
-  const bidi = await wt.createBidirectionalStream();
-  const writer = bidi.writable.getWriter();
-  const reader = bidi.readable.getReader();
-  const decoder = new P2pStreamDecoder();
+  t.onTestFinished(() => pc.close().catch(() => {}));
+
+  const dc = pc.createDataChannel(P2P_DC_LABEL, { ordered: true });
+  dc.bufferedAmountLowThreshold = P2P_DC_BUFFERED_LOW_BYTES;
+
+  const decoder = new P2pFrameDecoder();
   const receivedBinary = [];
   const receivedJson = [];
+  const queuedChunks = [];
+  let queueHead = 0;
+  let remoteDescSet = false;
   let closed = false;
+  const earlyRemote = [];
 
-  void (async () => {
-    try {
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        for (const frame of decoder.push(value)) {
-          if (frame.kind === 'binary') receivedBinary.push(Buffer.from(frame.data));
-          else receivedJson.push(JSON.parse(frame.text));
-        }
-      }
-    } catch {
-      // Stream closed.
-    } finally {
-      closed = true;
+  const sendSignal = (signal) => {
+    clientWs.send(
+      JSON.stringify({
+        type: 'p2p_signal',
+        sessionId: bootstrap.sessionId,
+        attemptId: bootstrap.attemptId,
+        signal,
+      }),
+    );
+  };
+
+  const drain = () => {
+    while (queueHead < queuedChunks.length && dc.bufferedAmount < P2P_DC_BUFFERED_HIGH_BYTES) {
+      const chunk = queuedChunks[queueHead++];
+      dc.send(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
     }
-  })();
+    if (queueHead >= queuedChunks.length) {
+      queuedChunks.length = 0;
+      queueHead = 0;
+    }
+  };
+  dc.onbufferedamountlow = drain;
+
+  const sendFrame = (frame) => {
+    for (const chunk of chunkP2pFrame(frame, P2P_DC_CHUNK_BYTES)) {
+      queuedChunks.push(chunk);
+    }
+    drain();
+  };
+
+  const openPromise = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('DataChannel open timeout')), 8_000);
+    dc.onopen = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+  });
+
+  dc.onmessage = (event) => {
+    const raw = event.data;
+    const bytes = Buffer.isBuffer(raw)
+      ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+      : new Uint8Array(raw);
+    for (const frame of decoder.push(bytes)) {
+      if (frame.kind === 'binary') receivedBinary.push(Buffer.from(frame.data));
+      else receivedJson.push(JSON.parse(frame.text));
+    }
+  };
+  dc.onclose = () => {
+    closed = true;
+  };
+
+  pc.onicecandidate = (event) => {
+    if (!event.candidate?.candidate) {
+      sendSignal({ kind: 'end_of_candidates' });
+      return;
+    }
+    if (candidateFilter && !candidateFilter(event.candidate.candidate)) return;
+    sendSignal({
+      kind: 'candidate',
+      candidate: event.candidate.candidate,
+      sdpMid: event.candidate.sdpMid,
+      sdpMLineIndex: event.candidate.sdpMLineIndex,
+    });
+  };
+
+  const onWsMessage = (raw, isBinary) => {
+    if (isBinary) return;
+    let msg;
+    try {
+      msg = JSON.parse(raw.toString('utf8'));
+    } catch {
+      return;
+    }
+    if (
+      msg.type !== 'p2p_signal' ||
+      msg.sessionId !== bootstrap.sessionId ||
+      msg.attemptId !== bootstrap.attemptId
+    ) {
+      return;
+    }
+    const sig = msg.signal;
+    if (sig.kind === 'answer') {
+      void pc.setRemoteDescription({ type: 'answer', sdp: sig.sdp }).then(async () => {
+        remoteDescSet = true;
+        for (const item of earlyRemote.splice(0)) {
+          await pc.addIceCandidate(item).catch(() => {});
+        }
+      });
+    } else if (sig.kind === 'candidate') {
+      if (candidateFilter && !candidateFilter(sig.candidate)) return;
+      const init = {
+        candidate: sig.candidate,
+        sdpMid: sig.sdpMid,
+        sdpMLineIndex: sig.sdpMLineIndex,
+      };
+      if (!remoteDescSet) earlyRemote.push(init);
+      else void pc.addIceCandidate(init).catch(() => {});
+    } else if (sig.kind === 'end_of_candidates') {
+      if (!remoteDescSet) earlyRemote.push(null);
+      else void pc.addIceCandidate(null).catch(() => {});
+    }
+  };
+  clientWs.on('message', onWsMessage);
+  t.onTestFinished(() => clientWs.off('message', onWsMessage));
+
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  sendSignal({ kind: 'offer', sdp: pc.localDescription?.sdp || offer.sdp });
+  await openPromise;
 
   return {
-    wt,
-    writer,
+    pc,
+    dc,
     receivedBinary,
     receivedJson,
     isClosed: () => closed,
-    sendJson: (obj) => writer.write(encodeP2pStreamJson(obj)),
-    sendBinary: (buf) => writer.write(encodeP2pStreamBinary(buf)),
+    sendJson: (obj) => sendFrame(encodeP2pJson(obj)),
+    sendBinary: (buf) => sendFrame(encodeP2pBinary(buf)),
   };
 }
 
-test('generateWebTransportCert produces a valid <=14-day ECDSA X.509 v3 cert matching its SHA-256 hash', () => {
-  const cert = generateWebTransportCert(10);
-  const parsed = new crypto.X509Certificate(cert.certPem);
-  const validityMs = new Date(parsed.validTo).getTime() - new Date(parsed.validFrom).getTime();
-  assert.ok(validityMs > 0 && validityMs <= 14 * 86_400_000);
-  const expectedHash = crypto.createHash('sha256').update(parsed.raw).digest('base64');
-  assert.equal(cert.hashBase64, expectedHash);
-  assert.equal(parsed.checkPrivateKey(crypto.createPrivateKey(cert.privPem)), true);
-
-  const custom = parseCustomDirectUrls('127.0.0.1, https://[2001:db8::1]:49000', 48787);
-  assert.equal(custom[0].url, `https://127.0.0.1:48787${P2P_DIRECT_PATH}`);
-  assert.equal(custom[1].url, `https://[2001:db8::1]:49000${P2P_DIRECT_PATH}`);
-  assert.equal(custom[1].ipVersion, 'ipv6');
-});
-
-test('real WebTransport QUIC connects directly with zero relayed bytes and handles large binary + JSON I/O', async (t) => {
+test('WSS-first instant startup + real werift UDP DataChannel cutover + 2 MiB chunked transfer + fallback', async (t) => {
   const { relay, address, pairCode } = await setupHarness(t);
 
   const clientWs = await openWebSocket(`ws://127.0.0.1:${address.port}/ws/client`);
@@ -205,52 +294,72 @@ test('real WebTransport QUIC connects directly with zero relayed bytes and handl
       type: 'hello',
       protocol: PROTOCOL_VERSION,
       pairCode,
-      clientId: 'client-wt-e2e',
+      clientId: 'client-webrtc-udp',
       cols: 100,
       rows: 30,
-      capabilities: [CAPABILITY.hostHandoff, CAPABILITY.p2pWebtransport],
+      capabilities: [CAPABILITY.hostHandoff, CAPABILITY.p2pWebrtc],
     }),
   );
   const ready = await readyP;
   assert.equal(ready.p2p?.enabled, true);
-  const { sessionId, token, certHash, endpoints } = ready.p2p;
-  const loopbackEndpoint = endpoints.find((e) => e.url.includes('127.0.0.1'));
-  assert.ok(loopbackEndpoint);
+  assert.equal(ready.p2p?.relayFirst, true);
 
   await waitFor(() => FakePty.instances.length === 1);
   const pty = FakePty.instances[0];
 
-  // Emit initial PTY output while direct QUIC is still connecting -> held, not relayed.
-  pty.emitOutput(Buffer.from('BOOT-PROMPT$ '));
+  // WSS-first instant startup: PTY output streams immediately over WSS before WebRTC opens.
+  pty.emitOutput(Buffer.from('BOOT-WSS-INSTANT$ '));
+  await waitFor(() => Buffer.concat(relayedBinary).toString('utf8') === 'BOOT-WSS-INSTANT$ ');
 
-  const direct = await openDirectStream(t, loopbackEndpoint.url, certHash);
-  await direct.sendJson({ type: 'p2p_hello', sessionId, token });
+  const peer = await createBrowserWebRtcPeer(t, clientWs, ready.p2p, {
+    candidateFilter: (line) => /\sudp\s/i.test(line),
+  });
 
-  await waitFor(() => direct.receivedJson.some((m) => m.type === 'p2p_ready'));
-  await waitFor(() => Buffer.concat(direct.receivedBinary).toString('utf8') === 'BOOT-PROMPT$ ');
+  const cutoverP = nextJson(clientWs, (m) => m.type === 'p2p_cutover');
+  peer.sendJson({
+    type: 'p2p_hello',
+    sessionId: ready.p2p.sessionId,
+    attemptId: ready.p2p.attemptId,
+    token: ready.p2p.token,
+  });
 
-  // Zero terminal bytes traversed the relay WebSocket!
-  assert.equal(relayedBinary.length, 0);
+  await waitFor(() => peer.receivedJson.some((m) => m.type === 'p2p_ready'));
+  const cutover = await cutoverP;
+  assert.equal(cutover.sessionId, ready.p2p.sessionId);
+  assert.equal(cutover.attemptId, ready.p2p.attemptId);
 
-  // Large binary output (120 KiB) flows over direct QUIC stream.
-  const largePayload = crypto.randomBytes(120 * 1024);
+  // Output emitted during cutover is held behind the barrier, then flushed first on DataChannel.
+  pty.emitOutput(Buffer.from('CUTOVER-FIRST|'));
+  peer.sendJson({
+    type: 'p2p_cutover_ack',
+    sessionId: ready.p2p.sessionId,
+    attemptId: ready.p2p.attemptId,
+  });
+  await waitFor(() => Buffer.concat(peer.receivedBinary).toString('utf8') === 'CUTOVER-FIRST|');
+  assert.equal(Buffer.concat(relayedBinary).toString('utf8'), 'BOOT-WSS-INSTANT$ ');
+
+  // 2 MiB chunked transfer over real SCTP DataChannel verifies ordering & backpressure.
+  const largePayload = crypto.randomBytes(2 * 1024 * 1024);
   pty.emitOutput(largePayload);
-  await waitFor(() => Buffer.concat(direct.receivedBinary).length >= 13 + largePayload.length);
-  const fullReceived = Buffer.concat(direct.receivedBinary);
-  assert.deepEqual(fullReceived.subarray(13), largePayload);
-  assert.equal(relayedBinary.length, 0);
+  const prefixLen = Buffer.byteLength('CUTOVER-FIRST|');
+  await waitFor(
+    () => Buffer.concat(peer.receivedBinary).length >= prefixLen + largePayload.length,
+    15_000,
+  );
+  const receivedAll = Buffer.concat(peer.receivedBinary);
+  assert.deepEqual(receivedAll.subarray(prefixLen), largePayload);
+  assert.equal(Buffer.concat(relayedBinary).toString('utf8'), 'BOOT-WSS-INSTANT$ ');
 
-  // Direct keyboard input and JSON resize/ping flow straight to the host.
-  await direct.sendBinary(Buffer.from('ls -la\r'));
-  await direct.sendJson({ type: 'resize', cols: 120, rows: 40 });
-  await direct.sendJson({ type: 'ping' });
-
+  // Direct keyboard input and JSON resize/ping flow straight to host.
+  peer.sendBinary(Buffer.from('ls -la\r'));
+  peer.sendJson({ type: 'resize', cols: 120, rows: 40 });
+  peer.sendJson({ type: 'ping' });
   await waitFor(() => Buffer.concat(pty.written).toString('utf8') === 'ls -la\r');
   await waitFor(() => pty.resizes.some((r) => r.cols === 120 && r.rows === 40));
-  await waitFor(() => direct.receivedJson.some((m) => m.type === 'pong'));
+  await waitFor(() => peer.receivedJson.some((m) => m.type === 'pong'));
 
-  // Closing the QUIC transport cleanly falls back to relay for subsequent PTY output.
-  direct.wt.close();
+  // Closing the direct peer cleanly falls back to WSS relay.
+  await peer.pc.close();
   await waitFor(() => {
     pty.emitOutput(Buffer.from('AFTER-DROP'));
     return Buffer.concat(relayedBinary).toString('utf8').includes('AFTER-DROP');
@@ -258,7 +367,75 @@ test('real WebTransport QUIC connects directly with zero relayed bytes and handl
   assert.equal(relay.hosts.size, 1);
 });
 
-test('late WebTransport direct connect triggers ordered p2p_cutover without losing relayed bytes and rejects bad tokens', async (t) => {
+test('real werift RFC 6544 ICE-TCP passive/active DataChannel handshake succeeds with zero UDP candidates', async (t) => {
+  const { address, connector, pairCode } = await setupHarness(t);
+
+  const clientWs = await openWebSocket(`ws://127.0.0.1:${address.port}/ws/client`);
+  t.onTestFinished(() => clientWs.close());
+
+  const readyP = nextJson(clientWs, (m) => m.type === 'ready');
+  clientWs.send(
+    JSON.stringify({
+      type: 'hello',
+      protocol: PROTOCOL_VERSION,
+      pairCode,
+      clientId: 'client-webrtc-tcp',
+      cols: 80,
+      rows: 24,
+      capabilities: [CAPABILITY.hostHandoff, CAPABILITY.p2pWebrtc],
+    }),
+  );
+  const ready = await readyP;
+  assert.equal(ready.p2p?.enabled, true);
+
+  await waitFor(() => FakePty.instances.length === 1);
+  const pty = FakePty.instances[0];
+
+  // Force pure RFC 6544 ICE-TCP by dropping every UDP candidate on the signaling wire.
+  const peer = await createBrowserWebRtcPeer(t, clientWs, ready.p2p, {
+    candidateFilter: (line) => /\stcp\s/i.test(line),
+  });
+
+  const cutoverP = nextJson(clientWs, (m) => m.type === 'p2p_cutover');
+  peer.sendJson({
+    type: 'p2p_hello',
+    sessionId: ready.p2p.sessionId,
+    attemptId: ready.p2p.attemptId,
+    token: ready.p2p.token,
+  });
+
+  await waitFor(() => peer.receivedJson.some((m) => m.type === 'p2p_ready'));
+  await cutoverP;
+  peer.sendJson({
+    type: 'p2p_cutover_ack',
+    sessionId: ready.p2p.sessionId,
+    attemptId: ready.p2p.attemptId,
+  });
+
+  pty.emitOutput(Buffer.from('HELLO-OVER-ICE-TCP'));
+  await waitFor(() => Buffer.concat(peer.receivedBinary).toString('utf8') === 'HELLO-OVER-ICE-TCP');
+
+  // Inspect host stats to verify TCP was actually selected.
+  const streamIds = [...connector.sessions.byStream.keys()];
+  assert.equal(streamIds.length, 1);
+  assert.equal(connector.p2p.getState(streamIds[0]), 'direct');
+
+  const stats = await peer.pc.getStats();
+  let nominatedProto;
+  const byId = new Map();
+  stats.forEach((s) => {
+    byId.set(s.id, s);
+  });
+  for (const s of byId.values()) {
+    if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') {
+      const local = byId.get(s.localCandidateId);
+      nominatedProto = local?.protocol;
+    }
+  }
+  assert.equal(nominatedProto, 'tcp');
+});
+
+test('bad p2p_hello token is rejected without breaking WSS relay and skip_hopeless skips RTCPeerConnection', async (t) => {
   const { address, pairCode } = await setupHarness(t);
 
   const clientWs = await openWebSocket(`ws://127.0.0.1:${address.port}/ws/client`);
@@ -274,57 +451,63 @@ test('late WebTransport direct connect triggers ordered p2p_cutover without losi
       type: 'hello',
       protocol: PROTOCOL_VERSION,
       pairCode,
-      clientId: 'client-wt-cutover',
+      clientId: 'client-webrtc-bad-token',
       cols: 80,
       rows: 24,
-      capabilities: [CAPABILITY.hostHandoff, CAPABILITY.p2pWebtransport],
+      capabilities: [CAPABILITY.hostHandoff, CAPABILITY.p2pWebrtc],
     }),
   );
   const ready = await readyP;
-  const { sessionId, certHash, endpoints } = ready.p2p;
-  const loopbackUrl = endpoints.find((e) => e.url.includes('127.0.0.1')).url;
-
   await waitFor(() => FakePty.instances.length === 1);
   const pty = FakePty.instances[0];
 
-  // 1. Priority window times out -> relay carries output while pending token stays valid.
-  clientWs.send(
-    JSON.stringify({
-      type: 'p2p_transport',
-      sessionId,
-      mode: 'relay',
-      reason: 'priority_timeout',
-    }),
-  );
-  await new Promise((r) => setTimeout(r, 40));
-  pty.emitOutput(Buffer.from('VIA-RELAY-1'));
-  await waitFor(() => Buffer.concat(relayedBinary).toString('utf8') === 'VIA-RELAY-1');
-
-  // 2. Bogus token on a rogue QUIC connection is rejected and closed.
-  const bad = await openDirectStream(t, loopbackUrl, certHash);
-  await bad.sendJson({ type: 'p2p_hello', sessionId, token: 'wrong-token-0123456789' });
-  await waitFor(() => bad.isClosed());
-
-  // 3. Request fresh retry token & connect -> triggers ordered p2p_cutover barrier.
-  const retryP = nextJson(clientWs, (m) => m.type === 'p2p_retry_ready');
-  clientWs.send(JSON.stringify({ type: 'p2p_retry' }));
-  const retry = await retryP;
-
-  const cutoverP = nextJson(clientWs, (m) => m.type === 'p2p_cutover');
-  const direct = await openDirectStream(t, loopbackUrl, certHash);
-  await direct.sendJson({
-    type: 'p2p_hello',
-    sessionId: retry.p2p.sessionId,
-    token: retry.p2p.token,
+  const badPeer = await createBrowserWebRtcPeer(t, clientWs, ready.p2p, {
+    candidateFilter: (line) => /\sudp\s/i.test(line),
   });
+  badPeer.sendJson({
+    type: 'p2p_hello',
+    sessionId: ready.p2p.sessionId,
+    attemptId: ready.p2p.attemptId,
+    token: 'wrong-token-0123456789abcdef',
+  });
+  await waitFor(() => badPeer.isClosed());
 
-  const cutover = await cutoverP;
-  assert.equal(cutover.sessionId, retry.p2p.sessionId);
+  // WSS relay continues delivering PTY output smoothly after rogue attempt is dropped.
+  pty.emitOutput(Buffer.from('STILL-ON-RELAY'));
+  await waitFor(() => Buffer.concat(relayedBinary).toString('utf8').includes('STILL-ON-RELAY'));
 
-  // Output emitted during cutover is held and flushed onto the direct QUIC stream after ack.
-  pty.emitOutput(Buffer.from('VIA-DIRECT-2'));
-  await direct.sendJson({ type: 'p2p_cutover_ack', sessionId: retry.p2p.sessionId });
+  // Verify strategy === 'skip_hopeless' never invokes weriftLoader and emits fatal report.
+  const sentJson = [];
+  let loaderCalls = 0;
+  const peers = new P2pPeers(
+    {
+      sendRelayJson: (msg) => sentJson.push(msg),
+      sendRelayFrame: () => {},
+      onClientBinary: () => {},
+      onClientJson: () => {},
+    },
+    {
+      disableDiscovery: true,
+      weriftLoader: async () => {
+        loaderCalls += 1;
+        return null;
+      },
+    },
+  );
+  t.onTestFinished(() => peers.stopAll());
 
-  await waitFor(() => Buffer.concat(direct.receivedBinary).toString('utf8') === 'VIA-DIRECT-2');
-  assert.equal(Buffer.concat(relayedBinary).toString('utf8'), 'VIA-RELAY-1');
+  peers.initSession('stream-hopeless', {
+    p2p: {
+      sessionId: 'p2p_hopeless_1',
+      attemptId: 'att_1',
+      token: 'valid_token_0123456789abcd',
+      iceServers: [],
+      strategy: 'skip_hopeless',
+    },
+  });
+  assert.equal(loaderCalls, 0);
+  const report = sentJson.find((m) => m.type === 'p2p_report');
+  assert.ok(report);
+  assert.equal(report.fallbackReason, 'dual_random_symmetric');
+  assert.equal(report.fatal, true);
 });

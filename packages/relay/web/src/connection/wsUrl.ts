@@ -6,7 +6,8 @@ import { WS_CLIENT_PATH } from '@protocol/messages';
 export const RELAY_ONLY_CLIENT_TYPES = new Set([
   'hello',
   'p2p_retry',
-  'p2p_transport',
+  'p2p_signal',
+  'p2p_report',
   'claim_control',
   'release_control',
 ]);

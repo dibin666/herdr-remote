@@ -56,7 +56,7 @@ herdr-remote
 - **还原工作站终端体验**：自动沿用工作站终端的配色、字体与字号，支持字体动态流式分发与预测回显；界面内置 Maple Mono NF CN，任何设备上中日文都严格占两格。
 - **Windows Shell 支持**：按键栏自动识别 CMD、PowerShell 和 Git Bash，支持在 Herdr 中快速新建提权终端标签页。
 - **移动端图片与文件直传**：手机上的照片、截图或任意文件（不超过 3 MB）可直接保存到工作站，并将文件路径自动填入当前智能体的输入框。
-- **WebTransport (HTTP/3 QUIC) 优先直连与自动中转兜底**：无需 WebRTC（不受防 WebRTC 泄漏扩展影响），服务端下发宿主机自签短期证书哈希与可达地址，浏览器并行竞速直连局域网、Tailscale/组网、公网 IPv6、NAT-PMP 与 STUN 端点，遇严格 NAT 或防火墙时自动回落至 WSS 中转，并在 WebUI 实时显示当前链路状态与回落原因。
+- **增强型 WebRTC 直连与 WSS 秒开无缝切换**：远程会话先通过 WSS 立即连通（零首屏等待），同时在后台协商直连并经有序无损切换（cutover）升至 DTLS 加密的 WebRTC DataChannel（宿主机采用纯 TypeScript `werift`，零原生 P2P 编译依赖；浏览器端采用标准 `RTCPeerConnection`，完整兼容桌面端及 iOS/Android Safari、Chrome）。内置 ICE-UDP 与 RFC 6544 ICE-TCP 被动直连、PCP / NAT-PMP / UPnP IGD 自动端口映射、双端口 RFC 5780 STUN、对称 NAT 端口步长预测与 Fake-IP 过滤，无法直连时自动保持 WSS 中转并在 WebUI 实时展示链路详情与回落原因。
 - **灵活连接模式**：支持本机访问、局域网 / Tailscale、官方公共 Relay 或自建私有 Relay。
 - **多工作站管理**：单浏览器统一管理多台工作站实例，提供 Relay 运维管理面板。
 - **跨平台支持**：支持 Linux、macOS 与 Windows 10/11，提供中英双语 TUI 与后台守护服务。

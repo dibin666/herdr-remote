@@ -9,14 +9,25 @@ import { WebSocketServer } from 'ws';
 import { AuthStore } from './auth-store.js';
 import { RelayMetrics } from './metrics.js';
 import { PROTOCOL_VERSION, WS_CLIENT_PATH, WS_HOST_PATH } from './protocol/index.js';
-import { DEFAULTS, defaultStateDir, loadRelayConfig, type RelayConfig } from './relay-config.js';
+import {
+  DEFAULTS,
+  defaultStateDir,
+  loadRelayConfig,
+  type RelayConfig,
+  resolveStunAltPort,
+} from './relay-config.js';
 import { handleClientConnection } from './server/client-channel.js';
 import { handleHostConnection } from './server/host-channel.js';
 import { handleHttp, PUBLIC_DIR } from './server/http-api.js';
 import { heartbeat, sweep } from './server/maintenance.js';
+import {
+  P2pObservationStore,
+  resolveStunAltPublicHost,
+  resolveStunPublicHost,
+} from './server/p2p-strategy.js';
 import { isAllowedOrigin } from './server/requests.js';
 import { detachClient, detachHost } from './server/sessions.js';
-import { StunServer } from './server/stun-server.js';
+import { type StunServer, createStunServer } from './server/stun-server.js';
 import type {
   AttemptWindow,
   RelayClient,
@@ -43,6 +54,8 @@ export interface RelayServerOptions {
   auth?: AuthStore;
   /** The built web client to serve; defaults to the package's `web/dist`. */
   publicDir?: string;
+  /** Test-only override permitting loopback/private AutoNAT probes; never set in production. */
+  allowPrivateP2pProbeForTest?: boolean;
 }
 
 export type RelayAddress = { host: string; port: number } | { path: string };
@@ -52,6 +65,8 @@ class RelayServer implements RelayContext {
   relayMode: 'local' | 'remote';
   p2pEnabled: boolean;
   stunServer: StunServer | null = null;
+  p2pObservations = new P2pObservationStore();
+  allowPrivateP2pProbeForTest: boolean;
   hosts = new Map<string, RelayHost>();
   clients = new Map<string, RelayClient>();
   streams = new Map<string, string>();
@@ -101,6 +116,7 @@ class RelayServer implements RelayContext {
     this.adminToken = options.adminToken ?? auth.adminToken ?? null;
     this.trustProxy = Boolean(options.trustProxy ?? relay.trustProxy);
     this.publicDir = path.resolve(options.publicDir ?? PUBLIC_DIR);
+    this.allowPrivateP2pProbeForTest = Boolean(options.allowPrivateP2pProbeForTest);
     // Development-only artificial latency switch for local responsiveness profiling.
     // When unset or 0, this incurs zero overhead and avoids entering the delayed path.
     // RELAY_DEV_LATENCY_MS specifies round-trip delay, so each one-way leg
@@ -157,18 +173,7 @@ class RelayServer implements RelayContext {
         this.cleanupTimer = setInterval(() => sweep(this), this.config.cleanup.intervalMs);
         const startStun = async () => {
           if (this.config.relay.stunPort > 0) {
-            const stun = new StunServer();
-            try {
-              await stun.listen(
-                this.config.relay.stunPort,
-                this.config.relay.stunBind || this.config.relay.host,
-              );
-              this.stunServer = stun;
-            } catch (error) {
-              process.stderr.write(
-                `herdr-remote-relay: built-in STUN failed on UDP ${this.config.relay.stunPort}: ${(error as Error).message}\n`,
-              );
-            }
+            await this.startStunServer();
           }
           resolve(this.address() as RelayAddress);
         };
@@ -178,6 +183,47 @@ class RelayServer implements RelayContext {
       this.server.once('listening', onListening);
       this.server.listen(port, host);
     });
+  }
+
+  private async startStunServer(): Promise<void> {
+    const { stunPort, stunAltPort, stunBind, stunAltBind, host } = this.config.relay;
+    const bindHost = stunBind || host;
+    const altBind = stunAltBind || undefined;
+    const publicHost = resolveStunPublicHost(this) || undefined;
+    const publicAltHost = resolveStunAltPublicHost(this) || undefined;
+    const resolvedAltPort = resolveStunAltPort(stunPort, stunAltPort);
+    const baseOptions = {
+      port: stunPort,
+      host: bindHost,
+      ...(altBind ? { altBind } : {}),
+      ...(publicHost ? { publicHost } : {}),
+      ...(publicAltHost ? { publicAltHost } : {}),
+    };
+    try {
+      this.stunServer = await createStunServer({
+        ...baseOptions,
+        altPort: resolvedAltPort,
+      });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (resolvedAltPort > 0 && (code === 'EADDRINUSE' || code === 'EACCES')) {
+        try {
+          this.stunServer = await createStunServer({ ...baseOptions, altPort: 0 });
+          process.stderr.write(
+            `herdr-remote-relay: built-in STUN alt UDP ${resolvedAltPort} unavailable (${code}); running on primary UDP ${stunPort} only\n`,
+          );
+          return;
+        } catch (primaryError) {
+          process.stderr.write(
+            `herdr-remote-relay: built-in STUN failed on UDP ${stunPort}: ${(primaryError as Error).message}\n`,
+          );
+          return;
+        }
+      }
+      process.stderr.write(
+        `herdr-remote-relay: built-in STUN failed on UDP ${stunPort}: ${(error as Error).message}\n`,
+      );
+    }
   }
 
   address(): RelayAddress | null {
@@ -202,6 +248,7 @@ class RelayServer implements RelayContext {
     this.clientHandshakeAttempts.clear();
     this.hostHandshakeAttempts.clear();
     this.pendingHandshakes.clear();
+    this.p2pObservations.clear();
     this.metrics.close();
     if (this.stunServer) {
       await this.stunServer.close();

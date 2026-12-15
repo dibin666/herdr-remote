@@ -118,7 +118,7 @@ ENV NODE_ENV=production \
 
 WORKDIR /app
 USER 10001:10001
-EXPOSE 8787
+EXPOSE 8787 3478/udp 3479/udp
 VOLUME ["/data"]
 
 # busybox wget rather than a second Node process: the packed binary costs a

@@ -3,6 +3,7 @@
 
 import { countActiveUsers } from '../metrics.js';
 import type { AdminStatusResponse, HostInfo, PtyInfo } from '../protocol/http.js';
+import { isTurnConfigured } from './p2p-strategy.js';
 import type { RelayClient, RelayContext } from './types.js';
 
 export interface StatusOptions {
@@ -24,23 +25,34 @@ export function statusSnapshot(
   const scopedHosts = scopeHostId
     ? [...relay.hosts.values()].filter((host) => host.id === scopeHostId)
     : [...relay.hosts.values()];
-  const clients = scopedClients.map((client) => ({
-    id: client.id,
-    role: client.role,
-    ...(scopeHostId ? {} : { hostId: client.hostId }),
-    ...(includeDevices ? { deviceId: client.deviceId } : {}),
-    userAgent: client.userAgent,
-    connectedAt: client.connectedAt,
-    lastPingAt: client.lastPingAt,
-    bytesReceived: client.bytesReceived,
-    bytesSent: client.bytesSent,
-    ip: client.ip,
-    transportMode: client.transportMode,
-    ...(client.p2pEndpointScope ? { p2pEndpointScope: client.p2pEndpointScope } : {}),
-    ...(client.p2pProtocol ? { p2pProtocol: client.p2pProtocol } : {}),
-    ...(client.p2pIpVersion ? { p2pIpVersion: client.p2pIpVersion } : {}),
-    ...(client.p2pFallbackReason ? { p2pFallbackReason: client.p2pFallbackReason } : {}),
-  }));
+  const clients = scopedClients.map((client) => {
+    const host = relay.hosts.get(client.hostId);
+    const details = client.p2pDetails;
+    const hostNatType = details?.hostNatType ?? host?.p2pStatus?.natType;
+    return {
+      id: client.id,
+      role: client.role,
+      ...(scopeHostId ? {} : { hostId: client.hostId }),
+      ...(includeDevices ? { deviceId: client.deviceId } : {}),
+      userAgent: client.userAgent,
+      connectedAt: client.connectedAt,
+      lastPingAt: client.lastPingAt,
+      bytesReceived: client.bytesReceived,
+      bytesSent: client.bytesSent,
+      ip: client.ip,
+      transportMode: client.transportMode,
+      ...(details?.scope ? { p2pScope: details.scope } : {}),
+      ...(details?.protocol ? { p2pProtocol: details.protocol } : {}),
+      ...(details?.ipFamily ? { p2pIpFamily: details.ipFamily } : {}),
+      ...(details?.candidateType ? { p2pCandidateType: details.candidateType } : {}),
+      ...(details?.strategy ? { p2pStrategy: details.strategy } : {}),
+      ...(hostNatType ? { p2pHostNatType: hostNatType } : {}),
+      ...(details?.browserNatType ? { p2pBrowserNatType: details.browserNatType } : {}),
+      ...(details?.fallbackReason ? { p2pFallbackReason: details.fallbackReason } : {}),
+      ...(details?.fatal !== undefined ? { p2pFatal: details.fatal } : {}),
+      ...(details?.rttMs !== undefined ? { p2pRttMs: details.rttMs } : {}),
+    };
+  });
   // The roster is read once and used twice: the operator response carries it
   // whole, and every response carries the per-host tally derived from it. A
   // public caller learns how many devices a workstation has paired, never
@@ -70,6 +82,20 @@ export function statusSnapshot(
     // which release it runs when it checked npm.
     version: host.version ?? host.updateStatus?.current ?? null,
     latestVersion: host.updateStatus?.updateAvailable ? host.updateStatus.latest : null,
+    ...(host.p2pStatus
+      ? {
+          p2pReady: host.p2pStatus.ready,
+          p2pNatType: host.p2pStatus.natType,
+          ...(host.p2pStatus.portStride !== undefined
+            ? { p2pPortStride: host.p2pStatus.portStride }
+            : {}),
+          ...(host.p2pStatus.ipv6Status ? { p2pIpv6Status: host.p2pStatus.ipv6Status } : {}),
+          ...(host.p2pStatus.upnpMapped ? { p2pUpnpMapped: host.p2pStatus.upnpMapped } : {}),
+          ...(host.p2pStatus.iceTcpEnabled !== undefined
+            ? { p2pIceTcpEnabled: host.p2pStatus.iceTcpEnabled }
+            : {}),
+        }
+      : {}),
     load: host.load,
   }));
   // The workstation counts one PTY per stream and cannot know how many
@@ -88,6 +114,7 @@ export function statusSnapshot(
   // may read.
   const devices = includeDevices ? pairedDevices : undefined;
   const address = relay.address();
+  const stunPorts = relay.stunServer?.getPorts();
   return {
     ...relay.metrics.snapshot({
       clients,
@@ -121,7 +148,9 @@ export function statusSnapshot(
       adminStatusPath: '/api/admin/status',
       dashboardPath: '/admin',
       p2pEnabled: relay.p2pEnabled,
-      stunPort: relay.stunServer?.address()?.port ?? 0,
+      stunPort: stunPorts?.port ?? 0,
+      stunAltPort: stunPorts?.altPort ?? 0,
+      turnEnabled: isTurnConfigured(relay),
     },
   };
 }

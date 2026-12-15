@@ -2,7 +2,7 @@
 
 import { WebSocket } from 'ws';
 import { detachClient, detachHost } from './sessions.js';
-import { terminateSocket } from './sockets.js';
+import { sendWsPing, terminateSocket } from './sockets.js';
 import type { AttemptWindow, RelayContext, RelaySocket } from './types.js';
 
 /** Close sockets that missed the last ping, and ping the rest. */
@@ -26,11 +26,7 @@ export function heartbeat(relay: RelayContext): void {
       continue;
     }
     socket.isAlive = false;
-    try {
-      socket.ping();
-    } catch {
-      // A socket failing mid-ping is terminated by the next sweep.
-    }
+    sendWsPing(socket);
   }
 }
 
@@ -47,6 +43,7 @@ export function sweep(relay: RelayContext): void {
   forgetExpiredAttempts(relay.pairAttempts, now);
   forgetExpiredAttempts(relay.clientHandshakeAttempts, now);
   forgetExpiredAttempts(relay.hostHandshakeAttempts, now);
+  relay.p2pObservations.prune(now);
   for (const client of [...relay.clients.values()]) {
     if (now - client.lastSeenAt > staleAfter) {
       relay.metrics.recordCleanup('staleClientsPurged');

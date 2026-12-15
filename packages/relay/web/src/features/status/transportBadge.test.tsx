@@ -1,16 +1,15 @@
 import { useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
-import { encodeP2pStreamJson } from '@protocol/p2p';
+import { encodeP2pJson } from '@protocol/p2p';
 import { TerminalProvider, useConnection } from '@/context/TerminalContext';
 import { saveSettings } from '@/features/settings/storage';
 import { ClientsTable } from '@/features/admin/ClientsTable';
+import { HostsTable } from '@/features/admin/HostsTable';
 import { MobileControlSheet } from '@/features/mobile/MobileControlSheet';
 import { MobileStatusBar } from '@/features/mobile/MobileStatusBar';
-import type { MockWebSocket } from '@/test/setup';
+import { MockRTCPeerConnection, type MockWebSocket } from '@/test/setup';
 import { SessionStatusLine } from './SessionStatusLine';
-
-const TEST_CERT_HASH = btoa('0123456789abcdef0123456789abcdef');
 
 function ConnectOnMount() {
   const { connect } = useConnection();
@@ -26,81 +25,33 @@ function latestSocket(): MockWebSocket {
   return list[list.length - 1];
 }
 
-class UiFakeWebTransport {
-  public static instances: UiFakeWebTransport[] = [];
-  public readonly ready: Promise<void>;
-  public readonly closed: Promise<void>;
-  private resolveReady!: () => void;
-  private resolveClosed!: () => void;
-  private controller: ReadableStreamDefaultController<Uint8Array> | null = null;
-  private closedFlag = false;
-
-  constructor(public readonly url: string) {
-    this.ready = new Promise<void>((resolve) => {
-      this.resolveReady = resolve;
-    });
-    this.closed = new Promise<void>((resolve) => {
-      this.resolveClosed = resolve;
-    });
-    UiFakeWebTransport.instances.push(this);
-  }
-
-  public succeed(): void {
-    this.resolveReady();
-  }
-
-  public async createBidirectionalStream(): Promise<{
-    readable: ReadableStream<Uint8Array>;
-    writable: WritableStream<Uint8Array>;
-  }> {
-    return {
-      readable: new ReadableStream<Uint8Array>({
-        start: (c) => {
-          this.controller = c;
-        },
-      }),
-      writable: new WritableStream<Uint8Array>({ write() {} }),
-    };
-  }
-
-  public push(packet: Uint8Array): void {
-    this.controller?.enqueue(packet);
-  }
-
-  public close(): void {
-    if (this.closedFlag) return;
-    this.closedFlag = true;
-    try {
-      this.controller?.close();
-    } catch {
-      // Already closed.
-    }
-    this.resolveClosed();
-  }
+function latestRtc(): MockRTCPeerConnection {
+  const list = (globalThis as unknown as { __rtcPeerConnectionInstances: MockRTCPeerConnection[] })
+    .__rtcPeerConnectionInstances;
+  return list[list.length - 1];
 }
 
 describe('transport mode display across WebUI', () => {
-  let origWt: unknown;
+  let origRtc: unknown;
 
   beforeEach(() => {
     localStorage.clear();
     const list = (globalThis as unknown as { __webSocketInstances: MockWebSocket[] })
       .__webSocketInstances;
     list.length = 0;
-    UiFakeWebTransport.instances = [];
-    origWt = (globalThis as { WebTransport?: unknown }).WebTransport;
+    origRtc = (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = MockRTCPeerConnection;
   });
 
   afterEach(() => {
-    if (origWt === undefined) {
-      delete (globalThis as { WebTransport?: unknown }).WebTransport;
+    if (origRtc === undefined) {
+      delete (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection;
     } else {
-      (globalThis as { WebTransport?: unknown }).WebTransport = origWt;
+      (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = origRtc;
     }
   });
 
-  it('shows 直连中… -> QUIC 直连 -> 中转 (with retry) -> 本地直连 in desktop SessionStatusLine', async () => {
-    (globalThis as { WebTransport?: unknown }).WebTransport = UiFakeWebTransport;
+  it('shows 直连中… -> P2P 直连 (with UDP · IPv6 · host) -> 中转 (with retry) -> 本地直连 in SessionStatusLine', async () => {
     saveSettings({ language: 'zh', token: 'tok-1', wsUrl: '/ws/client' });
     render(
       <TerminalProvider>
@@ -122,40 +73,75 @@ describe('transport mode display across WebUI', () => {
           p2p: {
             enabled: true,
             sessionId: 'p2p_ui_1234',
+            attemptId: 'att_ui_1',
             token: 'tok_ui_0123456789abcdef',
-            certHash: TEST_CERT_HASH,
-            endpoints: [
-              { url: 'https://[2001:db8::1]:48787/herdr', scope: 'ipv6', ipVersion: 'ipv6' },
-            ],
-            connectTimeoutMs: 2500,
+            iceServers: [{ urls: 'stun:stun.example.com:3478' }],
+            strategy: 'standard',
+            hostNatType: 'port_restricted',
+            relayFirst: true,
           },
         }),
       );
+      await Promise.resolve();
+      await Promise.resolve();
     });
 
-    expect(screen.getByTestId('transport-mode-badge').textContent).toBe('直连中…');
+    const negotiatingBadge = screen.getByTestId('transport-mode-badge');
+    expect(negotiatingBadge.getAttribute('data-transport-mode')).toBe('negotiating');
+    expect(negotiatingBadge.textContent).toBe('直连中…');
 
-    // WebTransport connects -> shows QUIC 直连 with QUIC · IPv6 metadata.
-    const wt = UiFakeWebTransport.instances[0];
+    // WebRTC DataChannel opens and completes cutover -> shows P2P 直连 with UDP · IPv6 · host metadata.
+    const pc = latestRtc();
+    pc.setStats([
+      { id: 't1', type: 'transport', selectedCandidatePairId: 'cp1' },
+      {
+        id: 'cp1',
+        type: 'candidate-pair',
+        state: 'succeeded',
+        nominated: true,
+        localCandidateId: 'lc1',
+        remoteCandidateId: 'rc1',
+        currentRoundTripTime: 0.011,
+      },
+      {
+        id: 'lc1',
+        type: 'local-candidate',
+        protocol: 'udp',
+        candidateType: 'host',
+        address: '2001:db8::1',
+      },
+      {
+        id: 'rc1',
+        type: 'remote-candidate',
+        protocol: 'udp',
+        candidateType: 'host',
+        address: '2001:db8::2',
+      },
+    ]);
+
     await act(async () => {
-      wt.succeed();
+      pc.dataChannel!.simulateOpen();
+      pc.dataChannel!.simulateMessage(
+        encodeP2pJson({ type: 'p2p_ready', sessionId: 'p2p_ui_1234', attemptId: 'att_ui_1' }),
+      );
+      ws.simulateMessage(
+        JSON.stringify({ type: 'p2p_cutover', sessionId: 'p2p_ui_1234', attemptId: 'att_ui_1' }),
+      );
       await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-      wt.push(encodeP2pStreamJson({ type: 'p2p_ready', sessionId: 'p2p_ui_1234' }));
       await Promise.resolve();
       await Promise.resolve();
     });
 
     const directBadge = screen.getByTestId('transport-mode-badge');
     expect(directBadge.getAttribute('data-transport-mode')).toBe('direct');
-    expect(directBadge.textContent).toBe('QUIC 直连');
-    expect(directBadge.getAttribute('title')).toContain('QUIC · IPv6');
+    expect(directBadge.textContent).toBe('P2P 直连');
+    expect(directBadge.getAttribute('title')).toContain('WebRTC');
+    expect(directBadge.getAttribute('title')).toContain('UDP · IPv6 · host');
+    expect(directBadge.getAttribute('title')).toContain('端口受限 NAT');
 
-    // Direct stream drops -> falls back to 中转 and clicking sends p2p_retry.
+    // DataChannel drops -> falls back to 中转 and clicking sends p2p_retry.
     await act(async () => {
-      wt.close();
-      await Promise.resolve();
+      pc.dataChannel!.simulateClose();
       await Promise.resolve();
     });
     const relayBadge = screen.getByTestId('transport-mode-badge');
@@ -171,7 +157,7 @@ describe('transport mode display across WebUI', () => {
       .map((s) => JSON.parse(s) as { type: string });
     expect(sent.some((m) => m.type === 'p2p_retry')).toBe(true);
 
-    // Local relay displays 本地直连
+    // Local relay displays 本地直连.
     await act(async () => {
       ws.simulateMessage(
         JSON.stringify({
@@ -186,8 +172,8 @@ describe('transport mode display across WebUI', () => {
     expect(screen.getByTestId('transport-mode-badge').textContent).toBe('本地直连');
   });
 
-  it('shows compact transport indicator in MobileStatusBar and detailed link in MobileControlSheet', () => {
-    delete (globalThis as { WebTransport?: unknown }).WebTransport;
+  it('shows compact transport indicator in MobileStatusBar and detailed WebRTC fallback in MobileControlSheet', () => {
+    delete (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection;
     saveSettings({ language: 'en', token: 'tok-2', wsUrl: '/ws/client' });
     render(
       <TerminalProvider>
@@ -218,13 +204,14 @@ describe('transport mode display across WebUI', () => {
 
     const badges = screen.getAllByTestId('transport-mode-badge');
     expect(badges.every((el) => el.textContent === 'Relay')).toBe(true);
-    expect(badges[0].getAttribute('title')).toContain('WebTransport');
+    expect(badges[0].getAttribute('title')).toContain('WebRTC');
 
     fireEvent.click(screen.getByText('Connection details'));
     expect(screen.getByText('Link')).toBeInTheDocument();
+    expect(screen.getByText(/Browser does not support WebRTC/)).toBeInTheDocument();
   });
 
-  it('renders Direct and Relay transport badges in Admin ClientsTable', () => {
+  it('shows dual_random_symmetric and webrtc_blocked reasons clearly in Admin ClientsTable and host NAT in HostsTable', () => {
     saveSettings({ language: 'zh' });
     render(
       <TerminalProvider>
@@ -235,16 +222,43 @@ describe('transport mode display across WebUI', () => {
               role: 'controller',
               connectedAt: new Date().toISOString(),
               transportMode: 'direct',
-              p2pProtocol: 'quic',
-              p2pIpVersion: 'ipv6',
-              p2pEndpointScope: 'ipv6',
+              p2pProtocol: 'udp',
+              p2pIpFamily: 'ipv4',
+              p2pScope: 'stun',
+              p2pCandidateType: 'srflx',
+              p2pHostNatType: 'full_cone',
+              p2pRttMs: 19,
             },
             {
-              id: 'c-relay',
+              id: 'c-blocked',
               role: 'controller',
               connectedAt: new Date().toISOString(),
               transportMode: 'relay',
-              p2pFallbackReason: 'timeout',
+              p2pFallbackReason: 'webrtc_blocked',
+              p2pFatal: true,
+            },
+            {
+              id: 'c-sym',
+              role: 'viewer',
+              connectedAt: new Date().toISOString(),
+              transportMode: 'relay',
+              p2pFallbackReason: 'dual_random_symmetric',
+              p2pHostNatType: 'symmetric_random',
+              p2pFatal: true,
+            },
+          ]}
+        />
+        <HostsTable
+          hosts={[
+            {
+              id: 'host-nat',
+              hostname: 'devbox',
+              platform: 'linux',
+              status: 'online',
+              connectedAt: new Date().toISOString(),
+              activePtyCount: 1,
+              p2pReady: true,
+              p2pNatType: 'symmetric_sequential',
             },
           ]}
         />
@@ -252,7 +266,15 @@ describe('transport mode display across WebUI', () => {
     );
 
     expect(screen.getByText('连接方式')).toBeInTheDocument();
-    expect(screen.getByText('直连')).toBeInTheDocument();
-    expect(screen.getByText('中转')).toBeInTheDocument();
+    const directCell = screen.getByText('直连').closest('span[title]') as HTMLElement;
+    expect(directCell.getAttribute('title')).toContain('UDP · IPv4 · STUN · srflx');
+    expect(directCell.getAttribute('title')).toContain('19ms');
+
+    const relayCells = screen
+      .getAllByText('中转')
+      .map((el) => el.closest('span[title]') as HTMLElement);
+    expect(relayCells[0].getAttribute('title')).toContain('隐私扩展');
+    expect(relayCells[1].getAttribute('title')).toContain('随机对称 NAT');
+    expect(screen.getByText(/顺序对称 NAT/)).toBeInTheDocument();
   });
 });

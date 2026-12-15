@@ -8,7 +8,16 @@
     "maxHosts": 1024,
     "maxPendingHandshakes": 1024,
     "maxBufferedBytesPerClient": 4194304,
-    "hostReconnectGraceMs": 30000
+    "hostReconnectGraceMs": 30000,
+    "stunPort": 0,
+    "stunAltPort": null,
+    "stunBind": "",
+    "stunHost": "",
+    "stunAltBind": "",
+    "stunAltHost": "",
+    "turnUrls": [],
+    "turnSecret": null,
+    "turnTtlSec": 3600
   },
   "auth": {
     "password": "change-me",

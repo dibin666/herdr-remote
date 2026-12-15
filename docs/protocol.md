@@ -929,55 +929,273 @@ status endpoints list each host's `version`, falling back to the `current` of
 its last `update_status`, and `latestVersion` when that status found a newer
 release; the operator board shows both.
 
-## Direct WebTransport (`p2p_webtransport`)
+## Direct WebRTC (`p2p_webrtc`)
 
 When the relay runs in `remote` mode (or with `RELAY_P2P_ENABLED=1`) and both
-the host connector and browser advertise `"p2p_webtransport"` in their
-`capabilities`, the relay coordinates direct HTTP/3 QUIC (WebTransport)
-connections and serves as the automatic fallback path (no WebRTC):
+the host connector and the browser advertise `"p2p_webrtc"`
+(`CAPABILITY.p2pWebrtc`) in their `capabilities`, the relay coordinates
+peer-to-peer WebRTC DataChannel upgrades while keeping the relay WebSocket as
+the instant-startup and automatic fallback transport. The host runs pure-TS
+`werift` (lazy-loaded, zero native P2P dependencies) and the browser uses
+standard `RTCPeerConnection` (desktop + iOS/Android Safari and Chrome).
 
-1. **Host advertisement**: The host starts a shared dual-stack UDP HTTP/3
-   WebTransport server (`Http3Server`) with an ephemeral 10-day self-signed
-   ECDSA P-256 certificate (rotated every 7 days) and sends
-   `{ type: "host_p2p_endpoints", certHash, endpoints }` to the relay.
-   `certHash` is the base64 SHA-256 digest of the DER certificate (for browser
-   `serverCertificateHashes`), and `endpoints` lists clean LAN, VPN/mesh,
-   global IPv6, NAT-PMP, STUN, and operator-supplied custom `https://…/herdr`
-   URLs. STUN discovery probes configured STUN servers on separate ephemeral
-   sockets first so proxied overseas probes never pollute the QUIC UDP socket.
-2. **Bootstrap**: `ready` (and `session_restarted`) carries `relayMode` and a
-   `p2p` block (`{ enabled, sessionId, token, certHash, endpoints,
-   connectTimeoutMs }`). The matching `session_start` sent to the host carries
-   `p2pPending: true`, `p2pSessionId`, `p2pToken`, and `clientIp`. The host
-   registers the single-use token, sends best-effort UDP pinhole packets to
-   `clientIp` (for address-restricted NAT2 / stateful IPv6 firewalls), and
-   briefly holds early PTY output so zero data bytes traverse the relay when
-   direct QUIC connects.
-3. **Endpoint racing & authentication**: The browser races `new WebTransport(url,
-   { serverCertificateHashes })` across scope tiers (`custom`, `lan`, `vpn`,
-   `ipv6`, `upnp`, `stun`), cancels losers on first `ready`, opens a single
-   ordered bidirectional stream, and sends `{ type: "p2p_hello", sessionId,
-   token }`.
-   - If the host is still in `p2p_pending`, it verifies `token` in constant time,
-     replies `{ type: "p2p_ready", sessionId }` on the QUIC stream, and flushes
-     buffered PTY output directly.
-   - If the stream already fell back to relayed WebSocket traffic (after
-     `connectTimeoutMs` or a later retry), the host holds new output and sends
-     `{ type: "p2p_cutover", sessionId }` on the TCP-ordered relay WebSocket;
-     once the browser sees the marker and sends `{ type: "p2p_cutover_ack",
-     sessionId }` on the QUIC stream, the host switches cleanly to direct
-     delivery with zero reordered or duplicated ANSI bytes.
-4. **Length-prefixed stream framing**: Frames on the bidirectional QUIC stream
-   use a 5-byte header: 1-byte kind (`0x00` = binary PTY payload, `0x01` = UTF-8
-   JSON) followed by a big-endian `uint32` payload byte length (capped at
-   `P2P_MAX_MESSAGE_BYTES = 8 MiB`).
-5. **Fallback & retries**: If direct QUIC fails, times out, or closes, both ends
-   fall back seamlessly to the relay WebSocket and report
-   `{ type: "p2p_transport", mode: "direct" | "relay", endpointScope?, protocol:
-   "quic", ipVersion?, reason? }` so `/api/status` and `/api/admin/status`
-   reflect live transport state and fallback reasons. Background or manual
-   retries send `{ type: "p2p_retry" }`, prompting the relay to mint fresh
-   credentials via `p2p_prepare` (to host) and `p2p_retry_ready` (to browser).
-6. **Built-in STUN**: Setting `RELAY_STUN_PORT` (e.g. `3478`) starts a stateless
-   RFC 5389 UDP STUN Binding Server (IPv4 + IPv6) inside `herdr-remote-relay`
-   and prepends it ahead of `RELAY_ICE_SERVERS`.
+### 1. Host discovery, NAT profiling & AutoNAT v2 (`host_ready.p2p` / `host_p2p_status` / `p2p_probe_result`)
+
+On host authentication, the relay attaches a `p2p` configuration object
+(`HostReadyP2pConfig`) to `host_ready`:
+
+```json
+{
+  "type": "host_ready",
+  "hostId": "host-example",
+  "p2p": {
+    "enabled": true,
+    "stunPort": 3478,
+    "stunAltPort": 3479,
+    "stunHost": "herdr.example.com",
+    "stunAltHost": "203.0.113.11",
+    "iceServers": [{ "urls": "stun:herdr.example.com:3478" }],
+    "companionStunServers": [
+      "stun:stun.miwifi.com:3478",
+      "stun:stun.chat.bilibili.com:3478",
+      "stun:stun.cloudflare.com:3478",
+      "stun:stun.l.google.com:19302"
+    ],
+    "probeNonce": "..."
+  }
+}
+```
+
+- **Built-in dual-port STUN & companion pool**: Setting `RELAY_STUN_PORT`
+  (e.g. `3478`) starts a dual-stack IPv4/IPv6 RFC 5389/5780 UDP STUN server
+  inside `herdr-remote-relay`. `RELAY_STUN_ALT_PORT` automatically defaults to
+  `stunPort + 1` (`3479`, or `0` to disable) for Change-Port classification;
+  configuring `RELAY_STUN_ALT_BIND` / `RELAY_STUN_ALT_HOST` adds a second IP
+  for full 2-IP × 2-port RFC 5780 `OTHER-ADDRESS` and Change-IP responses.
+  `companionStunServers` supplements relay STUN with a domestic + global pool
+  (`DEFAULT_COMPANION_STUN_SERVERS`).
+- **Host NAT profile (`host_p2p_status`)**: The host probes the fastest STUN
+  servers, classifies its NAT behavior (`natType`: `open`, `full_cone`,
+  `address_restricted`, `port_restricted`, `symmetric_sequential`,
+  `symmetric_random`, `udp_blocked`, or `unknown`) and sequential `portStride`,
+  probes global IPv6 reachability (`ipv6Status`: `open`, `firewalled`, `none`),
+  attempts router port mapping (`PCP` → `NAT-PMP` → `UPnP IGD` for UDP and TCP,
+  reporting `upnpMapped: { udp, tcp }`), advertises RFC 6544 passive ICE-TCP
+  support (`iceTcpEnabled`), and publishes:
+
+```json
+{
+  "type": "host_p2p_status",
+  "ready": true,
+  "natType": "port_restricted",
+  "portStride": 2,
+  "ipv6Status": "open",
+  "upnpMapped": { "udp": true, "tcp": false },
+  "iceTcpEnabled": true,
+  "probeCandidates": [
+    { "ip": "203.0.113.42", "port": 51820, "proto": "udp", "scope": "upnp" }
+  ]
+}
+```
+
+- **AutoNAT v2 dial-back (`p2p_probe_result`)**: When `host_p2p_status` carries
+  `probeCandidates` (at most `P2P_MAX_PROBE_CANDIDATES = 8`), the relay runs
+  SSRF-safe UDP/TCP dial-back probes against public IPs only (strictly blocking
+  loopback, RFC 1918, link-local/metadata, CGNAT, Clash Fake-IP, ULA, multicast,
+  and IPv4-mapped bypasses, rate-limited with a 5 s cooldown and single
+  in-flight guard). Probes carry `probeNonce` (`HERDR-PROBE1\0` /
+  `HERDR-PROBE-ACK1\0`, verified in constant time) and return:
+
+```json
+{
+  "type": "p2p_probe_result",
+  "results": [
+    { "ip": "203.0.113.42", "port": 51820, "proto": "udp", "reachable": true }
+  ]
+}
+```
+
+  The host uses dial-back results to verify genuine IPv6 openness and detect
+  double NAT behind UPnP routers, then republishes `host_p2p_status`. Whenever
+  the host newly becomes `ready` or materially changes its NAT/IPv6/UPnP/probe
+  profile, the relay automatically nudges eligible non-fatal relayed browsers
+  with fresh attempts (`p2p_prepare` followed by `p2p_retry_ready`). The host
+  also rescans network interfaces periodically and repeats discovery on changes.
+
+### 2. WSS-first instant startup, ordering & strategy (`session_start.p2p` / `ready.p2p`)
+
+Terminal I/O always begins immediately over the relay WebSocket (`relayFirst:
+true`) so the user never waits on ICE gathering before seeing output. WebRTC
+negotiates in parallel in the background.
+
+To prevent browser offers from racing ahead of host session registration, the
+relay **always sends `session_start` to the host strictly before sending `ready`
+to the browser** (and sends `p2p_prepare` to the host strictly before
+`p2p_retry_ready` to the browser on retries). Initial `ready.p2p` is attached
+once the host has reported `host_p2p_status` with `ready: true`:
+
+- **Relay → Host (`session_start.p2p` / `p2p_prepare`)**:
+  `{ sessionId, attemptId, token, clientIp?, clientRttMs?, iceServers,
+  startDelayMs?, strategy }`.
+- **Relay → Browser (`ready.p2p` / `session_restarted.p2p` / `p2p_retry_ready`)**:
+  `{ enabled: true, attemptId, sessionId, token, iceServers, startDelayMs?,
+  strategy, hostNatType?, relayFirst: true }`.
+
+For each host + browser pair, the relay's strategy engine:
+
+1. **Selects `strategy`** from `host_p2p_status`, cached/observed browser NAT
+   (learned passively from trickled `srflx` candidates and prior retry reports),
+   and TURN availability:
+   - `standard`: normal ICE-UDP + ICE-TCP negotiation.
+   - `tcp_preferred`: host UDP is blocked and `iceTcpEnabled` is true; trims
+     STUN wait so ICE-TCP establishes quickly.
+   - `predict_host_ports`: host is behind `symmetric_sequential` NAT.
+   - `predict_browser_ports`: host is restricted cone and browser is suspected
+     or observed symmetric NAT.
+   - `skip_hopeless`: both peers are behind `symmetric_random` NAT with no UPnP,
+     open IPv6, or TURN; both sides skip WebRTC immediately and report
+     `fallbackReason: "dual_random_symmetric"` (`fatal: true`).
+2. **Synchronizes hole-punching (`startDelayMs`)**: DCUtR-inspired RTT/2
+   compensation holds the peer with the shorter EWMA WebSocket ping/pong RTT
+   back by `|browserRtt - hostRtt| / 2` (capped at `250 ms`) so both peers send
+   initial ICE checks at roughly the same instant.
+3. **Curates `iceServers`** (up to `P2P_MAX_ICE_SERVERS = 8`): relay primary +
+   secondary STUN ports (and alt IP if configured), 1–2 fast companion STUNs
+   (up to 4 when built-in STUN is off), plus freshly minted ephemeral HMAC-SHA1
+   TURN REST credentials when `RELAY_TURN_URLS` and `RELAY_TURN_SECRET` are set.
+
+### 3. Bidirectional Trickle ICE (`p2p_signal`) & host NAT traversal
+
+The **browser is the offerer** and creates an ordered, reliable DataChannel
+labeled `P2P_DC_LABEL = "herdr-p2p"` (`binaryType = "arraybuffer"`). Both sides
+exchange Trickle ICE messages over the relay WebSocket:
+
+```json
+{
+  "type": "p2p_signal",
+  "sessionId": "p2p-…",
+  "attemptId": "att-…",
+  "signal": {
+    "kind": "candidate",
+    "candidate": "candidate:…",
+    "sdpMid": "0",
+    "sdpMLineIndex": 0
+  }
+}
+```
+
+`signal` is one of four discriminated payloads: `{ "kind": "offer", "sdp" }`,
+`{ "kind": "answer", "sdp" }`, `{ "kind": "candidate", "candidate", "sdpMid"?,
+"sdpMLineIndex"? }`, or `{ "kind": "end_of_candidates" }`. Host-originated
+signals also carry `clientId` / `streamId` on the host-relay hop.
+
+- **Strict validation & Fake-IP filtering**: The relay and both peers require
+  active matching `sessionId` and `attemptId`, enforce size ceilings
+  (`P2P_MAX_SDP_BYTES = 65_536`, `P2P_MAX_CANDIDATE_BYTES = 1_024`,
+  `P2P_MAX_MID_LENGTH = 64`), and drop candidates whose address matches
+  `isBlockedCandidateIp` — including Clash/Mihomo/Sing-box Fake-IP
+  (`198.18.0.0/15`, `fdfe:dcba:9876::/48`), unspecified, loopback, link-local,
+  and multicast/broadcast ranges — while allowing RFC 6762 `.local` mDNS names
+  emitted by browsers. The host also excludes blocked/virtual/Docker local
+  interfaces via `iceFilterCandidatePair`.
+- **UPnP IGD / PCP / NAT-PMP trickling**: As `werift` gathers private IPv4 host
+  candidates (UDP and passive TCP), the host requests router port mappings in
+  order `PCP` (RFC 6887) → `NAT-PMP` (RFC 6886) → `UPnP IGD` (v1/v2), renews
+  leases at 50% lifetime, unmaps them on teardown, and trickles synthesized
+  RFC 8839 `srflx` candidates (`candidate:upnpu…` / `candidate:upnpt…`) before
+  sending `end_of_candidates`.
+- **RFC 6544 ICE-TCP passive**: Enabled on the host by default (`iceUseTcp` +
+  `iceTcpPassive`) without binding external mapped IPs on the local TCP socket
+  (avoiding `EADDRNOTAVAIL`), allowing direct TCP DataChannels when UDP is
+  blocked or heavily throttled. Setting `HERDR_REMOTE_DIRECT_PORT` pins host
+  ICE sockets to a 64-port `icePortRange` starting at that port.
+- **Symmetric NAT port-stride prediction**:
+  - Under `predict_host_ports` (or `symmetric_sequential` host NAT), the host
+    trickles up to 10 predicted local `srflx` candidates derived from its
+    measured `portStride`.
+  - When observing 2+ browser `srflx` candidates across distinct STUN servers,
+    the host classifies browser NAT behavior and, for `symmetric_sequential`,
+    injects up to 24 predicted remote candidates into `werift` while withholding
+    the remote `end_of_candidates` (`null`) marker until predictions are added
+    (RFC 8838).
+
+### 4. DataChannel framing (`herdr-p2p`), authentication & lossless cutover
+
+All messages on the `herdr-p2p` DataChannel use a 5-byte length-prefixed header
+(`P2P_FRAME_HEADER_BYTES = 5`): 1-byte kind (`0x00` = raw binary PTY payload,
+`0x01` = UTF-8 JSON control message) followed by a big-endian `uint32` payload
+byte length (capped at `P2P_MAX_MESSAGE_BYTES = 8 MiB`).
+
+- **Chunking & backpressure**: Outbound frames exceeding `P2P_DC_CHUNK_BYTES =
+  16_384` (16 KiB) are sliced into ≤ 16 KiB SCTP messages (`chunkP2pFrame`) so
+  large Kitty graphics frames, fonts, and uploads stay below every browser's
+  SCTP `maxMessageSize`. Both peers pause sending when `bufferedAmount >=
+  P2P_DC_BUFFERED_HIGH_BYTES` (`524_288`) and resume on `bufferedAmountLow`
+  (`P2P_DC_BUFFERED_LOW_BYTES = 65_536`). Receivers reassemble chunks in O(N)
+  via `P2pFrameDecoder`.
+- **Authentication & lossless ordered cutover**:
+  1. On DataChannel `open`, the browser sends `{ "type": "p2p_hello",
+     "sessionId", "attemptId", "token" }` on the DataChannel.
+  2. The host validates the single-use `token` in constant time (within
+     `4_000 ms` of open and `30_000 ms` of issuance, consuming it immediately),
+     replies `{ "type": "p2p_ready", "sessionId", "attemptId" }` on the
+     DataChannel, places the stream into `cutover` (holding new PTY output up
+     to 4 MiB), and sends `{ "type": "p2p_cutover", "sessionId", "attemptId" }`
+     over the TCP-ordered **relay WebSocket**.
+  3. Because `p2p_cutover` travels behind all previously queued relayed PTY
+     frames, the browser drains every earlier relayed byte first, switches
+     stream I/O to the DataChannel upon receiving `p2p_cutover`, and replies
+     `{ "type": "p2p_cutover_ack", "sessionId", "attemptId" }` on the
+     **DataChannel**.
+  4. On `p2p_cutover_ack`, the host transitions to `direct` and flushes held
+     PTY output over the DataChannel — guaranteeing zero reordered, duplicated,
+     or dropped ANSI bytes. If cutover times out (`2_000 ms`) or the hold buffer
+     overflows, the host flushes held output over the relay WebSocket and
+     reports `cutover_failed`.
+- **Direct vs. relay routing**: Once `direct`, raw binary PTY I/O and
+  per-stream transfers (font chunks/subsets, directory listings/downloads,
+  chunked paste, link/clipboard forwarding, stream errors) travel directly over
+  DTLS-encrypted SCTP with zero data bytes crossing the relay. Signaling and
+  coordination (`p2p_signal`, `p2p_report`, `p2p_retry`) and workstation-wide
+  broadcasts (`agent_status`, `update_status`) remain on the relay WebSocket.
+
+### 5. Telemetry (`p2p_report` / `p2p_state`), fatal fallbacks & retries
+
+Both browser and host inspect `RTCPeerConnection.getStats()` on direct connect
+and report state changes to the relay with `p2p_report`:
+
+```json
+{
+  "type": "p2p_report",
+  "sessionId": "p2p-…",
+  "attemptId": "att-…",
+  "mode": "direct",
+  "scope": "upnp",
+  "protocol": "udp",
+  "ipFamily": "ipv4",
+  "candidateType": "srflx",
+  "hostNatType": "port_restricted",
+  "browserNatType": "port_restricted",
+  "strategy": "standard",
+  "rttMs": 18
+}
+```
+
+The relay sanitizes and merges reports (preserving authoritative host scopes
+such as `upnp` / `custom`), updates `/api/status` and `/api/admin/status`
+(`HostInfo.p2p*` and `ConnectedClientInfo.p2p*`), feeds its NAT observation
+cache, and mirrors the reconciled state to the other peer as `p2p_state`.
+
+- **Fallback reasons (`P2pFallbackReason`)**: `webrtc_unsupported`,
+  `webrtc_blocked`, `dual_random_symmetric`, `udp_blocked`, `stun_unreachable`,
+  `ice_failed`, `timeout`, `disconnected`, `p2p_disabled`, `host_unavailable`,
+  `cutover_failed`. Privacy extensions that break WebRTC (constructor throws or
+  zero local candidates gathered) are classified as `webrtc_blocked`.
+- **Fatal failures & smart retry (`P2pFatalFallbackReasons`)**: Deterministic
+  failures (`webrtc_unsupported`, `webrtc_blocked`, `dual_random_symmetric`,
+  `udp_blocked`, `p2p_disabled`) carry `fatal: true`. Non-fatal fallbacks retry
+  with exponential backoff (`P2P_RETRY_INITIAL_MS = 5_000` up to
+  `P2P_RETRY_MAX_MS = 60_000`) via `{ "type": "p2p_retry", "browserNatType"?,
+  "reason"? }` (rate-limited to 20 requests/minute per window). When
+  `fatal: true`, periodic backoff stops until a network `online` event, a
+  relay-initiated `p2p_retry_ready`, or an explicit user retry.

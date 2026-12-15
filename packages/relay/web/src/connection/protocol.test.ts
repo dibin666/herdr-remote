@@ -101,7 +101,7 @@ describe('HerdrClientAdapter Protocol', () => {
       pairCode: 'TEST12',
       cols: 100,
       rows: 40,
-      capabilities: ['host_handoff'],
+      capabilities: ['host_handoff', 'p2p_webrtc'],
     });
   });
 

@@ -2,12 +2,8 @@
 // relay: detaching, host hand-off and the reconnect grace period.
 
 import { WebSocket } from 'ws';
-import {
-  buildP2pBootstrap,
-  generateP2pToken,
-  isP2pAvailable,
-  resolveRelayIceServers,
-} from './p2p-proxy.js';
+import type { P2pBootstrapConfig } from '../protocol/index.js';
+import { prepareP2pAttempt } from './p2p-proxy.js';
 import { closeSocket, isOpen, jsonSend, randomId, terminateSocket } from './sockets.js';
 import { broadcastToClients, notifyHostClientCount } from './transport.js';
 import type { RelayClient, RelayContext, RelayHost } from './types.js';
@@ -55,18 +51,14 @@ export function releaseSession(
   client.pasteUploads?.clear();
 }
 
-/** Start a dedicated PTY session for one attached client. */
+/** Start a dedicated PTY session for one attached client, sending `session_start` before any browser P2P bootstrap. */
 export function startSession(
   relay: RelayContext,
   host: RelayHost,
   client: RelayClient | null | undefined,
-  {
-    restarted = false,
-    p2pSessionId,
-    p2pToken,
-  }: { restarted?: boolean; p2pSessionId?: string; p2pToken?: string } = {},
-): void {
-  if (!client || !isOpen(host.ws)) return;
+  { restarted = false }: { restarted?: boolean } = {},
+): P2pBootstrapConfig | undefined {
+  if (!client || !isOpen(host.ws)) return undefined;
   const streamId = randomId('session');
   let streamIndex: number | null = null;
   if (host.binaryFrameV2) {
@@ -75,24 +67,26 @@ export function startSession(
       host.streamIndices.set(streamIndex, client.id);
     }
   }
-  const canP2p = isP2pAvailable(relay, host, client);
-  const resolvedP2pSessionId = canP2p ? p2pSessionId || randomId('p2p') : undefined;
-  const resolvedP2pToken = canP2p ? p2pToken || generateP2pToken() : undefined;
-  client.transportMode = canP2p ? 'connecting' : relay.relayMode === 'local' ? 'local' : 'relay';
-  client.p2pEndpointScope = undefined;
-  client.p2pProtocol = undefined;
-  client.p2pIpVersion = undefined;
-  client.p2pFallbackReason = undefined;
+  const prepared = prepareP2pAttempt(relay, host, client);
+  if (!prepared) {
+    client.transportMode = relay.relayMode === 'local' ? 'local' : 'relay';
+    client.p2pDetails = undefined;
+  }
   client.session = {
     streamId,
     streamIndex,
     cols: client.cols,
     rows: client.rows,
     ready: false,
-    ...(resolvedP2pSessionId ? { p2pSessionId: resolvedP2pSessionId } : {}),
+    ...(prepared
+      ? {
+          p2pSessionId: prepared.sessionId,
+          p2pAttemptId: prepared.attemptId,
+          p2pStrategy: prepared.hostParams.strategy,
+        }
+      : {}),
   };
   relay.streams.set(streamId, client.id);
-  const iceServers = canP2p ? resolveRelayIceServers(relay) : undefined;
   jsonSend(host.ws, {
     type: 'session_start',
     clientId: streamId,
@@ -101,18 +95,9 @@ export function startSession(
     rows: Math.max(MIN_SESSION_ROWS, client.rows),
     role: 'controller',
     ...(streamIndex !== null ? { streamIndex } : {}),
-    ...(canP2p && resolvedP2pSessionId && resolvedP2pToken
-      ? {
-          p2pPending: true,
-          p2pSessionId: resolvedP2pSessionId,
-          p2pToken: resolvedP2pToken,
-          ...(client.ip ? { clientIp: client.ip } : {}),
-          iceServers,
-        }
-      : {}),
+    ...(prepared ? { p2p: prepared.hostParams } : {}),
   });
   if (restarted) {
-    const p2p = buildP2pBootstrap(relay, host, client, resolvedP2pSessionId, resolvedP2pToken);
     jsonSend(client.ws, {
       type: 'session_restarted',
       streamId,
@@ -130,9 +115,10 @@ export function startSession(
       hostVersion: host.version,
       ...(host.herdrPrefixKeys ? { herdrPrefixKeys: host.herdrPrefixKeys } : {}),
       relayMode: relay.relayMode,
-      ...(p2p ? { p2p } : {}),
+      ...(prepared ? { p2p: prepared.browserBootstrap } : {}),
     });
   }
+  return prepared?.browserBootstrap;
 }
 
 /**

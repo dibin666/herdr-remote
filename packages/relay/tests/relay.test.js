@@ -79,6 +79,8 @@ test('relay info identifies local and operator-facing deployments without creden
     remoteAdminUrl: null,
     p2pEnabled: false,
     stunPort: 0,
+    stunAltPort: 0,
+    turnEnabled: false,
   });
 });
 
@@ -235,7 +237,8 @@ test('the content security policy lets the page draw its own data: icons', async
   const response = await fetch(`http://127.0.0.1:${address.port}/api/info`);
   const policy = response.headers.get('content-security-policy') || '';
   assert.match(policy, /img-src 'self' data:/);
-  assert.match(policy, /connect-src [^;]*\bhttps:/);
+  assert.match(policy, /connect-src 'self' ws: wss:(;|$)/);
+  assert.doesNotMatch(policy, /connect-src [^;]*\bhttps:/);
   assert.match(policy, /script-src 'self'(;|$)/);
 });
 

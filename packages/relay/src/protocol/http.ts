@@ -1,7 +1,18 @@
 // Bodies of the relay's HTTP API: GET /api/info, /api/status and
 // /api/admin/status, and POST /api/pair/start. Browser-safe: types only.
 
-import type { P2pEndpointScope, P2pIpVersion, P2pProtocol, TransportMode } from './p2p.js';
+import type {
+  P2pCandidateType,
+  P2pFallbackReason,
+  P2pIpFamily,
+  P2pIpv6Status,
+  P2pNatType,
+  P2pProtocol,
+  P2pScope,
+  P2pStrategy,
+  P2pUpnpMapped,
+  TransportMode,
+} from './p2p.js';
 
 export interface RelayInfoResponse {
   ok: boolean;
@@ -14,6 +25,8 @@ export interface RelayInfoResponse {
   publicUrl?: string;
   p2pEnabled?: boolean;
   stunPort?: number;
+  stunAltPort?: number;
+  turnEnabled?: boolean;
 }
 
 export interface RelayMetadata {
@@ -33,6 +46,8 @@ export interface RelayMetadata {
   hostReconnectGraceMs?: number;
   p2pEnabled?: boolean;
   stunPort?: number;
+  stunAltPort?: number;
+  turnEnabled?: boolean;
 }
 
 export interface ConnectedClientInfo {
@@ -48,12 +63,18 @@ export interface ConnectedClientInfo {
   lastPingAt?: string | null;
   bytesReceived?: number;
   bytesSent?: number;
-  /** Active data path for this window: direct WebTransport, relayed, connecting, or local. */
+  /** Active data path for this window: direct WebRTC, relayed, negotiating, connecting, or local. */
   transportMode?: TransportMode;
-  p2pEndpointScope?: P2pEndpointScope;
+  p2pScope?: P2pScope;
   p2pProtocol?: P2pProtocol;
-  p2pIpVersion?: P2pIpVersion;
-  p2pFallbackReason?: string;
+  p2pIpFamily?: P2pIpFamily;
+  p2pCandidateType?: P2pCandidateType;
+  p2pStrategy?: P2pStrategy;
+  p2pHostNatType?: P2pNatType;
+  p2pBrowserNatType?: P2pNatType;
+  p2pFallbackReason?: P2pFallbackReason | string;
+  p2pFatal?: boolean;
+  p2pRttMs?: number;
 }
 
 /**
@@ -89,6 +110,12 @@ export interface HostInfo {
   version?: string | null;
   /** A newer release the host found on npm, if it found one. */
   latestVersion?: string | null;
+  p2pReady?: boolean;
+  p2pNatType?: P2pNatType;
+  p2pPortStride?: number;
+  p2pIpv6Status?: P2pIpv6Status;
+  p2pUpnpMapped?: P2pUpnpMapped;
+  p2pIceTcpEnabled?: boolean;
 }
 
 export interface PtyInfo {

@@ -156,18 +156,18 @@ test('scoped ESM dependencies whose exports hide ./package.json are still carrie
   const target = path.join(root, 'herdr-remote');
   const deps = {
     'node-pty': '^1.1.0',
-    '@fails-components/webtransport': '^1.6.13',
+    '@scope/esm-dep': '^1.0.0',
   };
   writeTree(target, {
     'package.json': manifest('1.0.0', deps),
     'dist/old.js': 'old',
     'node_modules/node-pty/package.json': '{"name":"node-pty"}',
-    'node_modules/@fails-components/webtransport/package.json': JSON.stringify({
-      name: '@fails-components/webtransport',
+    'node_modules/@scope/esm-dep/package.json': JSON.stringify({
+      name: '@scope/esm-dep',
       type: 'module',
       exports: { '.': { node: { import: './dist/index.js' } } },
     }),
-    'node_modules/@fails-components/webtransport/dist/index.js': 'export {};',
+    'node_modules/@scope/esm-dep/dist/index.js': 'export {};',
   });
   const release = {
     ...RELEASE,
@@ -187,10 +187,7 @@ test('scoped ESM dependencies whose exports hide ./package.json are still carrie
 
   assert.equal(result.ok, true, result.output);
   assert.equal(
-    fs.readFileSync(
-      path.join(target, 'node_modules/@fails-components/webtransport/dist/index.js'),
-      'utf8',
-    ),
+    fs.readFileSync(path.join(target, 'node_modules/@scope/esm-dep/dist/index.js'), 'utf8'),
     'export {};',
   );
 });

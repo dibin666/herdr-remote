@@ -38,7 +38,7 @@ export interface SessionState {
   herdrPrefixKeys?: string[];
   /** The host terminal's own colors, or null when the host could not report them. */
   hostPalette: HostTerminalPalette | null;
-  /** Active data transport mode (direct WebTransport QUIC, relay fallback, connecting, or local). */
+  /** Active data transport mode (direct WebRTC, negotiating, relay fallback, or local). */
   transportMode: TransportMode;
   transportDetails: P2pTransportDetails;
   p2pSupported: boolean;
@@ -166,11 +166,16 @@ export function sessionReducer(state: SessionState, event: SessionEvent): Sessio
         hostPalette: message.terminalPalette || null,
         p2pSupported: Boolean(message.p2p?.enabled),
         transportMode: message.p2p?.enabled
-          ? 'connecting'
+          ? 'negotiating'
           : message.relayMode === 'local'
             ? 'local'
             : 'relay',
-        transportDetails: {},
+        transportDetails: message.p2p?.enabled
+          ? {
+              ...(message.p2p.hostNatType ? { hostNatType: message.p2p.hostNatType } : {}),
+              ...(message.p2p.strategy ? { strategy: message.p2p.strategy } : {}),
+            }
+          : {},
       };
     }
     case 'hostReconnecting':
@@ -210,9 +215,11 @@ export function sessionReducer(state: SessionState, event: SessionEvent): Sessio
         transportMode: event.mode,
         transportDetails: event.details,
         p2pSupported:
-          event.mode === 'connecting' || event.mode === 'direct'
+          event.mode === 'connecting' || event.mode === 'negotiating' || event.mode === 'direct'
             ? true
-            : event.mode === 'local'
+            : event.mode === 'local' ||
+                event.details.fallbackReason === 'webrtc_unsupported' ||
+                event.details.fallbackReason === 'p2p_disabled'
               ? false
               : state.p2pSupported,
       };

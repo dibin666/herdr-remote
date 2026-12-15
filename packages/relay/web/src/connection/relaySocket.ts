@@ -52,9 +52,11 @@ export abstract class RelaySocket extends AdapterEvents {
     super();
     this.config = { ...config };
     this.p2p = new P2pTransport({
-      sendRelayRetry: () => this.sendRelayOnlyJson({ type: 'p2p_retry' }),
-      sendRelayTransport: (mode, meta) =>
-        this.sendRelayOnlyJson({ type: 'p2p_transport', mode, ...meta }),
+      sendRelayRetry: (reason) =>
+        this.sendRelayOnlyJson({ type: 'p2p_retry', ...(reason ? { reason } : {}) }),
+      sendRelaySignal: (sessionId, attemptId, signal) =>
+        this.sendRelayOnlyJson({ type: 'p2p_signal', sessionId, attemptId, signal }),
+      sendRelayReport: (report) => this.sendRelayOnlyJson({ type: 'p2p_report', ...report }),
       onBeforeCutover: () => this.flushInput(),
       onBinaryData: (data) => {
         this.lastInboundAt = Date.now();
@@ -215,7 +217,7 @@ export abstract class RelaySocket extends AdapterEvents {
    * Recover when the page wakes or comes back online. Live-looking sockets are
    * probed rather than blindly dropped so a healthy PTY keeps its tab state.
    */
-  public wake(_reason: string): void {
+  public wake(reason: string): void {
     if (
       this.isManuallyClosed ||
       !this.config.autoReconnect ||
@@ -246,8 +248,9 @@ export abstract class RelaySocket extends AdapterEvents {
       now - this.lastInboundAt > this.pingIntervalMs() + 2000
     ) {
       this.probeLiveness();
-    } else if (socket.readyState === WebSocket.OPEN && this.p2p.canRetry()) {
-      this.p2p.retryNow();
+    } else if (socket.readyState === WebSocket.OPEN) {
+      if (reason === 'online') this.p2p.handleOnline();
+      else if (this.p2p.canAutoRetry()) this.p2p.retryNow(false);
     }
   }
 

@@ -1,6 +1,6 @@
 // Validates and dispatches browser JSON messages arriving directly over a
-// WebTransport bidirectional stream, enforcing the same bounds and rate limits
-// the relay applies on the proxied WebSocket path.
+// WebRTC DataChannel, enforcing the same bounds and rate limits the relay
+// applies on the proxied WebSocket path.
 
 import {
   type ClientJsonMessage,

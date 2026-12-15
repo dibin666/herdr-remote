@@ -1,7 +1,7 @@
 // Routes JSON messages received from the relay WebSocket to the connector's
 // subsystems so HostConnector stays focused on socket lifecycle and keepalive.
 
-import type { RelayToHostMessage } from 'herdr-remote-relay/protocol';
+import type { HostReadyP2pConfig, RelayToHostMessage } from 'herdr-remote-relay/protocol';
 import type { PasteUploads } from '../pasted-files.js';
 import { openAdminTabFor } from './admin-tab.js';
 import type { FontServer } from './font-server.js';
@@ -33,7 +33,7 @@ export interface RelayMessageTargets {
   onHostReady(message: {
     clientCount?: number;
     capabilities?: unknown;
-    iceServers?: unknown;
+    p2p?: HostReadyP2pConfig;
   }): void;
   onClientCount(value: unknown): void;
   onSessionStart(
@@ -85,11 +85,17 @@ export function dispatchRelayMessage(
       targets.pasteUploads.drop(streamId);
       return undefined;
     }
+    case 'p2p_probe_result':
+      targets.p2p.handleProbeResult(message);
+      return undefined;
     case 'p2p_prepare':
       targets.p2p.handlePrepare(message);
       return undefined;
-    case 'p2p_transport':
-      targets.p2p.handleTransport(message);
+    case 'p2p_signal':
+      targets.p2p.handleSignal(message);
+      return undefined;
+    case 'p2p_state':
+      targets.p2p.handleState(message);
       return undefined;
     case 'resize':
       targets.sessions.resize(message);

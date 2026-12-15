@@ -3,6 +3,8 @@ import { vi, beforeEach } from 'vitest';
 import { clearMemoryStorage } from '@/shared/lib/browserStorage';
 
 beforeEach(() => {
+  rtcPeerConnectionInstances.length = 0;
+  MockRTCPeerConnection.throwOnConstruct = null;
   try {
     localStorage.clear();
     sessionStorage.clear();
@@ -122,6 +124,174 @@ const webSocketInstances: MockWebSocket[] = [];
 (globalThis as unknown as { __webSocketInstances: MockWebSocket[] }).__webSocketInstances =
   webSocketInstances;
 global.WebSocket = MockWebSocket as unknown as typeof WebSocket;
+
+/**
+ * Inert WebRTC DataChannel + PeerConnection mocks for jsdom. Nothing fires on
+ * its own until a test drives ICE candidates, answers, stats, or DataChannel
+ * frames directly.
+ */
+export class MockRTCDataChannel {
+  public readonly ordered: boolean;
+  public binaryType: BinaryType = 'arraybuffer';
+  public readyState: RTCDataChannelState = 'connecting';
+  public bufferedAmount = 0;
+  public bufferedAmountLowThreshold = 0;
+  public sentChunks: Uint8Array[] = [];
+  public autoIncrementBufferedAmount = false;
+  public onopen: ((ev: Event) => void) | null = null;
+  public onmessage: ((ev: MessageEvent) => void) | null = null;
+  public onbufferedamountlow: ((ev: Event) => void) | null = null;
+  public onclose: ((ev: Event) => void) | null = null;
+  public onerror: ((ev: Event) => void) | null = null;
+
+  constructor(
+    public readonly label: string,
+    init?: RTCDataChannelInit,
+  ) {
+    this.ordered = init?.ordered ?? true;
+  }
+
+  public send(data: ArrayBufferView | ArrayBuffer | string): void {
+    if (this.readyState !== 'open') {
+      throw new Error('RTCDataChannel is not open');
+    }
+    let bytes: Uint8Array;
+    if (typeof data === 'string') {
+      bytes = new TextEncoder().encode(data);
+    } else if (data instanceof ArrayBuffer) {
+      bytes = new Uint8Array(data.slice(0));
+    } else {
+      bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+    }
+    this.sentChunks.push(bytes);
+    if (this.autoIncrementBufferedAmount) this.bufferedAmount += bytes.byteLength;
+  }
+
+  public close(): void {
+    if (this.readyState === 'closed') return;
+    this.readyState = 'closed';
+  }
+
+  public simulateOpen(): void {
+    this.readyState = 'open';
+    this.onopen?.(new Event('open'));
+  }
+
+  public simulateMessage(data: Uint8Array | ArrayBuffer): void {
+    const buffer =
+      data instanceof ArrayBuffer
+        ? data
+        : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+    this.onmessage?.({ data: buffer } as MessageEvent);
+  }
+
+  public simulateBufferedAmountLow(bufferedAmount = 0): void {
+    this.bufferedAmount = bufferedAmount;
+    this.onbufferedamountlow?.(new Event('bufferedamountlow'));
+  }
+
+  public simulateClose(): void {
+    this.readyState = 'closed';
+    this.onclose?.(new Event('close'));
+  }
+}
+
+export class MockRTCPeerConnection {
+  public static throwOnConstruct: Error | null = null;
+
+  public readonly config: RTCConfiguration;
+  public localDescription: RTCSessionDescriptionInit | null = null;
+  public remoteDescription: RTCSessionDescriptionInit | null = null;
+  public addedIceCandidates: Array<RTCIceCandidateInit | null> = [];
+  public iceGatheringState: RTCIceGatheringState = 'new';
+  public iceConnectionState: RTCIceConnectionState = 'new';
+  public connectionState: RTCPeerConnectionState = 'new';
+  public closed = false;
+  public dataChannel: MockRTCDataChannel | null = null;
+  public statsEntries: Array<Record<string, unknown>> = [];
+  public statsError: Error | null = null;
+  public onicecandidate: ((ev: { candidate: RTCIceCandidateInit | null }) => void) | null = null;
+  public onicegatheringstatechange: ((ev: Event) => void) | null = null;
+  public oniceconnectionstatechange: ((ev: Event) => void) | null = null;
+  public onconnectionstatechange: ((ev: Event) => void) | null = null;
+
+  constructor(config: RTCConfiguration = {}) {
+    if (MockRTCPeerConnection.throwOnConstruct) {
+      const err = MockRTCPeerConnection.throwOnConstruct;
+      MockRTCPeerConnection.throwOnConstruct = null;
+      throw err;
+    }
+    this.config = config;
+    rtcPeerConnectionInstances.push(this);
+  }
+
+  public createDataChannel(label: string, init?: RTCDataChannelInit): MockRTCDataChannel {
+    const dc = new MockRTCDataChannel(label, init);
+    this.dataChannel = dc;
+    return dc;
+  }
+
+  public async createOffer(): Promise<RTCSessionDescriptionInit> {
+    return {
+      type: 'offer',
+      sdp: 'v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n',
+    };
+  }
+
+  public async setLocalDescription(desc: RTCSessionDescriptionInit): Promise<void> {
+    this.localDescription = desc;
+  }
+
+  public async setRemoteDescription(desc: RTCSessionDescriptionInit): Promise<void> {
+    this.remoteDescription = desc;
+  }
+
+  public async addIceCandidate(candidate?: RTCIceCandidateInit | null): Promise<void> {
+    this.addedIceCandidates.push(candidate ?? null);
+  }
+
+  public async getStats(): Promise<Map<string, Record<string, unknown>>> {
+    if (this.statsError) throw this.statsError;
+    return new Map(this.statsEntries.map((entry) => [String(entry.id), entry]));
+  }
+
+  public close(): void {
+    this.closed = true;
+    this.iceConnectionState = 'closed';
+    this.connectionState = 'closed';
+    this.dataChannel?.close();
+  }
+
+  public setStats(entries: Array<Record<string, unknown>>): void {
+    this.statsEntries = entries;
+  }
+
+  public simulateIceCandidate(candidate: RTCIceCandidateInit | null): void {
+    if (candidate === null) this.iceGatheringState = 'complete';
+    this.onicecandidate?.({ candidate });
+  }
+
+  public simulateIceGatheringComplete(): void {
+    this.iceGatheringState = 'complete';
+    this.onicegatheringstatechange?.(new Event('icegatheringstatechange'));
+  }
+
+  public simulateIceConnectionState(state: RTCIceConnectionState): void {
+    this.iceConnectionState = state;
+    this.oniceconnectionstatechange?.(new Event('iceconnectionstatechange'));
+  }
+
+  public simulateConnectionState(state: RTCPeerConnectionState): void {
+    this.connectionState = state;
+    this.onconnectionstatechange?.(new Event('connectionstatechange'));
+  }
+}
+
+const rtcPeerConnectionInstances: MockRTCPeerConnection[] = [];
+(
+  globalThis as unknown as { __rtcPeerConnectionInstances: MockRTCPeerConnection[] }
+).__rtcPeerConnectionInstances = rtcPeerConnectionInstances;
+global.RTCPeerConnection = MockRTCPeerConnection as unknown as typeof RTCPeerConnection;
 
 /**
  * Instances created by the mocked xterm Terminal, exposed on globalThis so

@@ -4,7 +4,7 @@
 
 import os from 'node:os';
 import path from 'node:path';
-import type { RelayToHostMessage } from 'herdr-remote-relay/protocol';
+import type { HostReadyP2pConfig, RelayToHostMessage } from 'herdr-remote-relay/protocol';
 import type { RawData } from 'ws';
 import { WebSocket } from 'ws';
 import { type Config, loadConfig } from '../config.js';
@@ -48,7 +48,7 @@ export type HostConnectorOptions = Partial<
     terminalPalette?: unknown;
     lockPath?: string;
     tools?: Partial<ToolForwardOptions>;
-    /** Direct WebTransport options (enable/disable or custom server factory for tests). */
+    /** Direct WebRTC P2P options (enable/disable or test overrides). */
     p2p?: P2pPeersOptions;
     /** Where staged download zips are written; tests keep it inside temp dirs. */
     downloadsDir?: string;
@@ -379,7 +379,7 @@ export class HostConnector {
   private hostReady(message: {
     clientCount?: number;
     capabilities?: unknown;
-    iceServers?: unknown;
+    p2p?: HostReadyP2pConfig;
   }): void {
     this.reconnectAttempts = 0;
     this.startKeepalive();

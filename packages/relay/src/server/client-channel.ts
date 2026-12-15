@@ -15,13 +15,8 @@ import {
   sanitizeClipboardText,
 } from '../protocol/index.js';
 import { requestPasteFile, requestPasteFileBegin, requestPasteFileChunk } from './paste-proxy.js';
-import {
-  buildP2pBootstrap,
-  generateP2pToken,
-  handleClientP2pRetry,
-  handleClientP2pTransport,
-  isP2pAvailable,
-} from './p2p-proxy.js';
+import { handleClientP2pReport, handleClientP2pRetry, handleClientP2pSignal } from './p2p-proxy.js';
+import { updateWsRtt } from './p2p-strategy.js';
 import { requestFontChunk, requestFontSubset } from './font-proxy.js';
 import {
   requestFsChunk,
@@ -53,6 +48,7 @@ import {
   parseJson,
   randomId,
   rejectHandshake,
+  sendWsPing,
 } from './sockets.js';
 import { enqueueDelayedSend, notifyHostClientCount } from './transport.js';
 import type { RelayClient, RelayContext, RelaySocket } from './types.js';
@@ -89,9 +85,14 @@ export function handleClientConnection(
   ws.isAlive = true;
   ws.on('pong', () => {
     ws.isAlive = true;
+    const now = Date.now();
     if (pending.client) {
-      pending.client.lastSeenAt = Date.now();
-      pending.client.lastPingAt = new Date().toISOString();
+      pending.client.lastSeenAt = now;
+      pending.client.lastPingAt = new Date(now).toISOString();
+      if (typeof ws.lastPingSentAt === 'number') {
+        pending.client.wsRttMs = updateWsRtt(pending.client.wsRttMs, now - ws.lastPingSentAt);
+        ws.lastPingSentAt = undefined;
+      }
     }
   });
   ws.on('ping', () => {
@@ -149,9 +150,9 @@ export function handleClientConnection(
         handoffCapable:
           Array.isArray(message.capabilities) &&
           message.capabilities.includes(CAPABILITY.hostHandoff),
-        p2pWebtransport:
+        p2pWebrtc:
           Array.isArray(message.capabilities) &&
-          message.capabilities.includes(CAPABILITY.p2pWebtransport),
+          message.capabilities.includes(CAPABILITY.p2pWebrtc),
         transportMode: relay.relayMode === 'local' ? 'local' : 'relay',
         session: null,
         // Every paired window gets its own interactive PTY session. Pairing
@@ -188,14 +189,13 @@ export function handleClientConnection(
           hostId: paired.hostId,
           expiresAt: paired.expiresAtIso,
         });
+      // Start the host session (sending `session_start` with P2P params) BEFORE
+      // delivering `ready` to the browser so an immediate WebRTC offer cannot
+      // race ahead of host session setup.
+      const p2p = startSession(relay, host, client);
       // Expose the relay-assigned connection id so clients can distinguish
       // their own controller lease from another device's lease. The browser
       // supplied clientId identifies a device, not this live WebSocket.
-      const p2pAvailable = isP2pAvailable(relay, host, client);
-      const p2pSessionId = p2pAvailable ? randomId('p2p') : undefined;
-      const p2pToken = p2pAvailable ? generateP2pToken() : undefined;
-      const p2p = buildP2pBootstrap(relay, host, client, p2pSessionId, p2pToken);
-      if (p2p) client.transportMode = 'connecting';
       jsonSend(ws, {
         type: 'ready',
         role: client.role,
@@ -225,8 +225,8 @@ export function handleClientConnection(
       });
       if (host.agentStatus) jsonSend(ws, host.agentStatus);
       if (host.updateStatus) jsonSend(ws, host.updateStatus);
-      startSession(relay, host, client, { p2pSessionId, p2pToken });
       broadcastControlState(relay, host);
+      sendWsPing(ws);
       return;
     }
     if (pending.client) handleClientMessage(relay, pending.client, raw, isBinary);
@@ -445,8 +445,10 @@ function handleClientMessage(
   } else if (message.type === 'paste_file_chunk') {
     requestPasteFileChunk(host, client, message);
   } else if (message.type === 'p2p_retry') {
-    handleClientP2pRetry(relay, host, client);
-  } else if (message.type === 'p2p_transport') {
-    handleClientP2pTransport(relay, host, client, message);
+    handleClientP2pRetry(relay, host, client, message);
+  } else if (message.type === 'p2p_signal') {
+    handleClientP2pSignal(relay, host, client, message);
+  } else if (message.type === 'p2p_report') {
+    handleClientP2pReport(relay, host, client, message);
   }
 }

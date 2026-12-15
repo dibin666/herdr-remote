@@ -1,0 +1,329 @@
+// NAT-aware WebRTC P2P strategy engine (frp Analyzer + DCUtR SYNC inspired).
+//
+// Selects the hole-punching strategy from host NAT profile + observed/cached
+// browser NAT class, computes RTT/2 start-delay compensation, and builds
+// curated STUN/TURN ICE server lists (minting ephemeral coturn credentials).
+
+import {
+  DEFAULT_COMPANION_STUN_SERVERS,
+  type HostP2pStatusPayload,
+  type IceServerConfig,
+  P2P_MAX_ICE_SERVERS,
+  P2P_MAX_RTT_MS,
+  type P2pNatType,
+  type P2pStrategy,
+  sanitizeIceServers,
+} from '../protocol/index.js';
+import { P2pObservationStore, clientObservationKeys } from './p2p-observations.js';
+import { mintTurnCredentials } from './turn-credentials.js';
+import type { RelayClient, RelayContext, RelayHost } from './types.js';
+
+export { P2pObservationStore, clientObservationKeys };
+
+export const P2P_MAX_START_DELAY_MS = 250;
+const COMPANION_STUN_WITH_RELAY = 2;
+const COMPANION_STUN_WITHOUT_RELAY = 4;
+
+export interface P2pStartDelays {
+  hostStartDelayMs: number;
+  browserStartDelayMs: number;
+}
+
+export interface StrategySelectionInput {
+  hostProfile?: HostP2pStatusPayload | null;
+  browserNatType?: P2pNatType;
+  browserSuspectedSymmetric?: boolean;
+  turnEnabled: boolean;
+}
+
+function isLoopbackOrWildcard(host: string): boolean {
+  const lower = host.trim().toLowerCase();
+  return (
+    lower === '' ||
+    lower === 'localhost' ||
+    lower === '127.0.0.1' ||
+    lower === '::1' ||
+    lower === '[::1]' ||
+    lower === '0.0.0.0' ||
+    lower === '::'
+  );
+}
+
+/** Format an IPv6 literal with brackets when building a stun: URI. */
+function formatStunHost(host: string): string {
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+}
+
+/** Public hostname to advertise for the relay's built-in primary UDP STUN listener. */
+export function resolveStunPublicHost(relay: RelayContext): string | null {
+  const configured = relay.config.relay.stunHost.trim();
+  if (configured && !isLoopbackOrWildcard(configured)) return configured;
+  try {
+    const parsed = new URL(relay.config.relay.publicUrl);
+    if (parsed.hostname && !isLoopbackOrWildcard(parsed.hostname)) return parsed.hostname;
+  } catch {
+    // Public URL may be unset or malformed in local tests; omit relay STUN entry.
+  }
+  return null;
+}
+
+/** Secondary public IP/hostname for full 2-IP RFC 5780 STUN deployments. */
+export function resolveStunAltPublicHost(relay: RelayContext): string | null {
+  const configured = relay.config.relay.stunAltHost.trim();
+  if (configured && !isLoopbackOrWildcard(configured)) return configured;
+  if (relay.stunServer?.getPorts().altIpBound) {
+    const altBind = relay.config.relay.stunAltBind.trim();
+    if (altBind && !isLoopbackOrWildcard(altBind)) return altBind;
+  }
+  return null;
+}
+
+/** Whether ephemeral TURN REST credential minting is configured on this relay. */
+export function isTurnConfigured(relay: RelayContext): boolean {
+  return relay.config.relay.turnUrls.length > 0 && Boolean(relay.config.relay.turnSecret);
+}
+
+function isTurnEntry(entry: IceServerConfig): boolean {
+  const urls = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
+  return urls.some((u) => /^turns?:/i.test(u));
+}
+
+function hasAnyTurnServer(relay: RelayContext): boolean {
+  if (isTurnConfigured(relay)) return true;
+  return sanitizeIceServers(relay.config.relay.iceServers).some(isTurnEntry);
+}
+
+function buildRelayStunServers(relay: RelayContext): IceServerConfig[] {
+  const ports = relay.stunServer?.getPorts();
+  if (!ports || ports.port <= 0) return [];
+  const publicHost = resolveStunPublicHost(relay);
+  if (!publicHost) return [];
+  const primaryFormatted = formatStunHost(publicHost);
+  const list: IceServerConfig[] = [{ urls: `stun:${primaryFormatted}:${ports.port}` }];
+  if (ports.altPort > 0) {
+    list.push({ urls: `stun:${primaryFormatted}:${ports.altPort}` });
+  }
+  const altHost = resolveStunAltPublicHost(relay);
+  if (ports.altIpBound && altHost && altHost.toLowerCase() !== publicHost.toLowerCase()) {
+    list.push({ urls: `stun:${formatStunHost(altHost)}:${ports.port}` });
+  }
+  return list;
+}
+
+function extractUrlStrings(entries: readonly IceServerConfig[]): string[] {
+  const urls: string[] = [];
+  for (const entry of entries) {
+    if (Array.isArray(entry.urls)) urls.push(...entry.urls);
+    else urls.push(entry.urls);
+  }
+  return urls;
+}
+
+function isDefaultCompanionPool(stunEntries: readonly IceServerConfig[]): boolean {
+  if (stunEntries.length !== DEFAULT_COMPANION_STUN_SERVERS.length) return false;
+  return stunEntries.every((entry, index) => entry.urls === DEFAULT_COMPANION_STUN_SERVERS[index]);
+}
+
+/** Build `host_ready.p2p` ICE server pool and companion STUN URL list. */
+export function buildHostReadyIceConfig(relay: RelayContext): {
+  iceServers: IceServerConfig[];
+  companionStunServers: string[];
+} {
+  const configured = sanitizeIceServers(relay.config.relay.iceServers);
+  const relayStuns = buildRelayStunServers(relay);
+  const seen = new Set<string>(extractUrlStrings(relayStuns));
+  const iceServers: IceServerConfig[] = [...relayStuns];
+  const companionStunServers: string[] = [];
+
+  for (const entry of configured) {
+    const urls = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
+    for (const url of urls) {
+      if (/^stuns?:/i.test(url) && !companionStunServers.includes(url)) {
+        companionStunServers.push(url);
+      }
+    }
+    if (iceServers.length >= P2P_MAX_ICE_SERVERS) continue;
+    if (urls.every((url) => seen.has(url))) continue;
+    for (const url of urls) seen.add(url);
+    iceServers.push(entry);
+  }
+
+  return { iceServers, companionStunServers };
+}
+
+/**
+ * Build a curated per-peer ICE server list for a negotiation attempt:
+ * relay STUN (primary + altPort + optional altIP), 1-2 fast companion STUNs
+ * (or up to 4 when built-in STUN is off), plus freshly minted TURN credentials.
+ */
+export function buildPeerIceServers(
+  relay: RelayContext,
+  userId: string,
+  nowMs?: number,
+): IceServerConfig[] {
+  const relayStuns = buildRelayStunServers(relay);
+  const configured = sanitizeIceServers(relay.config.relay.iceServers);
+  const turnMintEnabled = isTurnConfigured(relay);
+  const staticTurns = configured.filter(isTurnEntry);
+  const configuredStuns = configured.filter((entry) => !isTurnEntry(entry));
+
+  // When using the default 4-server pool alongside built-in STUN, pick one
+  // domestic + one global companion STUN so gathering stays fast everywhere.
+  const orderedCompanions =
+    relayStuns.length > 0 && isDefaultCompanionPool(configuredStuns)
+      ? [configuredStuns[0], configuredStuns[2]]
+      : configuredStuns;
+
+  const companionCap =
+    relayStuns.length > 0 ? COMPANION_STUN_WITH_RELAY : COMPANION_STUN_WITHOUT_RELAY;
+  const reservedForTurn = (turnMintEnabled ? 1 : 0) + staticTurns.length;
+  const stunBudget = Math.max(0, P2P_MAX_ICE_SERVERS - reservedForTurn);
+
+  const seen = new Set<string>();
+  const result: IceServerConfig[] = [];
+  const pushUnique = (entry: IceServerConfig, limit: number): boolean => {
+    if (result.length >= limit) return false;
+    const urls = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
+    if (urls.every((url) => seen.has(url))) return false;
+    for (const url of urls) seen.add(url);
+    result.push(entry);
+    return true;
+  };
+
+  for (const stun of relayStuns) pushUnique(stun, stunBudget);
+  let companionsAdded = 0;
+  for (const stun of orderedCompanions) {
+    if (companionsAdded >= companionCap) break;
+    if (pushUnique(stun, stunBudget)) companionsAdded += 1;
+  }
+
+  for (const turn of staticTurns) pushUnique(turn, P2P_MAX_ICE_SERVERS);
+
+  if (turnMintEnabled && relay.config.relay.turnSecret && result.length < P2P_MAX_ICE_SERVERS) {
+    const creds = mintTurnCredentials({
+      urls: relay.config.relay.turnUrls,
+      secret: relay.config.relay.turnSecret,
+      ttlSec: relay.config.relay.turnTtlSec,
+      userId,
+      nowMs,
+    });
+    result.push({
+      urls: creds.urls.length === 1 ? creds.urls[0] : creds.urls,
+      username: creds.username,
+      credential: creds.credential,
+    });
+  }
+
+  return result;
+}
+
+/** Update EWMA WS RTT estimate from one ping/pong sample. */
+export function updateWsRtt(previousRttMs: number | undefined, sampleMs: number): number {
+  const clamped = Math.max(0, Math.min(P2P_MAX_RTT_MS, sampleMs));
+  if (previousRttMs === undefined || !Number.isFinite(previousRttMs)) {
+    return Math.round(clamped);
+  }
+  return Math.round(previousRttMs * 0.7 + clamped * 0.3);
+}
+
+/**
+ * DCUtR SYNC inspired RTT/2 start-delay compensation: hold the closer peer back
+ * by `|browserRtt - hostRtt| / 2` (capped at 250ms) so both sides open NAT
+ * pinholes at roughly the same instant.
+ */
+export function computeStartDelays(
+  hostRttMs: number | undefined,
+  browserRttMs: number | undefined,
+): P2pStartDelays {
+  if (
+    hostRttMs === undefined ||
+    browserRttMs === undefined ||
+    !Number.isFinite(hostRttMs) ||
+    !Number.isFinite(browserRttMs) ||
+    hostRttMs < 0 ||
+    browserRttMs < 0
+  ) {
+    return { hostStartDelayMs: 0, browserStartDelayMs: 0 };
+  }
+  const halfDiff = Math.round((browserRttMs - hostRttMs) / 2);
+  if (halfDiff > 0) {
+    return { hostStartDelayMs: Math.min(P2P_MAX_START_DELAY_MS, halfDiff), browserStartDelayMs: 0 };
+  }
+  if (halfDiff < 0) {
+    return {
+      hostStartDelayMs: 0,
+      browserStartDelayMs: Math.min(P2P_MAX_START_DELAY_MS, -halfDiff),
+    };
+  }
+  return { hostStartDelayMs: 0, browserStartDelayMs: 0 };
+}
+
+/** Choose the P2P hole-punching strategy from host NAT profile, browser NAT, and TURN availability. */
+export function selectP2pStrategy({
+  hostProfile,
+  browserNatType,
+  browserSuspectedSymmetric = false,
+  turnEnabled,
+}: StrategySelectionInput): P2pStrategy {
+  if (!hostProfile) return 'standard';
+  const hostNat = hostProfile.natType;
+
+  if (hostNat === 'udp_blocked') {
+    return hostProfile.iceTcpEnabled ? 'tcp_preferred' : 'standard';
+  }
+  if (hostNat === 'symmetric_sequential') {
+    return 'predict_host_ports';
+  }
+  if (hostNat === 'port_restricted' || hostNat === 'address_restricted') {
+    const browserSymmetric =
+      browserSuspectedSymmetric ||
+      browserNatType === 'symmetric_sequential' ||
+      browserNatType === 'symmetric_random';
+    return browserSymmetric ? 'predict_browser_ports' : 'standard';
+  }
+  if (hostNat === 'symmetric_random') {
+    const hasUpnp = Boolean(hostProfile.upnpMapped?.udp || hostProfile.upnpMapped?.tcp);
+    const hasOpenIpv6 = hostProfile.ipv6Status === 'open';
+    if (browserNatType === 'symmetric_random' && !hasUpnp && !hasOpenIpv6 && !turnEnabled) {
+      return 'skip_hopeless';
+    }
+  }
+  return 'standard';
+}
+
+/** Plan strategy, RTT/2 start delays, and ICE servers for one host+browser pair. */
+export function planP2pAttempt(
+  relay: RelayContext,
+  host: RelayHost,
+  client: RelayClient,
+  sessionId: string,
+): {
+  strategy: P2pStrategy;
+  hostStartDelayMs: number;
+  browserStartDelayMs: number;
+  hostIceServers: IceServerConfig[];
+  browserIceServers: IceServerConfig[];
+  observedBrowserNat?: P2pNatType;
+} {
+  const observation = relay.p2pObservations.lookup(clientObservationKeys(client));
+  const strategy = selectP2pStrategy({
+    hostProfile: host.p2pStatus,
+    browserNatType: observation.browserNatType,
+    browserSuspectedSymmetric: observation.suspectedSymmetric,
+    turnEnabled: hasAnyTurnServer(relay),
+  });
+  const { hostStartDelayMs, browserStartDelayMs } = computeStartDelays(
+    host.wsRttMs,
+    client.wsRttMs,
+  );
+  const hostIceServers = buildPeerIceServers(relay, `host_${host.id}_${sessionId}`);
+  const browserIceServers = buildPeerIceServers(relay, `client_${client.id}_${sessionId}`);
+  return {
+    strategy,
+    hostStartDelayMs,
+    browserStartDelayMs,
+    hostIceServers,
+    browserIceServers,
+    observedBrowserNat: observation.browserNatType,
+  };
+}

@@ -1,74 +1,58 @@
-// Per-stream direct WebTransport (HTTP/3 QUIC) peer state machine on the host.
-//
-// Each browser window transitions cleanly across four states:
-//   - p2p_pending : initial priority direct-connect window; PTY output is held
-//                   briefly so 0 bytes traverse the relay when QUIC opens.
-//   - direct      : WebTransport bidirectional stream open and authenticated;
-//                   PTY I/O and session JSON travel peer-to-peer over framed QUIC.
-//   - cutover     : transitioning an already-relayed stream onto a newly opened
-//                   WebTransport stream behind an ordered `p2p_cutover` barrier.
-//   - relay       : standard WebSocket relay path.
+// Per-stream WebRTC DataChannel peer state machine on the host connector.
+// WSS-first startup (`relay` live immediately, zero initial PTY hold) with
+// background WebRTC negotiation and lossless ordered `p2p_cutover` -> `direct`.
 
 import {
   CAPABILITY,
-  type P2pDirectEndpoint,
-  P2pStreamDecoder,
+  type DecodedP2pFrame,
+  type HostP2pSessionParams,
+  type HostReadyP2pConfig,
+  type P2pFallbackReason,
   type RelayP2pPrepareMessage,
-  type RelayP2pTransportMessage,
-  encodeP2pStreamBinary,
-  encodeP2pStreamJson,
+  type RelayP2pProbeResultMessage,
+  type RelayP2pSignalMessage,
+  type RelayP2pStateMessage,
+  encodeP2pBinary,
+  encodeP2pJson,
+  isValidP2pAttemptId,
   isValidP2pSessionId,
   isValidP2pToken,
+  sanitizeP2pSignal,
 } from 'herdr-remote-relay/protocol';
-import { DirectEndpointHost } from './p2p-endpoint-host.js';
+import { DirectEndpointHost, type DirectEndpointHostOptions } from './p2p-endpoint-host.js';
 import {
-  type DirectServerFactory,
-  type DirectTransportStream,
   P2P_DIRECT_HOST_TYPES,
-  createDirectTransportServer,
+  type P2pAttemptState,
+  type WeriftModule,
+  buildHostP2pDirectReport,
+  buildHostP2pFallbackReport,
+  consumeP2pHelloAuth,
+  createP2pAttemptState,
   isDirectTransportAvailable,
   isHostP2pEnabled,
+  isMatchingCutoverAck,
+  loadWeriftModule,
   packRelayOutput,
-  parseJsonObject,
-  timingSafeTokenEquals,
   toBrowserJsonPayload,
 } from './p2p-loader.js';
+import { WebRtcHostSession, type WebRtcHostSessionOptions } from './p2p-webrtc.js';
 import { streamOf } from './wire.js';
 
-/** Safety ceiling if a browser in p2p_pending never sends a fallback message. */
-const PENDING_SAFETY_TIMEOUT_MS = 5_000;
-/** Max time to hold PTY output waiting for the browser's cutover ack. */
 const CUTOVER_TIMEOUT_MS = 2_000;
-/** Time a newly connected QUIC stream has to present a valid `p2p_hello`. */
 const HELLO_AUTH_TIMEOUT_MS = 4_000;
-/** Single-use session token validity window. */
 const AUTH_TOKEN_TTL_MS = 30_000;
-/** Cap buffered output during p2p_pending / cutover so bursts never bloat RAM. */
 const MAX_HOLD_BUFFER_BYTES = 4 * 1024 * 1024;
+const MAX_EARLY_SIGNALS = 256;
 
-type StreamTransportState = 'p2p_pending' | 'direct' | 'cutover' | 'relay';
-
-interface BufferedOutput {
-  payload: Buffer;
-  streamIndex: number | null;
-}
-
-interface PendingAuth {
-  streamId: string;
-  token: string;
-  expiresAt: number;
-}
+export type StreamTransportState = 'relay' | 'cutover' | 'direct';
+type ActiveAttempt = P2pAttemptState<WebRtcHostSession>;
 
 interface StreamPeer {
   streamId: string;
   state: StreamTransportState;
-  sessionId: string | null;
-  stream: DirectTransportStream | null;
-  streamSessionId: string | null;
-  authenticated: boolean;
-  heldOutput: BufferedOutput[];
+  activeAttempt: ActiveAttempt | null;
+  heldOutput: Array<{ payload: Buffer; streamIndex: number | null }>;
   heldBytes: number;
-  pendingTimer: NodeJS.Timeout | null;
   cutoverTimer: NodeJS.Timeout | null;
 }
 
@@ -82,24 +66,25 @@ export interface P2pPeersLink {
 export interface P2pPeersOptions {
   enabled?: boolean;
   directPort?: number;
-  customDirectUrls?: string;
-  serverFactory?: DirectServerFactory | null;
-  /** Skip live STUN / NAT-PMP probes (used by unit tests with injected servers). */
+  iceTcpEnabled?: boolean;
   disableDiscovery?: boolean;
-  /** Override discovered endpoints (used by tests). */
-  staticEndpoints?: P2pDirectEndpoint[];
-  pendingSafetyTimeoutMs?: number;
+  allowLoopbackForTest?: boolean;
+  weriftLoader?: () => Promise<WeriftModule | null>;
+  hostOptions?: Partial<Omit<DirectEndpointHostOptions, 'enabled' | 'onPublishStatus' | 'log'>>;
+  webrtcOptions?: WebRtcHostSessionOptions;
   cutoverTimeoutMs?: number;
+  helloAuthTimeoutMs?: number;
   maxPayloadBytes?: number;
   debug?: boolean;
 }
 
 export class P2pPeers {
-  private readonly host: DirectEndpointHost;
+  readonly host: DirectEndpointHost;
   private readonly peers = new Map<string, StreamPeer>();
-  private readonly pendingAuth = new Map<string, PendingAuth>();
-  private readonly pendingSafetyTimeoutMs: number;
+  private readonly weriftLoader: () => Promise<WeriftModule | null>;
+  private readonly webrtcOptions: WebRtcHostSessionOptions;
   private readonly cutoverTimeoutMs: number;
+  private readonly helloAuthTimeoutMs: number;
   private readonly maxPayloadBytes: number;
   private readonly debugEnabled: boolean;
 
@@ -107,88 +92,58 @@ export class P2pPeers {
     private readonly link: P2pPeersLink,
     options: P2pPeersOptions = {},
   ) {
-    const serverFactory =
-      options.enabled === false || !isHostP2pEnabled()
-        ? null
-        : options.serverFactory !== undefined
-          ? options.serverFactory
-          : isDirectTransportAvailable()
-            ? createDirectTransportServer
-            : null;
+    const enabled = options.enabled !== false && isHostP2pEnabled() && isDirectTransportAvailable();
     this.debugEnabled = options.debug ?? process.env.HERDR_REMOTE_P2P_DEBUG === '1';
+    this.weriftLoader =
+      options.weriftLoader ?? (enabled ? () => loadWeriftModule() : async () => null);
+    this.webrtcOptions = options.webrtcOptions ?? {};
+    this.cutoverTimeoutMs = options.cutoverTimeoutMs ?? CUTOVER_TIMEOUT_MS;
+    this.helloAuthTimeoutMs = options.helloAuthTimeoutMs ?? HELLO_AUTH_TIMEOUT_MS;
+    this.maxPayloadBytes = options.maxPayloadBytes ?? 5 * 1024 * 1024;
     this.host = new DirectEndpointHost({
-      serverFactory,
+      enabled,
       directPort: options.directPort,
-      customDirectUrls: options.customDirectUrls ?? process.env.HERDR_REMOTE_DIRECT_URL,
+      iceTcpEnabled: options.iceTcpEnabled,
       disableDiscovery: options.disableDiscovery,
-      staticEndpoints: options.staticEndpoints,
-      onPublish: (certHash, endpoints) =>
-        this.link.sendRelayJson({ type: 'host_p2p_endpoints', certHash, endpoints }),
-      onStream: (stream) => this.handleIncomingStream(stream),
+      allowLoopbackForTest: options.allowLoopbackForTest,
+      ...options.hostOptions,
+      onPublishStatus: (status) => this.link.sendRelayJson({ type: 'host_p2p_status', ...status }),
       log: (msg) => this.log(msg),
     });
-    this.pendingSafetyTimeoutMs = options.pendingSafetyTimeoutMs ?? PENDING_SAFETY_TIMEOUT_MS;
-    this.cutoverTimeoutMs = options.cutoverTimeoutMs ?? CUTOVER_TIMEOUT_MS;
-    this.maxPayloadBytes = options.maxPayloadBytes ?? 5 * 1024 * 1024;
   }
 
   get available(): boolean {
     return this.host.available;
   }
 
-  get serverInfo(): { port: number; certHash: string } | null {
-    return this.host.serverInfo;
-  }
-
-  onRelayReady(message: { capabilities?: unknown; iceServers?: unknown }): Promise<void> {
+  onRelayReady(message: { capabilities?: unknown; p2p?: HostReadyP2pConfig }): Promise<void> {
+    if (!this.available) return Promise.resolve();
     const caps = Array.isArray(message.capabilities) ? message.capabilities : [];
-    if (!caps.includes(CAPABILITY.p2pWebtransport) && message.iceServers === undefined) {
-      return Promise.resolve();
-    }
-    return this.host.startOrPublish(message.iceServers);
+    const config =
+      message.p2p ??
+      (caps.includes(CAPABILITY.p2pWebrtc)
+        ? { enabled: true, iceServers: [], companionStunServers: [] }
+        : undefined);
+    return config?.enabled ? this.host.onRelayReady(config) : Promise.resolve();
   }
 
-  initSession(
-    streamId: string,
-    opts: {
-      p2pPending?: boolean;
-      p2pSessionId?: string;
-      p2pToken?: string;
-      clientIp?: string;
-      iceServers?: unknown;
-    } = {},
-  ): void {
+  handleProbeResult(message: RelayP2pProbeResultMessage): void {
+    this.host.handleProbeResult(message.results);
+  }
+
+  /** Start stream live in `'relay'` mode immediately (zero PTY hold) + background WebRTC. */
+  initSession(streamId: string, opts: { p2p?: HostP2pSessionParams } = {}): void {
     this.drop(streamId);
-    if (opts.iceServers !== undefined) this.host.setStunServers(opts.iceServers);
-    const pending = Boolean(
-      opts.p2pPending &&
-        this.host.available &&
-        isValidP2pSessionId(opts.p2pSessionId) &&
-        isValidP2pToken(opts.p2pToken),
-    );
     const peer: StreamPeer = {
       streamId,
-      state: pending ? 'p2p_pending' : 'relay',
-      sessionId: pending ? (opts.p2pSessionId as string) : null,
-      stream: null,
-      streamSessionId: null,
-      authenticated: false,
+      state: 'relay',
+      activeAttempt: null,
       heldOutput: [],
       heldBytes: 0,
-      pendingTimer: null,
       cutoverTimer: null,
     };
     this.peers.set(streamId, peer);
-    if (!pending || !opts.p2pSessionId || !opts.p2pToken) return;
-    this.registerPendingAuth(streamId, opts.p2pSessionId, opts.p2pToken);
-    this.host.pokeClient(opts.clientIp);
-    peer.pendingTimer = setTimeout(() => {
-      peer.pendingTimer = null;
-      if (this.peers.get(streamId) === peer && peer.state === 'p2p_pending') {
-        this.fallbackToRelay(peer, false);
-      }
-    }, this.pendingSafetyTimeoutMs);
-    peer.pendingTimer.unref?.();
+    if (opts.p2p && this.available) this.startAttempt(peer, opts.p2p);
   }
 
   getState(streamId: string): StreamTransportState {
@@ -196,37 +151,31 @@ export class P2pPeers {
   }
 
   handlePrepare(message: RelayP2pPrepareMessage): void {
-    if (!this.host.available) return;
     const streamId = streamOf(message);
-    if (!streamId || !isValidP2pSessionId(message.sessionId) || !isValidP2pToken(message.token)) {
-      return;
-    }
-    const peer = this.peers.get(streamId);
-    if (!peer) return;
-    peer.sessionId = message.sessionId;
-    this.registerPendingAuth(streamId, message.sessionId, message.token);
-    this.host.pokeClient(message.clientIp);
+    const peer = streamId && this.available ? this.peers.get(streamId) : undefined;
+    if (peer) this.startAttempt(peer, message);
   }
 
-  handleTransport(message: RelayP2pTransportMessage): void {
+  handleSignal(message: RelayP2pSignalMessage): void {
     const streamId = streamOf(message);
-    if (!streamId) return;
-    const peer = this.peers.get(streamId);
+    const attempt = streamId ? this.peers.get(streamId)?.activeAttempt : null;
+    if (!attempt || attempt.cancelled) return;
+    if (attempt.sessionId !== message.sessionId || attempt.attemptId !== message.attemptId) return;
+    const signal = sanitizeP2pSignal(message.signal);
+    if (!signal) return;
+    if (attempt.session) attempt.session.handleRemoteSignal(signal);
+    else if (attempt.earlySignals.length < MAX_EARLY_SIGNALS) attempt.earlySignals.push(signal);
+  }
+
+  handleState(message: RelayP2pStateMessage): void {
+    const streamId = streamOf(message);
+    const peer = streamId ? this.peers.get(streamId) : undefined;
     if (!peer || message.mode !== 'relay') return;
-    const keepPendingAuth =
-      message.reason === 'priority_timeout' &&
-      Boolean(message.sessionId) &&
-      peer.state === 'p2p_pending';
-    if (!keepPendingAuth && message.sessionId) {
-      this.pendingAuth.delete(message.sessionId);
-    }
-    const closeStream =
-      !message.sessionId ||
-      peer.state === 'direct' ||
-      peer.state === 'cutover' ||
-      (!keepPendingAuth && peer.streamSessionId === message.sessionId);
-    if (message.reason) this.log(`stream ${streamId} -> relay (${message.reason})`);
-    this.fallbackToRelay(peer, closeStream);
+    const attempt = peer.activeAttempt;
+    if (message.attemptId && attempt?.attemptId !== message.attemptId) return;
+    if (message.sessionId && attempt?.sessionId !== message.sessionId) return;
+    if (message.fallbackReason) this.log(`stream ${streamId} -> relay (${message.fallbackReason})`);
+    this.fallbackToRelay(peer, true);
   }
 
   sendOutput(streamId: string, payload: Buffer, streamIndex: number | null): void {
@@ -235,9 +184,9 @@ export class P2pPeers {
       this.link.sendRelayFrame(packRelayOutput(streamId, payload, streamIndex));
       return;
     }
-    if (peer.state === 'p2p_pending' || peer.state === 'cutover') {
+    if (peer.state === 'cutover') {
       if (peer.heldBytes + payload.length > MAX_HOLD_BUFFER_BYTES) {
-        this.fallbackToRelay(peer, peer.state === 'cutover');
+        this.fallbackToRelay(peer, true, 'cutover_failed');
         this.link.sendRelayFrame(packRelayOutput(streamId, payload, streamIndex));
         return;
       }
@@ -245,8 +194,8 @@ export class P2pPeers {
       peer.heldBytes += payload.length;
       return;
     }
-    if (!this.sendDirectPacket(peer, encodeP2pStreamBinary(payload))) {
-      this.fallbackToRelay(peer, true);
+    if (!this.sendDirectFrame(peer, encodeP2pBinary(payload))) {
+      this.fallbackToRelay(peer, true, 'disconnected');
       this.link.sendRelayFrame(packRelayOutput(streamId, payload, streamIndex));
     }
   }
@@ -256,14 +205,12 @@ export class P2pPeers {
       const record = payload as Record<string, unknown>;
       const type = typeof record.type === 'string' ? record.type : '';
       const streamId = streamOf(record as { clientId?: unknown; streamId?: unknown });
-      if (streamId && P2P_DIRECT_HOST_TYPES.has(type)) {
-        const peer = this.peers.get(streamId);
-        if (peer && peer.state === 'direct') {
-          const browserPayload = toBrowserJsonPayload(record);
-          if (!browserPayload) return;
-          if (this.sendDirectPacket(peer, encodeP2pStreamJson(browserPayload))) return;
-          this.fallbackToRelay(peer, true);
-        }
+      const peer = streamId && P2P_DIRECT_HOST_TYPES.has(type) ? this.peers.get(streamId) : null;
+      if (peer?.state === 'direct') {
+        const browserPayload = toBrowserJsonPayload(record);
+        if (!browserPayload) return;
+        if (this.sendDirectFrame(peer, encodeP2pJson(browserPayload))) return;
+        this.fallbackToRelay(peer, true, 'disconnected');
       }
     }
     this.link.sendRelayJson(payload);
@@ -271,9 +218,9 @@ export class P2pPeers {
 
   sendDirectJson(streamId: string, payload: unknown): void {
     const peer = this.peers.get(streamId);
-    if (!peer?.stream) return;
-    if (!this.sendDirectPacket(peer, encodeP2pStreamJson(payload))) {
-      this.fallbackToRelay(peer, true);
+    if (!peer?.activeAttempt?.session) return;
+    if (!this.sendDirectFrame(peer, encodeP2pJson(payload))) {
+      this.fallbackToRelay(peer, true, 'disconnected');
     }
   }
 
@@ -281,144 +228,177 @@ export class P2pPeers {
     const peer = this.peers.get(streamId);
     if (!peer) return;
     this.peers.delete(streamId);
-    this.clearPeerAuth(streamId);
-    this.clearPeerTimers(peer);
-    this.closePeerStream(peer);
+    this.clearCutoverTimer(peer);
+    this.closeAttempt(peer);
     peer.heldOutput = [];
     peer.heldBytes = 0;
   }
 
   stopAll(): void {
     for (const streamId of [...this.peers.keys()]) this.drop(streamId);
-    this.pendingAuth.clear();
     this.host.stop();
   }
 
-  private registerPendingAuth(streamId: string, sessionId: string, token: string): void {
-    const now = Date.now();
-    for (const [sid, auth] of this.pendingAuth) {
-      if (auth.expiresAt <= now) this.pendingAuth.delete(sid);
+  private startAttempt(peer: StreamPeer, params: HostP2pSessionParams): void {
+    const { sessionId, attemptId, token, strategy } = params;
+    if (
+      !isValidP2pSessionId(sessionId) ||
+      !isValidP2pAttemptId(attemptId) ||
+      !isValidP2pToken(token)
+    ) {
+      return;
     }
-    this.clearPeerAuth(streamId);
-    this.pendingAuth.set(sessionId, { streamId, token, expiresAt: now + AUTH_TOKEN_TTL_MS });
+    if (peer.state !== 'relay') this.fallbackToRelay(peer, true);
+    else this.closeAttempt(peer);
+    if (strategy === 'skip_hopeless') {
+      this.emitFallbackReport(peer.streamId, params, 'dual_random_symmetric');
+      return;
+    }
+
+    const attempt = createP2pAttemptState<WebRtcHostSession>(params, AUTH_TOKEN_TTL_MS);
+    peer.activeAttempt = attempt;
+
+    void this.weriftLoader()
+      .then((werift) => {
+        if (!this.isLive(peer, attempt)) return;
+        if (!werift) {
+          this.closeAttempt(peer);
+          this.emitFallbackReport(peer.streamId, attempt, 'host_unavailable');
+          return;
+        }
+        attempt.session = this.createPeerSession(werift, peer, attempt, params);
+        attempt.session.start();
+        for (const signal of attempt.earlySignals.splice(0)) {
+          if (!this.isLive(peer, attempt)) break;
+          attempt.session.handleRemoteSignal(signal);
+        }
+      })
+      .catch((error) => {
+        if (!this.isLive(peer, attempt)) return;
+        this.log(`failed to load werift: ${(error as Error).message}`);
+        this.closeAttempt(peer);
+        this.emitFallbackReport(peer.streamId, attempt, 'host_unavailable');
+      });
   }
 
-  private clearPeerAuth(streamId: string): void {
-    for (const [sid, auth] of this.pendingAuth) {
-      if (auth.streamId === streamId) this.pendingAuth.delete(sid);
-    }
+  private createPeerSession(
+    werift: WeriftModule,
+    peer: StreamPeer,
+    attempt: ActiveAttempt,
+    params: HostP2pSessionParams,
+  ): WebRtcHostSession {
+    return new WebRtcHostSession(
+      werift,
+      params,
+      this.host.getContext(),
+      {
+        onLocalSignal: (signal) => {
+          if (!this.isLive(peer, attempt)) return;
+          const { streamId } = peer;
+          const { sessionId, attemptId } = attempt;
+          this.link.sendRelayJson({
+            type: 'p2p_signal',
+            clientId: streamId,
+            streamId,
+            sessionId,
+            attemptId,
+            signal,
+          });
+        },
+        onChannelOpen: () => this.handleChannelOpen(peer, attempt),
+        onFrame: (frame) => this.handleChannelFrame(peer, attempt, frame),
+        onFailure: (reason) => {
+          if (this.isLive(peer, attempt)) this.fallbackToRelay(peer, true, reason);
+        },
+        onBrowserNatDetected: (natType, stride) => {
+          attempt.browserNatType = natType;
+          this.log(
+            `stream ${peer.streamId} browser NAT: ${natType}${stride ? ` (stride ${stride})` : ''}`,
+          );
+        },
+        log: (msg) => this.log(msg),
+      },
+      this.webrtcOptions,
+    );
   }
 
-  private handleIncomingStream(stream: DirectTransportStream): void {
-    const decoder = new P2pStreamDecoder();
-    let boundPeer: StreamPeer | null = null;
-    let boundSessionId: string | null = null;
-    const authTimer = setTimeout(() => {
-      if (!boundPeer) stream.close();
-    }, HELLO_AUTH_TIMEOUT_MS);
-    authTimer.unref?.();
+  private handleChannelOpen(peer: StreamPeer, attempt: ActiveAttempt): void {
+    if (!this.isLive(peer, attempt)) return;
+    if (attempt.authTimer) clearTimeout(attempt.authTimer);
+    attempt.authTimer = setTimeout(() => {
+      attempt.authTimer = null;
+      if (this.isLive(peer, attempt) && !attempt.authenticated) {
+        this.fallbackToRelay(peer, true, 'timeout');
+      }
+    }, this.helloAuthTimeoutMs);
+    attempt.authTimer.unref?.();
+  }
 
-    const failStream = () => {
-      clearTimeout(authTimer);
-      stream.close();
-      if (boundPeer?.stream === stream) this.fallbackToRelay(boundPeer, true);
-    };
-    stream.onClose(() => {
-      clearTimeout(authTimer);
-      if (boundPeer?.stream === stream) this.fallbackToRelay(boundPeer, true);
-    });
-    stream.onData((chunk) => {
-      let frames: ReturnType<P2pStreamDecoder['push']>;
-      try {
-        frames = decoder.push(chunk);
-      } catch {
-        failStream();
+  private handleChannelFrame(
+    peer: StreamPeer,
+    attempt: ActiveAttempt,
+    frame: DecodedP2pFrame,
+  ): void {
+    if (!this.isLive(peer, attempt)) return;
+    if (!attempt.authenticated) {
+      if (frame.kind !== 'json' || !consumeP2pHelloAuth(attempt, frame.text)) {
+        this.fallbackToRelay(peer, true, 'ice_failed');
         return;
       }
-      for (const frame of frames) {
-        if (!boundPeer) {
-          const matched = frame.kind === 'json' ? this.authenticateHello(frame.text) : null;
-          if (!matched) {
-            failStream();
-            return;
-          }
-          clearTimeout(authTimer);
-          boundPeer = matched.peer;
-          boundSessionId = matched.sessionId;
-          this.attachAuthenticatedStream(boundPeer, boundSessionId, stream);
-        } else if (boundPeer.stream !== stream) {
-          return;
-        } else if (frame.kind === 'binary') {
-          if (boundPeer.authenticated && frame.data.byteLength <= this.maxPayloadBytes) {
-            this.link.onClientBinary(boundPeer.streamId, Buffer.from(frame.data));
-          }
-        } else {
-          this.handleAuthenticatedJson(boundPeer, boundSessionId as string, frame.text);
-        }
+      if (attempt.authTimer) clearTimeout(attempt.authTimer);
+      attempt.authTimer = null;
+      attempt.authenticated = true;
+      this.log(`direct WebRTC authenticated for ${peer.streamId} (${attempt.attemptId})`);
+      const { sessionId, attemptId } = attempt;
+      if (!attempt.session?.sendFrame(encodeP2pJson({ type: 'p2p_ready', sessionId, attemptId }))) {
+        this.fallbackToRelay(peer, true, 'cutover_failed');
+        return;
       }
+      this.beginCutover(peer, attempt);
+      return;
+    }
+    if (frame.kind === 'binary') {
+      if (frame.data.byteLength <= this.maxPayloadBytes) {
+        this.link.onClientBinary(peer.streamId, Buffer.from(frame.data));
+      }
+      return;
+    }
+    if (isMatchingCutoverAck(attempt, frame.text)) {
+      if (peer.state === 'cutover') this.activateDirect(peer, attempt);
+      return;
+    }
+    this.link.onClientJson(peer.streamId, frame.text);
+  }
+
+  private beginCutover(peer: StreamPeer, attempt: ActiveAttempt): void {
+    this.clearCutoverTimer(peer);
+    peer.state = 'cutover';
+    const { streamId } = peer;
+    const { sessionId, attemptId } = attempt;
+    this.link.sendRelayJson({
+      type: 'p2p_cutover',
+      clientId: streamId,
+      streamId,
+      sessionId,
+      attemptId,
     });
-  }
-
-  private authenticateHello(rawText: string): { peer: StreamPeer; sessionId: string } | null {
-    const parsed = parseJsonObject(rawText);
-    if (
-      parsed?.type !== 'p2p_hello' ||
-      !isValidP2pSessionId(parsed.sessionId) ||
-      !isValidP2pToken(parsed.token)
-    ) {
-      return null;
-    }
-    const auth = this.pendingAuth.get(parsed.sessionId);
-    if (!auth) return null;
-    this.pendingAuth.delete(parsed.sessionId);
-    if (auth.expiresAt <= Date.now() || !timingSafeTokenEquals(auth.token, parsed.token)) {
-      return null;
-    }
-    const peer = this.peers.get(auth.streamId);
-    return peer ? { peer, sessionId: parsed.sessionId } : null;
-  }
-
-  private attachAuthenticatedStream(
-    peer: StreamPeer,
-    sessionId: string,
-    stream: DirectTransportStream,
-  ): void {
-    this.closePeerStream(peer);
-    peer.stream = stream;
-    peer.streamSessionId = sessionId;
-    peer.authenticated = true;
-    this.log(`direct WebTransport authenticated for ${peer.streamId} (${stream.peerAddress})`);
-    if (peer.state === 'p2p_pending') this.activateDirect(peer, sessionId, true);
-    else if (peer.state === 'relay') this.beginCutover(peer, sessionId);
-  }
-
-  private handleAuthenticatedJson(peer: StreamPeer, sessionId: string, rawText: string): void {
-    const parsed = parseJsonObject(rawText);
-    if (!parsed) return;
-    if (parsed.type === 'p2p_cutover_ack') {
-      if (parsed.sessionId === sessionId && peer.state === 'cutover') {
-        this.activateDirect(peer, sessionId, false);
+    peer.cutoverTimer = setTimeout(() => {
+      peer.cutoverTimer = null;
+      if (this.peers.get(streamId) === peer && peer.state === 'cutover') {
+        this.fallbackToRelay(peer, true, 'cutover_failed');
       }
-      return;
-    }
-    if (peer.authenticated) this.link.onClientJson(peer.streamId, rawText);
+    }, this.cutoverTimeoutMs);
+    peer.cutoverTimer.unref?.();
   }
 
-  private activateDirect(peer: StreamPeer, sessionId: string, sendReady: boolean): void {
-    this.clearPeerTimers(peer);
+  private activateDirect(peer: StreamPeer, attempt: ActiveAttempt): void {
+    this.clearCutoverTimer(peer);
     peer.state = 'direct';
-    if (
-      sendReady &&
-      !this.sendDirectPacket(peer, encodeP2pStreamJson({ type: 'p2p_ready', sessionId }))
-    ) {
-      this.fallbackToRelay(peer, true);
-      return;
-    }
     const buffered = peer.heldOutput.splice(0);
     peer.heldBytes = 0;
     for (let i = 0; i < buffered.length; i += 1) {
-      if (this.sendDirectPacket(peer, encodeP2pStreamBinary(buffered[i].payload))) continue;
-      this.fallbackToRelay(peer, true);
+      if (this.sendDirectFrame(peer, encodeP2pBinary(buffered[i].payload))) continue;
+      this.fallbackToRelay(peer, true, 'disconnected');
       for (let j = i; j < buffered.length; j += 1) {
         this.link.sendRelayFrame(
           packRelayOutput(peer.streamId, buffered[j].payload, buffered[j].streamIndex),
@@ -426,58 +406,88 @@ export class P2pPeers {
       }
       return;
     }
+    const session = attempt.session;
+    if (!session) return;
+    void session
+      .getTransportDetails()
+      .then((stats) => {
+        if (!this.isLive(peer, attempt) || peer.state !== 'direct') return;
+        const { sessionId, attemptId, browserNatType, strategy } = attempt;
+        this.link.sendRelayJson(
+          buildHostP2pDirectReport({
+            streamId: peer.streamId,
+            sessionId,
+            attemptId,
+            hostNatType: this.host.getContext().natType,
+            browserNatType,
+            strategy,
+            stats,
+          }),
+        );
+      })
+      .catch((error) => {
+        this.log(`failed to collect WebRTC stats: ${(error as Error).message}`);
+      });
   }
 
-  private beginCutover(peer: StreamPeer, sessionId: string): void {
-    this.clearPeerTimers(peer);
-    peer.state = 'cutover';
-    this.link.sendRelayJson({
-      type: 'p2p_cutover',
-      clientId: peer.streamId,
-      streamId: peer.streamId,
-      sessionId,
-    });
-    peer.cutoverTimer = setTimeout(() => {
-      peer.cutoverTimer = null;
-      if (this.peers.get(peer.streamId) === peer && peer.state === 'cutover') {
-        this.fallbackToRelay(peer, true);
-      }
-    }, this.cutoverTimeoutMs);
-    peer.cutoverTimer.unref?.();
-  }
-
-  private fallbackToRelay(peer: StreamPeer, closeStream: boolean): void {
-    this.clearPeerTimers(peer);
+  private fallbackToRelay(
+    peer: StreamPeer,
+    closeAttempt: boolean,
+    reportReason?: P2pFallbackReason,
+  ): void {
+    const attempt = peer.activeAttempt;
+    this.clearCutoverTimer(peer);
     peer.state = 'relay';
-    if (closeStream) this.closePeerStream(peer);
-    const buffered = peer.heldOutput.splice(0);
-    peer.heldBytes = 0;
-    for (const item of buffered) {
+    if (closeAttempt) this.closeAttempt(peer);
+    for (const item of peer.heldOutput.splice(0)) {
       this.link.sendRelayFrame(packRelayOutput(peer.streamId, item.payload, item.streamIndex));
     }
+    peer.heldBytes = 0;
+    if (reportReason && attempt) this.emitFallbackReport(peer.streamId, attempt, reportReason);
   }
 
-  private sendDirectPacket(peer: StreamPeer, packet: Uint8Array): boolean {
-    if (!peer.stream) return false;
+  private emitFallbackReport(
+    streamId: string,
+    info: Pick<ActiveAttempt, 'sessionId' | 'attemptId' | 'strategy' | 'browserNatType'>,
+    fallbackReason: P2pFallbackReason,
+  ): void {
+    const hostNatType = this.host.getContext().natType;
+    this.link.sendRelayJson(
+      buildHostP2pFallbackReport({ streamId, ...info, hostNatType, fallbackReason }),
+    );
+  }
+
+  private isLive(peer: StreamPeer, attempt: ActiveAttempt): boolean {
+    return (
+      !attempt.cancelled && peer.activeAttempt === attempt && this.peers.get(peer.streamId) === peer
+    );
+  }
+
+  private sendDirectFrame(peer: StreamPeer, encodedFrame: Uint8Array): boolean {
+    const session = peer.activeAttempt?.session;
+    if (!session) return false;
     try {
-      return peer.stream.send(packet);
+      return session.sendFrame(encodedFrame);
     } catch {
       return false;
     }
   }
 
-  private closePeerStream(peer: StreamPeer): void {
-    const stream = peer.stream;
-    peer.stream = null;
-    peer.streamSessionId = null;
-    peer.authenticated = false;
-    stream?.close();
+  private closeAttempt(peer: StreamPeer): void {
+    const attempt = peer.activeAttempt;
+    if (!attempt) return;
+    peer.activeAttempt = null;
+    attempt.cancelled = true;
+    attempt.token = '';
+    attempt.earlySignals = [];
+    if (attempt.authTimer) clearTimeout(attempt.authTimer);
+    attempt.authTimer = null;
+    attempt.session?.close();
+    attempt.session = null;
   }
 
-  private clearPeerTimers(peer: StreamPeer): void {
-    if (peer.pendingTimer) clearTimeout(peer.pendingTimer);
+  private clearCutoverTimer(peer: StreamPeer): void {
     if (peer.cutoverTimer) clearTimeout(peer.cutoverTimer);
-    peer.pendingTimer = null;
     peer.cutoverTimer = null;
   }
 

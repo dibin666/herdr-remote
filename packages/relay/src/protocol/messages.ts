@@ -45,8 +45,8 @@ export const CAPABILITY = {
   fsBrowse: 'fs_browse',
   /** The host can focus one of its Herdr panes and send keys to it. */
   paneActions: 'pane_actions',
-  /** Direct WebTransport (HTTP/3 QUIC) transport coordinated by the relay. */
-  p2pWebtransport: 'p2p_webtransport',
+  /** Direct WebRTC DataChannel peer-to-peer transport coordinated by the relay. */
+  p2pWebrtc: 'p2p_webrtc',
 } as const;
 
 export type ClientRole = 'controller' | 'viewer';
@@ -173,8 +173,7 @@ export type ClientJsonMessage =
   | Fs.ClientFsPreviewRequestMessage
   | Fs.ClientFsRenameRequestMessage
   | Fs.ClientFsDeleteRequestMessage
-  | P2p.ClientP2pRetryMessage
-  | P2p.ClientP2pTransportMessage;
+  | P2p.ClientP2pMessage;
 
 // ---------------------------------------------------------------------------
 // Relay → browser
@@ -207,7 +206,7 @@ export interface ServerReadyMessage {
   herdrPrefixKeys?: string[];
   /** Whether this relay runs locally on the workstation or on a remote host. */
   relayMode?: 'local' | 'remote';
-  /** Direct WebTransport bootstrap parameters when host, relay and browser support it. */
+  /** WebRTC P2P bootstrap parameters when host, relay and browser support it. */
   p2p?: P2p.P2pBootstrapConfig;
 }
 
@@ -304,7 +303,6 @@ export interface ServerOpenLinkMessage {
   url: string;
 }
 
-/** Herdr's own vocabulary for what a pane's agent is doing. */
 /** The workstation re-read its terminal font; sent to every window. */
 export interface ServerTerminalFontMessage {
   type: 'terminal_font';
@@ -358,8 +356,7 @@ export type ServerJsonMessage =
   | Clipboard.ServerClipboardReadMessage
   | Status.ServerAgentStatusMessage
   | Status.ServerUpdateStatusMessage
-  | P2p.ServerP2pRetryReadyMessage
-  | P2p.ServerP2pCutoverMessage;
+  | P2p.ServerP2pMessage;
 
 // ---------------------------------------------------------------------------
 // Host connector → relay
@@ -491,6 +488,5 @@ export type HostMessage =
   | Fs.HostFsMutationDoneMessage
   | Clipboard.HostClipboardWriteMessage
   | Clipboard.HostClipboardReadMessage
-  | P2p.HostP2pEndpointsMessage
-  | P2p.HostP2pCutoverMessage
+  | P2p.HostP2pMessage
   | HostErrorMessage;

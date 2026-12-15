@@ -30,12 +30,18 @@ Options:
   --max-pending-handshakes <n> Max unauthenticated WebSockets (default 1024)
   --max-buffered-bytes <n>   Max queued bytes per browser (default 4194304)
   --host-reconnect-grace-ms <n> Grace period for host handoff (default 30000)
-  --p2p-enabled <bool>       Enable direct WebTransport coordination (RELAY_P2P_ENABLED)
-  --p2p-connect-timeout-ms <n> Direct priority window before fallback (default 2500)
-  --ice-servers <list|json>  STUN servers for host endpoint discovery (RELAY_ICE_SERVERS)
+  --p2p-enabled <bool>       Enable direct WebRTC P2P coordination (RELAY_P2P_ENABLED)
+  --p2p-connect-timeout-ms <n> Legacy direct timeout option (default 2500)
+  --ice-servers <list|json>  Companion STUN/ICE servers (RELAY_ICE_SERVERS)
   --stun-port <number>       Built-in UDP STUN port, 0 disables (RELAY_STUN_PORT)
   --stun-bind <address>      Built-in STUN bind address (RELAY_STUN_BIND)
   --stun-host <host>         Public host advertised for built-in STUN (RELAY_STUN_HOST)
+  --stun-alt-port <number>   Secondary STUN port, 0 disables, empty=auto (RELAY_STUN_ALT_PORT)
+  --stun-alt-bind <address>  Secondary STUN bind IP for 2-IP RFC 5780 (RELAY_STUN_ALT_BIND)
+  --stun-alt-host <host>     Secondary public STUN host/IP (RELAY_STUN_ALT_HOST)
+  --turn-urls <list|json>    External TURN URLs, max 4 (RELAY_TURN_URLS)
+  --turn-secret <secret>     HMAC shared secret for coturn REST auth (RELAY_TURN_SECRET)
+  --turn-ttl-sec <number>    TURN credential TTL in seconds, 60..86400 (RELAY_TURN_TTL_SEC)
   --config <file>            JSON config file (HERDR_RELAY_CONFIG)
   -h, --help                 Show help
   -v, --version              Show version
@@ -100,11 +106,16 @@ async function main(argv = process.argv.slice(2)) {
   );
   process.stdout.write(`  state file  ${server.stateFile}\n`);
   const stunAddr = server.stunServer?.address();
+  const stunPorts = server.stunServer?.getPorts();
   process.stdout.write(
-    `  p2p direct  ${server.p2pEnabled ? 'enabled (WebTransport QUIC + relay fallback)' : 'disabled'}\n`,
+    `  p2p direct  ${server.p2pEnabled ? 'enabled (WebRTC DataChannel + WSS relay)' : 'disabled'}\n`,
   );
-  if (stunAddr) {
-    process.stdout.write(`  stun server udp://${stunAddr.host}:${stunAddr.port}\n`);
+  if (stunAddr && stunPorts) {
+    const altSuffix = stunPorts.altPort > 0 ? ` + alt udp:${stunPorts.altPort}` : '';
+    process.stdout.write(`  stun server udp://${stunAddr.host}:${stunPorts.port}${altSuffix}\n`);
+  }
+  if (config.relay.turnUrls.length > 0 && config.relay.turnSecret) {
+    process.stdout.write(`  turn relay  enabled (${config.relay.turnUrls.length} URL(s))\n`);
   }
   if (configFile) process.stdout.write(`  config file ${configFile}\n`);
   if (!webUiBuilt()) {

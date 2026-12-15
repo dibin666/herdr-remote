@@ -16,7 +16,7 @@
       ],
       "project": ["bin/**/*.js", "src/**/*.{js,ts,tsx}", "tests/**/*.js"],
       "ignoreBinaries": ["loginctl", "fc-match", "sc.exe"],
-      "ignoreDependencies": ["harfbuzzjs", "@fails-components/webtransport-transport-http3-quiche"]
+      "ignoreDependencies": ["harfbuzzjs"]
     },
     "packages/relay": {
       "entry": ["bin/*.js", "tests/**/*.test.js"],

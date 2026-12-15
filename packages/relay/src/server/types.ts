@@ -7,23 +7,23 @@ import type { RelayMetrics } from '../metrics.js';
 import type {
   ClientRole,
   HostPtySummary,
+  HostShellProfile,
   ServerAgentStatusMessage,
   ServerUpdateStatusMessage,
-  HostShellProfile,
 } from '../protocol/messages.js';
 import type {
-  P2pDirectEndpoint,
-  P2pEndpointScope,
-  P2pIpVersion,
-  P2pProtocol,
+  HostP2pStatusPayload,
+  P2pStrategy,
+  P2pTransportDetails,
   TransportMode,
 } from '../protocol/p2p.js';
 import type { HostTerminalFont, HostTerminalPalette } from '../protocol/terminal.js';
 import type { RelayConfig } from '../relay-config.js';
+import type { P2pObservationStore } from './p2p-strategy.js';
 import type { StunServer } from './stun-server.js';
 
-/** A WebSocket plus the liveness flag the heartbeat keeps on it. */
-export type RelaySocket = WebSocket & { isAlive?: boolean };
+/** A WebSocket plus the liveness flag and last ping timestamp the heartbeat keeps on it. */
+export type RelaySocket = WebSocket & { isAlive?: boolean; lastPingSentAt?: number };
 
 /** One browser window's PTY stream on its host. */
 interface ClientSession {
@@ -35,6 +35,10 @@ interface ClientSession {
   ready: boolean;
   /** Nonce binding P2P signaling and DataChannel hello for this session. */
   p2pSessionId?: string;
+  /** Attempt nonce distinguishing retries so stale ICE signals are dropped. */
+  p2pAttemptId?: string;
+  /** Hole-punching strategy selected for the active attempt. */
+  p2pStrategy?: P2pStrategy;
 }
 
 /** A connected workstation. */
@@ -54,12 +58,18 @@ export interface RelayHost {
   fsBrowse: boolean;
   /** The host can focus its Herdr panes and send them keys on a window's behalf. */
   paneActions: boolean;
-  /** The host supports direct WebTransport (HTTP/3 QUIC) sessions. */
-  p2pWebtransport: boolean;
-  /** Current SHA-256 base64 hash of the host's self-signed WebTransport cert. */
-  p2pCertHash?: string;
-  /** Direct HTTPS/QUIC endpoints advertised by the host connector. */
-  p2pEndpoints?: P2pDirectEndpoint[];
+  /** The host supports direct WebRTC DataChannel sessions. */
+  p2pWebrtc: boolean;
+  /** Relay-minted nonce used to authenticate AutoNAT v2 dial-back probes to this host. */
+  p2pProbeNonce?: string;
+  /** Latest sanitized NAT / reachability profile reported via `host_p2p_status`. */
+  p2pStatus?: HostP2pStatusPayload;
+  /** Prevents concurrent AutoNAT probe runs against this host. */
+  p2pProbeInFlight?: boolean;
+  /** Epoch ms when the last AutoNAT probe started (debounce guard). */
+  p2pLastProbeAt?: number;
+  /** Measured WebSocket RTT between relay and host (ms, EWMA). */
+  wsRttMs?: number;
   arch: string;
   connectedAt: string;
   connectedAtMs: number;
@@ -100,13 +110,12 @@ export interface RelayClient {
   /** Stable per browser profile, supplied by the browser itself. */
   browserClientId: string | null;
   handoffCapable: boolean;
-  p2pWebtransport: boolean;
+  p2pWebrtc: boolean;
   transportMode: TransportMode;
-  p2pEndpointScope?: P2pEndpointScope;
-  p2pProtocol?: P2pProtocol;
-  p2pIpVersion?: P2pIpVersion;
-  p2pFallbackReason?: string;
+  p2pDetails?: P2pTransportDetails;
   p2pRetryWindow?: AttemptWindow;
+  /** Measured WebSocket RTT between relay and browser (ms, EWMA). */
+  wsRttMs?: number;
   session: ClientSession | null;
   role: ClientRole;
   controllerId: null;
@@ -166,6 +175,9 @@ export interface RelayContext {
   relayMode: 'local' | 'remote';
   p2pEnabled: boolean;
   stunServer: StunServer | null;
+  p2pObservations: P2pObservationStore;
+  /** Test-only override permitting loopback/private AutoNAT probes; always false in production. */
+  allowPrivateP2pProbeForTest: boolean;
   hosts: Map<string, RelayHost>;
   clients: Map<string, RelayClient>;
   /** Stream id → client id. */
