@@ -56,6 +56,7 @@ The first run launches a setup wizard, after which the services run in the backg
 - **Native Terminal Styling**: Preserves workstation terminal color schemes, fonts, and sizes, with dynamic font streaming and predictive echo on high-latency links. The interface ships with Maple Mono NF CN, so Chinese and Japanese text stays exactly two cells wide on any device.
 - **Windows Shell Support**: Key bar recognizes CMD, PowerShell, and Git Bash, with quick creation of elevated terminal tabs in Herdr.
 - **Mobile Image & File Uploads**: Send photos, screenshots or any file (up to 3 MB) from your phone directly to the workstation, inserting local file paths straight into the agent prompt.
+- **Direct P2P Hole Punching with Automatic Relay Fallback**: Remote sessions prioritize direct WebRTC DataChannel connections (Trickle ICE across LAN, IPv6, STUN UDP, and ICE-TCP) assisted by the server's signaling and optional built-in STUN, automatically falling back to WSS relay when NATs cannot be traversed, with live direct/relay status shown in the WebUI.
 - **Flexible Connection Modes**: Supports local-only, LAN / Tailscale, official public relay, or self-hosted relays.
 - **Multi-Workstation Management**: Manage and switch between multiple Herdr workstations from a single browser session, with an operator dashboard for relay administrators.
 - **Cross-Platform**: Runs on Linux, macOS, and Windows 10/11 with a bilingual TUI and background service supervisors.

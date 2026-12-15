@@ -2,6 +2,7 @@
 // relay: detaching, host hand-off and the reconnect grace period.
 
 import { WebSocket } from 'ws';
+import { buildP2pBootstrap, isP2pAvailable, resolveRelayIceServers } from './p2p-proxy.js';
 import { closeSocket, isOpen, jsonSend, randomId, terminateSocket } from './sockets.js';
 import { broadcastToClients, notifyHostClientCount } from './transport.js';
 import type { RelayClient, RelayContext, RelayHost } from './types.js';
@@ -54,7 +55,7 @@ export function startSession(
   relay: RelayContext,
   host: RelayHost,
   client: RelayClient | null | undefined,
-  { restarted = false } = {},
+  { restarted = false, p2pSessionId }: { restarted?: boolean; p2pSessionId?: string } = {},
 ): void {
   if (!client || !isOpen(host.ws)) return;
   const streamId = randomId('session');
@@ -65,14 +66,22 @@ export function startSession(
       host.streamIndices.set(streamIndex, client.id);
     }
   }
+  const canP2p = isP2pAvailable(relay, host, client);
+  const resolvedP2pSessionId = canP2p ? p2pSessionId || randomId('p2p') : undefined;
+  client.transportMode = canP2p ? 'connecting' : relay.relayMode === 'local' ? 'local' : 'relay';
+  client.p2pCandidateType = undefined;
+  client.p2pProtocol = undefined;
+  client.p2pIpVersion = undefined;
   client.session = {
     streamId,
     streamIndex,
     cols: client.cols,
     rows: client.rows,
     ready: false,
+    ...(resolvedP2pSessionId ? { p2pSessionId: resolvedP2pSessionId } : {}),
   };
   relay.streams.set(streamId, client.id);
+  const iceServers = canP2p ? resolveRelayIceServers(relay) : undefined;
   jsonSend(host.ws, {
     type: 'session_start',
     clientId: streamId,
@@ -81,8 +90,12 @@ export function startSession(
     rows: Math.max(MIN_SESSION_ROWS, client.rows),
     role: 'controller',
     ...(streamIndex !== null ? { streamIndex } : {}),
+    ...(canP2p && resolvedP2pSessionId
+      ? { p2pPending: true, p2pSessionId: resolvedP2pSessionId, iceServers }
+      : {}),
   });
   if (restarted) {
+    const p2p = buildP2pBootstrap(relay, host, client, resolvedP2pSessionId);
     jsonSend(client.ws, {
       type: 'session_restarted',
       streamId,
@@ -99,6 +112,8 @@ export function startSession(
       terminalFont: host.terminalFont || null,
       hostVersion: host.version,
       ...(host.herdrPrefixKeys ? { herdrPrefixKeys: host.herdrPrefixKeys } : {}),
+      relayMode: relay.relayMode,
+      ...(p2p ? { p2p } : {}),
     });
   }
 }

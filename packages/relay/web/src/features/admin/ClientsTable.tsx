@@ -2,6 +2,7 @@ import type React from 'react';
 import type { ConnectedClientInfo } from '@protocol/http';
 import { describeUserAgent } from './userAgent';
 import { useSettings } from '@/context/TerminalContext';
+import { describeTransport } from '@/features/status/TransportBadge';
 import { Badge, type Column, Panel, StatusDot, Table } from '@/shared/ui';
 import { formatBytes, formatRelative, formatTimestamp } from './format';
 
@@ -55,6 +56,30 @@ export const ClientsTable: React.FC<ClientsTableProps> = ({ clients }) => {
           <Badge tone={isController ? 'ok' : 'warn'} className="text-tui-sm">
             {isController ? t('common.controller') : t('common.viewer')}
           </Badge>
+        );
+      },
+    },
+    {
+      key: 'transport',
+      header: t('admin.colTransport'),
+      width: 11,
+      render: (c) => {
+        const info = describeTransport(
+          c.transportMode ?? 'relay',
+          {
+            candidateType: c.p2pCandidateType,
+            protocol: c.p2pProtocol,
+            ipVersion: c.p2pIpVersion,
+          },
+          t,
+        );
+        const tone = info.badgeTone === 'muted' ? 'idle' : info.badgeTone;
+        return (
+          <span title={info.title}>
+            <Badge tone={tone} className="text-tui-sm">
+              {info.compactLabel}
+            </Badge>
+          </span>
         );
       },
     },

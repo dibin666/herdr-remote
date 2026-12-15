@@ -3,7 +3,7 @@
 
 import type { ClientRole, ServerAgentStatusMessage, ServerReadyMessage } from '@protocol/messages';
 import type { HostTerminalPalette } from '@protocol/terminal';
-import type { ConnectionState } from '@/connection/types';
+import type { ConnectionState, P2pTransportDetails, TransportMode } from '@/connection/types';
 import { defaultShellProfile, type ShellProfile } from '@/features/keyboard/shellProfile';
 
 export interface SessionState {
@@ -38,6 +38,10 @@ export interface SessionState {
   herdrPrefixKeys?: string[];
   /** The host terminal's own colors, or null when the host could not report them. */
   hostPalette: HostTerminalPalette | null;
+  /** Active data transport mode (direct WebRTC P2P, relay fallback, connecting, or local). */
+  transportMode: TransportMode;
+  transportDetails: P2pTransportDetails;
+  p2pSupported: boolean;
   rttMs: number | null;
   /** How many windows currently connect to this host, this one included. */
   sharedWindowCount: number;
@@ -61,6 +65,9 @@ export const INITIAL_SESSION: SessionState = {
   role: 'viewer',
   shellProfile: 'posix',
   hostPalette: null,
+  transportMode: 'relay',
+  transportDetails: {},
+  p2pSupported: false,
   rttMs: null,
   sharedWindowCount: 1,
   terminalResetVersion: 0,
@@ -95,6 +102,7 @@ export type SessionEvent =
   | { type: 'controlGranted' }
   | { type: 'paired'; at: number }
   | { type: 'rtt'; rttMs: number }
+  | { type: 'transport'; mode: TransportMode; details: P2pTransportDetails }
   | { type: 'peerCount'; count: number }
   | { type: 'sessionReady' }
   | { type: 'agentStatus'; status: ServerAgentStatusMessage }
@@ -116,6 +124,9 @@ const HOST_PRESENTATION = {
   herdrPrefixKeys: undefined,
   shellProfile: 'posix',
   hostPalette: null,
+  transportMode: 'relay',
+  transportDetails: {},
+  p2pSupported: false,
   rttMs: null,
   sharedWindowCount: 1,
 } as const satisfies Partial<SessionState>;
@@ -153,6 +164,13 @@ export function sessionReducer(state: SessionState, event: SessionEvent): Sessio
         // The workstation tells us what its terminal looks like; nothing here
         // decides a color, and an absent palette leaves xterm on its defaults.
         hostPalette: message.terminalPalette || null,
+        p2pSupported: Boolean(message.p2p?.enabled),
+        transportMode: message.p2p?.enabled
+          ? 'connecting'
+          : message.relayMode === 'local'
+            ? 'local'
+            : 'relay',
+        transportDetails: {},
       };
     }
     case 'hostReconnecting':
@@ -186,6 +204,18 @@ export function sessionReducer(state: SessionState, event: SessionEvent): Sessio
       return { ...state, lastPairedAt: event.at };
     case 'rtt':
       return { ...state, rttMs: event.rttMs };
+    case 'transport':
+      return {
+        ...state,
+        transportMode: event.mode,
+        transportDetails: event.details,
+        p2pSupported:
+          event.mode === 'connecting' || event.mode === 'direct'
+            ? true
+            : event.mode === 'local'
+              ? false
+              : state.p2pSupported,
+      };
     case 'peerCount':
       return { ...state, sharedWindowCount: Math.max(1, event.count) };
     case 'sessionReady':

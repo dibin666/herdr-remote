@@ -91,6 +91,21 @@ Relay 与 `herdr-remote` 一起发布、使用同一个版本号：每个 GitHub
 | `RELAY_MAX_PENDING_HANDSHAKES` | `1024` | 最大未认证 WebSocket 握手数 |
 | `RELAY_MAX_BUFFERED_BYTES_PER_CLIENT` | `4194304` | 单个浏览器最大待发送缓冲，超出仅断开该慢客户端 |
 | `RELAY_HOST_RECONNECT_GRACE_MS` | `30000` | 工作站短暂断线时保留已授权浏览器的宽限时间 |
+| `RELAY_P2P_ENABLED` | `remote` 模式为 `1`，`local` 模式为 `0` | 开启 WebRTC P2P 辅助打洞，优先直连、不通自动回落中转 |
+| `RELAY_P2P_CONNECT_TIMEOUT_MS` | `2500` | 优先打洞等待窗口（毫秒），超时或失败后自动切入服务端中转 |
+| `RELAY_ICE_SERVERS` | 内置国内外混合 STUN 池 | 自定义 STUN/TURN 服务器列表（逗号分隔 URL 或 JSON 数组；留空则禁用公共 STUN） |
+| `RELAY_STUN_PORT` | `0` *（关闭）* | 可选：开启内置 RFC 5389 UDP STUN 服务端口（如 `3478`），对外开放后自动优先下发 |
+| `RELAY_STUN_BIND` | *（跟随 `RELAY_BIND`）* | 内置 UDP STUN 服务监听地址 |
+| `RELAY_STUN_HOST` | *（从 `RELAY_PUBLIC_URL` 提取）* | 对外通告的内置 STUN 主机名或 IP |
+
+## P2P 打洞直连与中转兜底
+
+在 `remote` 模式下，relay 服务端优先承担认证、信令辅助打洞与兜底中转职责：
+
+1. 浏览器通过 `/ws/client` 完成认证后，立即通过服务端交换 SDP 与 Trickle ICE 候选，并行探测 **局域网直连、IPv6 直连、UDP STUN 穿透与 ICE-TCP**。
+2. 打洞成功后（通常 200~600 ms），终端 I/O、文件传输、字体分发与 RTT 探测全部通过 DTLS 加密的 WebRTC DataChannel 点对点直连，服务端不经手任何数据流量。
+3. 当两端均处于严格对称 NAT 或防火墙完全封锁直连时，超过 `RELAY_P2P_CONNECT_TIMEOUT_MS`（或 ICE 失败即刻）自动无缝回落为已有 HTTPS/WSS 中转，并在后台低频重试升级回直连；中途切网（如 Wi-Fi 切 5G）导致直连断开也会无感回落中转而不中断终端会话。
+4. 如希望彻底摆脱第三方公共 STUN，可映射 UDP 端口（如 `-p 3478:3478/udp -e RELAY_STUN_PORT=3478`）直接启用服务端内置的轻量 STUN 服务。
 
 ## 反向代理
 

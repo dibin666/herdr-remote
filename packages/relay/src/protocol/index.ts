@@ -8,6 +8,7 @@ export * from './frames.js';
 export * from './terminal.js';
 export * from './herdr-keys.js';
 export * from './messages.js';
+export * from './p2p.js';
 export * from './paste.js';
 export * from './relay-to-host.js';
 export * from './release.js';

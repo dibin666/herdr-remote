@@ -15,6 +15,12 @@ import {
   sanitizeClipboardText,
 } from '../protocol/index.js';
 import { requestPasteFile, requestPasteFileBegin, requestPasteFileChunk } from './paste-proxy.js';
+import {
+  buildP2pBootstrap,
+  forwardClientP2pSignal,
+  handleClientP2pTransport,
+  isP2pAvailable,
+} from './p2p-proxy.js';
 import { requestFontChunk, requestFontSubset } from './font-proxy.js';
 import {
   requestFsChunk,
@@ -142,6 +148,10 @@ export function handleClientConnection(
         handoffCapable:
           Array.isArray(message.capabilities) &&
           message.capabilities.includes(CAPABILITY.hostHandoff),
+        p2pWebrtc:
+          Array.isArray(message.capabilities) &&
+          message.capabilities.includes(CAPABILITY.p2pWebrtc),
+        transportMode: relay.relayMode === 'local' ? 'local' : 'relay',
         session: null,
         // Every paired window gets its own interactive PTY session. Pairing
         // is the permission boundary; once a device is through it, every
@@ -180,6 +190,9 @@ export function handleClientConnection(
       // Expose the relay-assigned connection id so clients can distinguish
       // their own controller lease from another device's lease. The browser
       // supplied clientId identifies a device, not this live WebSocket.
+      const p2pSessionId = isP2pAvailable(relay, host, client) ? randomId('p2p') : undefined;
+      const p2p = buildP2pBootstrap(relay, host, client, p2pSessionId);
+      if (p2p) client.transportMode = 'connecting';
       jsonSend(ws, {
         type: 'ready',
         role: client.role,
@@ -204,10 +217,12 @@ export function handleClientConnection(
         clientCount: host.clients.size,
         hostVersion: host.version,
         ...(host.herdrPrefixKeys ? { herdrPrefixKeys: host.herdrPrefixKeys } : {}),
+        relayMode: relay.relayMode,
+        ...(p2p ? { p2p } : {}),
       });
       if (host.agentStatus) jsonSend(ws, host.agentStatus);
       if (host.updateStatus) jsonSend(ws, host.updateStatus);
-      startSession(relay, host, client);
+      startSession(relay, host, client, { p2pSessionId });
       broadcastControlState(relay, host);
       return;
     }
@@ -426,5 +441,9 @@ function handleClientMessage(
     requestPasteFileBegin(host, client, message);
   } else if (message.type === 'paste_file_chunk') {
     requestPasteFileChunk(host, client, message);
+  } else if (message.type === 'p2p_signal') {
+    forwardClientP2pSignal(relay, host, client, message);
+  } else if (message.type === 'p2p_transport') {
+    handleClientP2pTransport(relay, host, client, message);
   }
 }

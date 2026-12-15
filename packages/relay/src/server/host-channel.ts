@@ -32,6 +32,11 @@ import {
 } from './fs-proxy.js';
 import { forwardPasteFileChunkRequest, settlePasteUpload } from './paste-proxy.js';
 import {
+  forwardHostP2pCutover,
+  forwardHostP2pSignal,
+  resolveRelayIceServers,
+} from './p2p-proxy.js';
+import {
   broadcastAgentStatus,
   broadcastTerminalFont,
   broadcastUpdateStatus,
@@ -101,6 +106,7 @@ function createHostRecord(
     pasteStream: capabilities.includes(CAPABILITY.pasteStream),
     fsBrowse: capabilities.includes(CAPABILITY.fsBrowse),
     paneActions: capabilities.includes(CAPABILITY.paneActions),
+    p2pWebrtc: capabilities.includes(CAPABILITY.p2pWebrtc),
     streamIndices: new Map(),
     nextStreamIndex: 0,
     shutdownRequested: false,
@@ -194,7 +200,12 @@ export function handleHostConnection(
         protocol: PROTOCOL_VERSION,
         hostId: host.id,
         clientCount: host.clients.size,
-        capabilities: [CAPABILITY.openLink, CAPABILITY.clipboardForward],
+        capabilities: [
+          CAPABILITY.openLink,
+          CAPABILITY.clipboardForward,
+          ...(relay.p2pEnabled ? [CAPABILITY.p2pWebrtc] : []),
+        ],
+        ...(relay.p2pEnabled ? { iceServers: resolveRelayIceServers(relay) } : {}),
       });
       notifyHostClientCount(host);
       if (handoff) {
@@ -340,6 +351,10 @@ function handleHostMessage(
     // clipboard and answers through clipboard_read_reply.
     const requestId = sanitizeClipboardRequestId(message.requestId);
     if (requestId) jsonSend(client.ws, { type: 'clipboard_read', requestId });
+  } else if (message.type === 'p2p_signal') {
+    forwardHostP2pSignal(client, message);
+  } else if (message.type === 'p2p_cutover') {
+    forwardHostP2pCutover(client, message);
   } else if (message.type === 'error') {
     if (message.code === 'host_font_unavailable') {
       settleFontChunk(client);

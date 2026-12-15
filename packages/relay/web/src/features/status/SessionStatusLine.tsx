@@ -8,6 +8,7 @@ import { HostSwitcher } from '@/features/pairing/HostSwitcher';
 import { ToolsMenu } from '@/features/keyboard/ToolsMenu';
 import { useViewportWidth } from '@/features/mobile/mobileShell';
 import { ControlModeBadge } from './ControlModeBadge';
+import { TransportBadge } from './TransportBadge';
 import { UpdateChip, useUpdateNoticeVisible } from './UpdateNotice';
 import { cn } from '@/shared/lib/cn';
 const FIXED = 'shrink-0 whitespace-nowrap';
@@ -64,6 +65,7 @@ export const SessionStatusLine: React.FC<SessionStatusLineProps> = ({
                 <StatusDot level={status.level} />
                 <span className="text-tui-text">{status.label}</span>
               </span>,
+              connected ? <TransportBadge key="transport" className={FIXED} /> : null,
               // Nothing is being controlled while the session is down, so the
               // line says nothing about it rather than claiming a role that has
               // no session to apply to.

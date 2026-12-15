@@ -2,9 +2,6 @@
 // when a window finds it not running.
 
 import {
-  FRAME_TYPE_OUTPUT,
-  packStreamFrame,
-  packStreamFrameV2,
   type RelayResizeMessage,
   type RelaySessionStartMessage,
   unpackStreamFrame,
@@ -62,7 +59,7 @@ export interface LiveSession {
 /** How sessions reach the relay: through whatever socket the connector has now. */
 export interface SessionLink {
   send(payload: unknown): void;
-  sendFrame(frame: Buffer): void;
+  sendOutput(streamId: string, payload: Buffer, streamIndex: number | null): void;
   /** The set of PTYs changed, which the relay's status page shows. */
   changed(): void;
 }
@@ -311,11 +308,7 @@ export class Sessions {
       if (session.pendingOutput.length === 0) return;
       const payload = Buffer.concat(session.pendingOutput);
       session.pendingOutput = [];
-      this.link.sendFrame(
-        session.streamIndex !== null
-          ? packStreamFrameV2(FRAME_TYPE_OUTPUT, session.streamIndex, payload)
-          : packStreamFrame('output', streamId, payload),
-      );
+      this.link.sendOutput(streamId, payload, session.streamIndex);
     };
     try {
       pty.start({

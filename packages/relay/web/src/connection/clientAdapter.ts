@@ -3,14 +3,16 @@
  * the messages it sends. The socket underneath is `RelaySocket`.
  */
 
-import type {
-  ClientClaimControlMessage,
-  ClientHelloMessage,
-  ClientReleaseControlMessage,
-  ClientResizeMessage,
-  ClientRole,
-  ServerJsonMessage,
+import {
+  CAPABILITY,
+  type ClientClaimControlMessage,
+  type ClientHelloMessage,
+  type ClientReleaseControlMessage,
+  type ClientResizeMessage,
+  type ClientRole,
+  type ServerJsonMessage,
 } from '@protocol/messages';
+import { P2pTransport } from './p2pTransport';
 import { RelaySocket } from './relaySocket';
 
 export class HerdrClientAdapter extends RelaySocket {
@@ -48,6 +50,8 @@ export class HerdrClientAdapter extends RelaySocket {
         this.emit('roleChange', msg.role, msg.controllerId, msg.hostId, msg.clientId);
         if (typeof msg.clientCount === 'number') this.emit('peerCount', msg.clientCount);
         this.emit('terminalFont', msg.terminalFont ?? null);
+        if (msg.p2p?.enabled) this.p2p.start(msg.p2p);
+        else this.p2p.setStaticMode(msg.relayMode === 'local' ? 'local' : 'relay');
         break;
       }
 
@@ -71,6 +75,7 @@ export class HerdrClientAdapter extends RelaySocket {
       }
 
       case 'host_reconnecting': {
+        this.p2p.stop(false);
         this.temporaryFailureCode = 'host_reconnecting';
         this.setState(
           'reconnecting',
@@ -99,6 +104,8 @@ export class HerdrClientAdapter extends RelaySocket {
           msg.paneActionsSupported,
         );
         this.emit('terminalFont', msg.terminalFont ?? null);
+        if (msg.p2p?.enabled) this.p2p.start(msg.p2p);
+        else this.p2p.setStaticMode(msg.relayMode === 'local' ? 'local' : 'relay');
         break;
       }
 
@@ -228,19 +235,31 @@ export class HerdrClientAdapter extends RelaySocket {
         break;
       }
 
+      case 'p2p_signal': {
+        this.p2p.handleSignal(msg.sessionId, msg.signal);
+        break;
+      }
+
+      case 'p2p_cutover': {
+        this.p2p.handleCutover(msg.sessionId);
+        break;
+      }
+
       default:
         break;
     }
   }
 
   public sendHello(): void {
+    const capabilities: string[] = [CAPABILITY.hostHandoff];
+    if (P2pTransport.isBrowserSupported()) capabilities.push(CAPABILITY.p2pWebrtc);
     const msg: ClientHelloMessage = {
       type: 'hello',
       protocol: 1,
       clientId: this.config.clientId,
       cols: this.terminalCols,
       rows: this.terminalRows,
-      capabilities: ['host_handoff'],
+      capabilities,
     };
 
     if (this.config.token) {

@@ -21,18 +21,14 @@ import { AgentWatch, type AgentWatchOptions } from './agent-watch.js';
 import { FontServer, type FontServerOptions } from './font-server.js';
 import { HostFiles } from './host-files.js';
 import { hostHello } from './host-hello.js';
+import { P2pClientDispatcher } from './p2p-client-dispatch.js';
+import { P2pPeers, type P2pPeersOptions } from './p2p-peers.js';
+import { dispatchRelayMessage } from './relay-dispatch.js';
 import { ToolForward, type ToolForwardOptions } from './tool-forward.js';
 import { acquireHostLock, releaseHostLock } from './lock.js';
 import { Sessions, type SessionsOptions } from './sessions.js';
 import { UpdateReport, type UpdateReportOptions } from './update-report.js';
 import { closeSocket, type HostSocket, sendJson, streamOf, terminateSocket } from './wire.js';
-
-/** Handshake errors that no reconnect can fix. */
-const AUTH_ERROR_CODES = [
-  'relay_password_required',
-  'host_auth_failed',
-  'invalid_host_credentials',
-];
 
 export type HostConnectorOptions = Partial<
   Omit<SessionsOptions, 'herdrArgs' | 'cwd' | 'herdrLogPath' | 'socketPath'>
@@ -52,6 +48,8 @@ export type HostConnectorOptions = Partial<
     terminalPalette?: unknown;
     lockPath?: string;
     tools?: Partial<ToolForwardOptions>;
+    /** WebRTC P2P options (enable/disable or custom peer factory for tests). */
+    p2p?: P2pPeersOptions;
     /** Where staged download zips are written; tests keep it inside temp dirs. */
     downloadsDir?: string;
     /**
@@ -68,13 +66,7 @@ export class HostConnector {
   readonly hostToken: string;
   private readonly relayPassword: string;
   readonly socketPath: string;
-  /**
-   * What the workstation's own terminal looks like. A browser has no way to
-   * know it — the PTY carries color indices, not colors — so the host reports
-   * it and the browser renders the session the way the workstation sees it.
-   * Normally captured by the start path that still had a terminal and passed
-   * down in the environment; `null` when nobody could ask.
-   */
+  /** Captured workstation terminal palette; null when no terminal could be queried. */
   private readonly terminalPalette: unknown;
   readonly sessions: Sessions;
   readonly font: FontServer;
@@ -83,6 +75,8 @@ export class HostConnector {
   readonly agents: AgentWatch;
   readonly updates: UpdateReport;
   readonly tools: ToolForward;
+  readonly p2p: P2pPeers;
+  private readonly p2pDispatch: P2pClientDispatcher;
   ws: HostSocket | null = null;
   reconnectTimer: NodeJS.Timeout | null = null;
   heartbeatTimer: NodeJS.Timeout | null = null;
@@ -112,7 +106,8 @@ export class HostConnector {
     this.socketPath = options.socketPath || resolveSocketPath(config.herdr.socketPath);
     this.terminalPalette =
       options.terminalPalette !== undefined ? options.terminalPalette : resolveHostPalette();
-    const send = (payload: unknown) => sendJson(this.ws, payload);
+    const sendRelay = (payload: unknown) => sendJson(this.ws, payload);
+    const send = (payload: unknown) => this.p2p.sendJson(payload);
     this.sessions = new Sessions(
       {
         ...options,
@@ -124,9 +119,8 @@ export class HostConnector {
       },
       {
         send,
-        sendFrame: (frame) => {
-          if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(frame);
-        },
+        sendOutput: (streamId, payload, streamIndex) =>
+          this.p2p.sendOutput(streamId, payload, streamIndex),
         changed: () => this.sendHeartbeat(),
       },
     );
@@ -141,10 +135,45 @@ export class HostConnector {
       },
       send,
     );
-    this.agents = new AgentWatch({ ...options, socketPath: this.socketPath }, send);
-    this.updates = new UpdateReport(options, send);
+    this.agents = new AgentWatch({ ...options, socketPath: this.socketPath }, sendRelay);
+    this.updates = new UpdateReport(options, sendRelay);
     this.tools = new ToolForward({ directory: stateDir(), ...options.tools }, send, (id) =>
       this.sessions.byStream.has(id),
+    );
+    this.p2pDispatch = new P2pClientDispatcher({
+      sessions: this.sessions,
+      font: this.font,
+      files: this.files,
+      pasteUploads: this.pasteUploads,
+      tools: this.tools,
+      openAdminTab: (id) =>
+        openAdminTabFor(id, {
+          socketPath: this.socketPath,
+          language: this.config.ui?.language,
+          send,
+        }),
+      runPaneAction: (id, msg) =>
+        runPaneActionFor(
+          id,
+          { type: 'pane_action', ...msg },
+          {
+            socketPath: this.socketPath,
+            language: this.config.ui?.language,
+            send,
+          },
+        ),
+      sendDirectJson: (id, payload) => this.p2p.sendDirectJson(id, payload),
+    });
+    this.p2p = new P2pPeers(
+      {
+        sendRelayJson: sendRelay,
+        sendRelayFrame: (frame) => {
+          if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(frame);
+        },
+        onClientBinary: (streamId, bytes) => this.sessions.write({ streamId }, bytes),
+        onClientJson: (streamId, rawText) => this.p2pDispatch.dispatch(streamId, rawText),
+      },
+      { maxPayloadBytes: config.relay?.maxPayloadBytes, ...options.p2p },
     );
     this.lockPath =
       options.lockPath ||
@@ -211,6 +240,8 @@ export class HostConnector {
     this.tools.setRelayCapabilities(undefined);
     this.files.stopAll();
     this.pasteUploads.stopAll();
+    this.p2p.stopAll();
+    this.p2pDispatch.clear();
     this.sessions.stopAll();
   }
 
@@ -251,6 +282,7 @@ export class HostConnector {
           version: this.updates.runningVersion,
           terminalPalette: this.terminalPalette,
           terminalFont: this.font.publicFont(),
+          p2pAvailable: this.p2p.available,
         }),
       );
       // The relay sends host_ready with the current browser count. No business
@@ -322,84 +354,37 @@ export class HostConnector {
       // Not JSON: nothing a relay speaking this protocol would send.
       return undefined;
     }
-    switch (message.type) {
-      case 'error':
-        // A relay-level error (no clientId) is a rejected handshake — a wrong
-        // relay password, or a host token the relay does not recognise. Without
-        // this the connection just closed silently and reconnected forever,
-        // leaving the user with an empty log and no idea what was wrong.
-        if ((message as { clientId?: string }).clientId) return undefined;
-        this.authFailure = AUTH_ERROR_CODES.includes(message.code);
-        process.stderr.write(
-          `herdr-remote host connector: relay rejected the connection: ${message.message || message.code}\n`,
-        );
-        return undefined;
-      case 'host_ready':
-        this.hostReady(message);
-        return undefined;
-      case 'client_count':
-        this.setClientCount(message.clientCount);
-        return undefined;
-      case 'session_start':
-        return this.startSession(message);
-      case 'herdr_start':
-        return this.sessions.startHerdrFor(streamOf(message));
-      case 'admin_tab_open':
-        return openAdminTabFor(streamOf(message), {
-          socketPath: this.socketPath,
-          language: this.config.ui?.language,
-          send: (payload) => sendJson(this.ws, payload),
-        });
-      case 'pane_action':
-        return runPaneActionFor(streamOf(message), message, {
-          socketPath: this.socketPath,
-          language: this.config.ui?.language,
-          send: (payload) => sendJson(this.ws, payload),
-        });
-      case 'session_stop': {
-        const streamId = streamOf(message);
-        if (streamId) this.sessions.stop(streamId);
-        this.pasteUploads.drop(streamId);
-        return undefined;
-      }
-      case 'resize':
-        this.sessions.resize(message);
-        return undefined;
-      case 'paste_file':
-      case 'paste_file_begin':
-      case 'paste_file_chunk':
-        this.pasteUploads.handle(streamOf(message), message);
-        return undefined;
-      case 'fs_list_request':
-      case 'fs_download_request':
-      case 'fs_download_chunk_request':
-      case 'fs_preview_request':
-      case 'fs_rename_request':
-      case 'fs_delete_request':
-        return this.files.handle(streamOf(message), message);
-      case 'clipboard_read_reply':
-        // The window's answer to its session's clipboard read; the stand-in
-        // still waits on its socket for this line.
-        this.tools.resolveClipboardReadReply(message.requestId, message.text);
-        return undefined;
-      case 'host_font_chunk_request':
-        this.font.sendChunk(streamOf(message), message);
-        return undefined;
-      case 'host_font_subset_request':
-        this.font.sendSubset(streamOf(message), message);
-        return undefined;
-      case 'host_font_refresh':
-        this.font.refresh();
-        return undefined;
-      default:
-        return undefined;
-    }
+    return dispatchRelayMessage(
+      {
+        socketPath: this.socketPath,
+        language: this.config.ui?.language,
+        sessions: this.sessions,
+        font: this.font,
+        files: this.files,
+        pasteUploads: this.pasteUploads,
+        tools: this.tools,
+        p2p: this.p2p,
+        p2pDispatch: this.p2pDispatch,
+        onAuthFailure: () => {
+          this.authFailure = true;
+        },
+        onHostReady: (readyMsg) => this.hostReady(readyMsg),
+        onClientCount: (count) => this.setClientCount(count),
+        onSessionStart: (startMsg) => this.startSession(startMsg),
+      },
+      message,
+    );
   }
 
-  private hostReady(message: { clientCount?: number; capabilities?: unknown }): void {
+  private hostReady(message: {
+    clientCount?: number;
+    capabilities?: unknown;
+    iceServers?: unknown;
+  }): void {
     this.reconnectAttempts = 0;
     this.startKeepalive();
     this.tools.setRelayCapabilities(message.capabilities);
+    if (message.iceServers !== undefined) this.p2p.setDefaultIceServers(message.iceServers);
     if (Object.hasOwn(message, 'clientCount')) {
       this.legacyHeartbeat = false;
       this.setClientCount(message.clientCount);
@@ -415,8 +400,20 @@ export class HostConnector {
     );
   }
 
-  startSession(message: Parameters<Sessions['start']>[0]): Promise<void> | undefined {
-    if (!streamOf(message)) return undefined;
+  startSession(
+    message: Parameters<Sessions['start']>[0] & {
+      p2pPending?: boolean;
+      p2pSessionId?: string;
+      iceServers?: import('herdr-remote-relay/protocol').IceServerConfig[];
+    },
+  ): Promise<void> | undefined {
+    const streamId = streamOf(message);
+    if (!streamId) return undefined;
+    this.p2p.initSession(streamId, {
+      p2pPending: message.p2pPending,
+      p2pSessionId: message.p2pSessionId,
+      iceServers: message.iceServers,
+    });
     // A window opening is when a person is looking; that is when to ask.
     this.updates.report();
     this.font.pickUp();

@@ -16,6 +16,7 @@ import { handleHttp, PUBLIC_DIR } from './server/http-api.js';
 import { heartbeat, sweep } from './server/maintenance.js';
 import { isAllowedOrigin } from './server/requests.js';
 import { detachClient, detachHost } from './server/sessions.js';
+import { StunServer } from './server/stun-server.js';
 import type {
   AttemptWindow,
   RelayClient,
@@ -49,6 +50,8 @@ export type RelayAddress = { host: string; port: number } | { path: string };
 class RelayServer implements RelayContext {
   config: RelayConfig;
   relayMode: 'local' | 'remote';
+  p2pEnabled: boolean;
+  stunServer: StunServer | null = null;
   hosts = new Map<string, RelayHost>();
   clients = new Map<string, RelayClient>();
   streams = new Map<string, string>();
@@ -86,6 +89,10 @@ class RelayServer implements RelayContext {
     };
     const { relay, auth } = this.config;
     this.relayMode = relay.mode === 'local' ? 'local' : 'remote';
+    this.p2pEnabled =
+      relay.p2pEnabled === null || relay.p2pEnabled === undefined
+        ? this.relayMode === 'remote'
+        : Boolean(relay.p2pEnabled);
     this.metrics =
       options.metrics || new RelayMetrics({ version: VERSION, protocolVersion: PROTOCOL_VERSION });
     this.stateFile =
@@ -148,7 +155,24 @@ class RelayServer implements RelayContext {
           this.config.cleanup.heartbeatIntervalMs,
         );
         this.cleanupTimer = setInterval(() => sweep(this), this.config.cleanup.intervalMs);
-        resolve(this.address() as RelayAddress);
+        const startStun = async () => {
+          if (this.config.relay.stunPort > 0) {
+            const stun = new StunServer();
+            try {
+              await stun.listen(
+                this.config.relay.stunPort,
+                this.config.relay.stunBind || this.config.relay.host,
+              );
+              this.stunServer = stun;
+            } catch (error) {
+              process.stderr.write(
+                `herdr-remote-relay: built-in STUN failed on UDP ${this.config.relay.stunPort}: ${(error as Error).message}\n`,
+              );
+            }
+          }
+          resolve(this.address() as RelayAddress);
+        };
+        void startStun();
       };
       this.server.once('error', onError);
       this.server.once('listening', onListening);
@@ -179,6 +203,10 @@ class RelayServer implements RelayContext {
     this.hostHandshakeAttempts.clear();
     this.pendingHandshakes.clear();
     this.metrics.close();
+    if (this.stunServer) {
+      await this.stunServer.close();
+      this.stunServer = null;
+    }
     await new Promise<void>((resolve) => {
       if (!this.server.listening) return resolve();
       this.server.close(() => resolve());

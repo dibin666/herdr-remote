@@ -1,5 +1,7 @@
 // The browser's own connection state. Wire messages are defined once, in the
-// relay's protocol module (`@protocol/messages`, `@protocol/terminal`).
+// relay's protocol module (`@protocol/messages`, `@protocol/terminal`, `@protocol/p2p`).
+
+export type { P2pTransportDetails, TransportMode } from '@protocol/p2p';
 
 export type ConnectionState =
   | 'disconnected'
