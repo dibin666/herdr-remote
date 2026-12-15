@@ -67,9 +67,10 @@ export const ClientsTable: React.FC<ClientsTableProps> = ({ clients }) => {
         const info = describeTransport(
           c.transportMode ?? 'relay',
           {
-            candidateType: c.p2pCandidateType,
+            endpointScope: c.p2pEndpointScope,
             protocol: c.p2pProtocol,
             ipVersion: c.p2pIpVersion,
+            fallbackReason: c.p2pFallbackReason,
           },
           t,
         );

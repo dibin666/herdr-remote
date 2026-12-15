@@ -1,32 +1,34 @@
-// Relay-side WebRTC P2P signaling and transport coordination.
+// Relay-side WebTransport (HTTP/3 QUIC) direct-connect coordination.
 //
-// The relay never inspects DTLS/SCTP payloads; it only authenticates the two
-// peers (host and browser), hands them ICE servers + a session nonce, forwards
-// sanitized SDP/ICE messages between the owning stream and host, and tracks
-// each window's active transport mode for fallback and the admin dashboard.
+// The relay never inspects direct QUIC payloads; it authenticates the host and
+// browser, stores the host's advertised endpoints + certificate SHA-256 hash,
+// mints short-lived per-attempt session tokens, passes the browser's IP to the
+// host for best-effort NAT pinhole packets, and tracks each window's transport
+// state for fallback and the admin dashboard.
 
+import crypto from 'node:crypto';
 import {
-  type ClientP2pSignalMessage,
   type ClientP2pTransportMessage,
   type HostP2pCutoverMessage,
-  type HostP2pSignalMessage,
+  type HostP2pEndpointsMessage,
   type IceServerConfig,
   P2P_MAX_ICE_SERVERS,
   type P2pBootstrapConfig,
+  isValidP2pCertHash,
   isValidP2pSessionId,
-  sanitizeCandidateType,
   sanitizeIceServers,
+  sanitizeP2pEndpointScope,
+  sanitizeP2pEndpoints,
   sanitizeP2pIpVersion,
   sanitizeP2pProtocol,
   sanitizeP2pReason,
-  sanitizeP2pSignal,
 } from '../protocol/index.js';
-import { isOpen, jsonSend } from './sockets.js';
+import { isOpen, jsonSend, randomId } from './sockets.js';
 import type { RelayClient, RelayContext, RelayHost } from './types.js';
 
-/** Generous per-window signaling budget for Trickle ICE + occasional retries. */
-const P2P_SIGNAL_WINDOW_MS = 30_000;
-const P2P_SIGNAL_MAX_PER_WINDOW = 160;
+/** Rate-limit per-window direct-connect retry requests. */
+const P2P_RETRY_WINDOW_MS = 60_000;
+const P2P_RETRY_MAX_PER_WINDOW = 20;
 
 function isLoopbackOrWildcard(host: string): boolean {
   const lower = host.toLowerCase();
@@ -59,8 +61,8 @@ function formatStunHost(host: string): string {
 }
 
 /**
- * The ICE servers this relay hands to hosts and browsers: the built-in STUN
- * endpoint first (when enabled and publicly named), followed by configured servers.
+ * The STUN servers this relay hands to hosts: the built-in STUN endpoint first
+ * (when enabled and publicly named), followed by configured STUN servers.
  */
 export function resolveRelayIceServers(relay: RelayContext): IceServerConfig[] {
   const list: IceServerConfig[] = [];
@@ -78,8 +80,19 @@ export function resolveRelayIceServers(relay: RelayContext): IceServerConfig[] {
   return list;
 }
 
+export function generateP2pToken(): string {
+  return crypto.randomBytes(24).toString('base64url');
+}
+
 export function isP2pAvailable(relay: RelayContext, host: RelayHost, client: RelayClient): boolean {
-  return Boolean(relay.p2pEnabled && host.p2pWebrtc && client.p2pWebrtc);
+  return Boolean(
+    relay.p2pEnabled &&
+      host.p2pWebtransport &&
+      client.p2pWebtransport &&
+      host.p2pCertHash &&
+      host.p2pEndpoints &&
+      host.p2pEndpoints.length > 0,
+  );
 }
 
 export function buildP2pBootstrap(
@@ -87,56 +100,78 @@ export function buildP2pBootstrap(
   host: RelayHost,
   client: RelayClient,
   sessionId: string | undefined,
+  token: string | undefined,
 ): P2pBootstrapConfig | undefined {
-  if (!sessionId || !isP2pAvailable(relay, host, client)) return undefined;
+  if (!sessionId || !token || !isP2pAvailable(relay, host, client)) return undefined;
   return {
     enabled: true,
     sessionId,
-    iceServers: resolveRelayIceServers(relay),
+    token,
+    certHash: host.p2pCertHash as string,
+    endpoints: host.p2pEndpoints ?? [],
     connectTimeoutMs: relay.config.relay.p2pConnectTimeoutMs,
   };
 }
 
-function allowP2pSignal(client: RelayClient, now = Date.now()): boolean {
-  if (!client.p2pSignalWindow || now - client.p2pSignalWindow.startedAt >= P2P_SIGNAL_WINDOW_MS) {
-    client.p2pSignalWindow = { startedAt: now, count: 1 };
+function allowP2pRetry(client: RelayClient, now = Date.now()): boolean {
+  if (!client.p2pRetryWindow || now - client.p2pRetryWindow.startedAt >= P2P_RETRY_WINDOW_MS) {
+    client.p2pRetryWindow = { startedAt: now, count: 1 };
     return true;
   }
-  if (client.p2pSignalWindow.count >= P2P_SIGNAL_MAX_PER_WINDOW) return false;
-  client.p2pSignalWindow.count += 1;
+  if (client.p2pRetryWindow.count >= P2P_RETRY_MAX_PER_WINDOW) return false;
+  client.p2pRetryWindow.count += 1;
   return true;
 }
 
-export function forwardClientP2pSignal(
+function dispatchRetryAttempt(relay: RelayContext, host: RelayHost, client: RelayClient): void {
+  if (!isP2pAvailable(relay, host, client) || !client.session) return;
+  if (!isOpen(host.ws) || !isOpen(client.ws)) return;
+  const sessionId = randomId('p2p');
+  const token = generateP2pToken();
+  client.session.p2pSessionId = sessionId;
+  jsonSend(host.ws, {
+    type: 'p2p_prepare',
+    clientId: client.session.streamId,
+    streamId: client.session.streamId,
+    sessionId,
+    token,
+    ...(client.ip ? { clientIp: client.ip } : {}),
+  });
+  const p2p = buildP2pBootstrap(relay, host, client, sessionId, token);
+  if (p2p) jsonSend(client.ws, { type: 'p2p_retry_ready', p2p });
+}
+
+export function handleHostP2pEndpoints(
+  relay: RelayContext,
+  host: RelayHost,
+  message: HostP2pEndpointsMessage,
+): void {
+  if (!host.p2pWebtransport) return;
+  const hadEndpoints = Boolean(host.p2pCertHash && host.p2pEndpoints?.length);
+  if (!isValidP2pCertHash(message.certHash)) return;
+  const endpoints = sanitizeP2pEndpoints(message.endpoints);
+  host.p2pCertHash = message.certHash;
+  host.p2pEndpoints = endpoints;
+
+  // If a browser connected before the host finished its initial endpoint discovery,
+  // kick off a background direct-upgrade attempt now that endpoints are known.
+  if (!hadEndpoints && endpoints.length > 0 && relay.p2pEnabled) {
+    for (const clientId of host.clients) {
+      const client = relay.clients.get(clientId);
+      if (client && client.transportMode === 'relay' && client.p2pWebtransport && client.session) {
+        dispatchRetryAttempt(relay, host, client);
+      }
+    }
+  }
+}
+
+export function handleClientP2pRetry(
   relay: RelayContext,
   host: RelayHost,
   client: RelayClient,
-  message: ClientP2pSignalMessage,
 ): void {
-  if (!isP2pAvailable(relay, host, client) || !client.session || !isOpen(host.ws)) return;
-  if (!allowP2pSignal(client)) return;
-  if (!isValidP2pSessionId(message.sessionId)) return;
-  const signal = sanitizeP2pSignal(message.signal);
-  if (!signal) return;
-  jsonSend(host.ws, {
-    type: 'p2p_signal',
-    clientId: client.session.streamId,
-    streamId: client.session.streamId,
-    sessionId: message.sessionId,
-    signal,
-  });
-}
-
-export function forwardHostP2pSignal(client: RelayClient, message: HostP2pSignalMessage): void {
-  if (!client.ws || !isOpen(client.ws)) return;
-  if (!isValidP2pSessionId(message.sessionId)) return;
-  const signal = sanitizeP2pSignal(message.signal);
-  if (!signal) return;
-  jsonSend(client.ws, {
-    type: 'p2p_signal',
-    sessionId: message.sessionId,
-    signal,
-  });
+  if (!allowP2pRetry(client)) return;
+  dispatchRetryAttempt(relay, host, client);
 }
 
 export function forwardHostP2pCutover(client: RelayClient, message: HostP2pCutoverMessage): void {
@@ -163,16 +198,18 @@ export function handleClientP2pTransport(
   client.transportMode =
     mode === 'direct' ? 'direct' : relay.relayMode === 'local' ? 'local' : 'relay';
   if (mode === 'direct') {
-    client.p2pCandidateType = sanitizeCandidateType(message.candidateType);
-    client.p2pProtocol = sanitizeP2pProtocol(message.protocol);
+    client.p2pEndpointScope = sanitizeP2pEndpointScope(message.endpointScope);
+    client.p2pProtocol = sanitizeP2pProtocol(message.protocol) ?? 'quic';
     client.p2pIpVersion = sanitizeP2pIpVersion(message.ipVersion);
+    client.p2pFallbackReason = undefined;
   } else {
-    client.p2pCandidateType = undefined;
+    client.p2pEndpointScope = undefined;
     client.p2pProtocol = undefined;
     client.p2pIpVersion = undefined;
+    client.p2pFallbackReason = reason;
   }
 
-  if (isOpen(host.ws) && host.p2pWebrtc) {
+  if (isOpen(host.ws) && host.p2pWebtransport) {
     jsonSend(host.ws, {
       type: 'p2p_transport',
       clientId: client.session.streamId,

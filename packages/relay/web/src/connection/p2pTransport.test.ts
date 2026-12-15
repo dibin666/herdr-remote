@@ -1,350 +1,361 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  P2P_CHANNEL_LABEL,
-  P2pFrameAssembler,
-  encodeP2pBinary,
-  encodeP2pJson,
+  P2pStreamDecoder,
+  type P2pTransportDetails,
+  type TransportMode,
+  encodeP2pStreamBinary,
+  encodeP2pStreamJson,
 } from '@protocol/p2p';
+import type { MockWebSocket } from '@/test/setup';
 import { HerdrClientAdapter } from './clientAdapter';
-import type { ConnectionConfig } from './types';
 
-class FakeDataChannel {
-  public readyState: RTCDataChannelState = 'connecting';
-  public binaryType: BinaryType = 'arraybuffer';
-  public bufferedAmount = 0;
-  public sent: Uint8Array[] = [];
-  public onopen: (() => void) | null = null;
-  public onmessage: ((ev: { data: unknown }) => void) | null = null;
-  public onclose: (() => void) | null = null;
-  public onerror: (() => void) | null = null;
+const TEST_CERT_HASH = btoa('0123456789abcdef0123456789abcdef'); // 32 bytes
 
-  constructor(public readonly label: string) {}
+class FakeWebTransport {
+  public static instances: FakeWebTransport[] = [];
+  public readonly url: string;
+  public readonly options: unknown;
+  public readonly ready: Promise<void>;
+  public readonly closed: Promise<void>;
+  public closedFlag = false;
+  public writtenChunks: Uint8Array[] = [];
+  private resolveReady!: () => void;
+  private rejectReady!: (err: Error) => void;
+  private resolveClosed!: () => void;
+  private readableController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  private streamCreated = false;
 
-  send(data: Uint8Array | ArrayBuffer): void {
-    this.sent.push(data instanceof Uint8Array ? new Uint8Array(data) : new Uint8Array(data));
+  constructor(url: string, options?: unknown) {
+    this.url = url;
+    this.options = options;
+    this.ready = new Promise<void>((resolve, reject) => {
+      this.resolveReady = resolve;
+      this.rejectReady = reject;
+    });
+    this.closed = new Promise<void>((resolve) => {
+      this.resolveClosed = resolve;
+    });
+    FakeWebTransport.instances.push(this);
   }
 
-  close(): void {
-    if (this.readyState === 'closed') return;
-    this.readyState = 'closed';
-    this.onclose?.();
+  public succeed(): void {
+    this.resolveReady();
   }
 
-  simulateOpen(): void {
-    this.readyState = 'open';
-    this.onopen?.();
+  public fail(message = 'dial_failed'): void {
+    this.rejectReady(new Error(message));
   }
 
-  simulateReceive(packets: Uint8Array[]): void {
-    for (const packet of packets) {
-      const copy = new Uint8Array(packet).buffer;
-      this.onmessage?.({ data: copy });
+  public async createBidirectionalStream(): Promise<{
+    readable: ReadableStream<Uint8Array>;
+    writable: WritableStream<Uint8Array>;
+  }> {
+    this.streamCreated = true;
+    const readable = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        this.readableController = controller;
+      },
+    });
+    const writable = new WritableStream<Uint8Array>({
+      write: (chunk) => {
+        this.writtenChunks.push(new Uint8Array(chunk));
+      },
+    });
+    return { readable, writable };
+  }
+
+  public pushFromHost(packet: Uint8Array): void {
+    this.readableController?.enqueue(packet);
+  }
+
+  public close(): void {
+    if (this.closedFlag) return;
+    this.closedFlag = true;
+    try {
+      this.readableController?.close();
+    } catch {
+      // Controller already closed.
     }
+    this.resolveClosed();
+  }
+
+  public hasStream(): boolean {
+    return this.streamCreated;
+  }
+
+  public decodedSent(): ReturnType<P2pStreamDecoder['push']> {
+    const decoder = new P2pStreamDecoder();
+    const out: ReturnType<P2pStreamDecoder['push']> = [];
+    for (const chunk of this.writtenChunks) out.push(...decoder.push(chunk));
+    return out;
   }
 }
 
-class FakePeerConnection {
-  public static instances: FakePeerConnection[] = [];
-  public iceConnectionState: RTCIceConnectionState = 'new';
-  public connectionState: RTCPeerConnectionState = 'new';
-  public onicecandidate: ((ev: { candidate: RTCIceCandidate | null }) => void) | null = null;
-  public oniceconnectionstatechange: (() => void) | null = null;
-  public onconnectionstatechange: (() => void) | null = null;
-  public channels: FakeDataChannel[] = [];
-  public remoteDescription: RTCSessionDescriptionInit | null = null;
-  public addedCandidates: RTCIceCandidateInit[] = [];
-  public statsEntries: Array<Record<string, unknown>> = [
-    { id: 't1', type: 'transport', selectedCandidatePairId: 'pair1' },
-    {
-      id: 'pair1',
-      type: 'candidate-pair',
-      nominated: true,
-      state: 'succeeded',
-      localCandidateId: 'loc1',
-      remoteCandidateId: 'rem1',
-    },
-    {
-      id: 'loc1',
-      type: 'local-candidate',
-      candidateType: 'srflx',
-      protocol: 'udp',
-      address: '2001:db8::10',
-    },
-    {
-      id: 'rem1',
-      type: 'remote-candidate',
-      candidateType: 'prflx',
-      protocol: 'udp',
-      address: '2001:db8::20',
-    },
-  ];
-  public closed = false;
-
-  constructor(public readonly config: RTCConfiguration) {
-    FakePeerConnection.instances.push(this);
-  }
-
-  createDataChannel(label: string): RTCDataChannel {
-    const dc = new FakeDataChannel(label);
-    this.channels.push(dc);
-    return dc as unknown as RTCDataChannel;
-  }
-
-  async createOffer(): Promise<RTCSessionDescriptionInit> {
-    return { type: 'offer', sdp: 'v=0\r\no=fake-browser' };
-  }
-
-  async setLocalDescription(_desc: RTCSessionDescriptionInit): Promise<void> {}
-
-  async setRemoteDescription(desc: RTCSessionDescriptionInit): Promise<void> {
-    this.remoteDescription = desc;
-  }
-
-  async addIceCandidate(cand: RTCIceCandidateInit): Promise<void> {
-    this.addedCandidates.push(cand);
-  }
-
-  async getStats(): Promise<Map<string, Record<string, unknown>>> {
-    return new Map(this.statsEntries.map((item) => [String(item.id), item]));
-  }
-
-  close(): void {
-    this.closed = true;
-    this.connectionState = 'closed';
-  }
+function latestSocket(): MockWebSocket {
+  const list = (globalThis as unknown as { __webSocketInstances: MockWebSocket[] })
+    .__webSocketInstances;
+  return list[list.length - 1];
 }
 
-class FakeWs {
-  public static readonly CONNECTING = 0;
-  public static readonly OPEN = 1;
-  public static readonly CLOSING = 2;
-  public static readonly CLOSED = 3;
-  public static instances: FakeWs[] = [];
-
-  public readyState = FakeWs.OPEN;
-  public binaryType = 'arraybuffer';
-  public bufferedAmount = 0;
-  public sent: Array<string | Uint8Array | ArrayBuffer> = [];
-  public onopen: ((ev: Event) => void) | null = null;
-  public onmessage: ((ev: MessageEvent) => void) | null = null;
-  public onerror: ((ev: Event) => void) | null = null;
-  public onclose: ((ev: CloseEvent) => void) | null = null;
-
-  constructor(public url: string) {
-    FakeWs.instances.push(this);
-    queueMicrotask(() => this.onopen?.(new Event('open')));
-  }
-
-  send(data: string | Uint8Array | ArrayBuffer): void {
-    this.sent.push(data);
-  }
-
-  close(): void {
-    this.readyState = FakeWs.CLOSED;
-  }
-
-  receiveJson(payload: Record<string, unknown>): void {
-    this.onmessage?.(new MessageEvent('message', { data: JSON.stringify(payload) }));
-  }
-
-  sentJson(): Array<Record<string, unknown>> {
-    return this.sent
-      .filter((item): item is string => typeof item === 'string')
-      .map((item) => JSON.parse(item));
-  }
+function sentRelayJson(ws: MockWebSocket): Array<Record<string, unknown>> {
+  return ws.sent
+    .filter((entry): entry is string => typeof entry === 'string')
+    .map((raw) => JSON.parse(raw) as Record<string, unknown>);
 }
 
-const config: ConnectionConfig = {
-  wsUrl: 'wss://relay.example.test/ws/client',
-  token: 'dev-token',
-  clientId: 'browser-test',
-  autoReconnect: false,
-  reconnectIntervalMs: 1000,
-  maxReconnectAttempts: 1,
-  pingIntervalMs: 10_000,
-};
-
-function decodeDcMessages(
-  sent: Uint8Array[],
-): Array<{ kind: 'binary'; data: Uint8Array } | { kind: 'json'; json: Record<string, unknown> }> {
-  const assembler = new P2pFrameAssembler();
-  const out: Array<
-    { kind: 'binary'; data: Uint8Array } | { kind: 'json'; json: Record<string, unknown> }
-  > = [];
-  for (const packet of sent) {
-    const frame = assembler.push(packet);
-    if (!frame) continue;
-    if (frame.kind === 'binary') out.push({ kind: 'binary', data: frame.data });
-    else out.push({ kind: 'json', json: JSON.parse(frame.text) });
-  }
-  return out;
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 6; i += 1) await Promise.resolve();
 }
 
-describe('WebRTC P2P transport in HerdrClientAdapter', () => {
-  let origWs: typeof WebSocket;
-  let origRtc: typeof RTCPeerConnection | undefined;
+function baseConfig(clientId: string, token: string) {
+  return {
+    wsUrl: 'wss://relay.example.com/ws/client',
+    clientId,
+    token,
+    autoReconnect: false,
+    reconnectIntervalMs: 1000,
+    maxReconnectAttempts: 0,
+    pingIntervalMs: 10_000,
+  };
+}
+
+describe('Direct WebTransport in HerdrClientAdapter', () => {
+  let originalWt: unknown;
 
   beforeEach(() => {
-    vi.useFakeTimers();
-    FakeWs.instances = [];
-    FakePeerConnection.instances = [];
-    origWs = global.WebSocket;
-    origRtc = globalThis.RTCPeerConnection;
-    global.WebSocket = FakeWs as unknown as typeof WebSocket;
-    globalThis.RTCPeerConnection = FakePeerConnection as unknown as typeof RTCPeerConnection;
+    const list = (globalThis as unknown as { __webSocketInstances: MockWebSocket[] })
+      .__webSocketInstances;
+    list.length = 0;
+    FakeWebTransport.instances = [];
+    originalWt = (globalThis as { WebTransport?: unknown }).WebTransport;
+    (globalThis as { WebTransport?: unknown }).WebTransport = FakeWebTransport;
   });
 
   afterEach(() => {
     vi.useRealTimers();
-    global.WebSocket = origWs;
-    if (origRtc === undefined) {
-      delete (globalThis as { RTCPeerConnection?: typeof RTCPeerConnection }).RTCPeerConnection;
+    if (originalWt === undefined) {
+      delete (globalThis as { WebTransport?: unknown }).WebTransport;
     } else {
-      globalThis.RTCPeerConnection = origRtc;
+      (globalThis as { WebTransport?: unknown }).WebTransport = originalWt;
     }
   });
 
-  it('prefers direct WebRTC DataChannel, reports stats, and routes data peer-to-peer', async () => {
-    const adapter = new HerdrClientAdapter(config);
-    const transportEvents: Array<{ mode: string; details: Record<string, unknown> }> = [];
-    const binaryReceived: Uint8Array[] = [];
-    adapter.on('transportChange', (mode, details) =>
-      transportEvents.push({ mode, details: { ...details } }),
-    );
-    adapter.on('binaryData', (data) => binaryReceived.push(data));
+  it('races endpoints by scope priority, cancels losers, authenticates, and routes data directly', async () => {
+    vi.useFakeTimers();
+    const adapter = new HerdrClientAdapter(baseConfig('dev-1', 'tok-1'));
+    const transitions: Array<{ mode: TransportMode; details: P2pTransportDetails }> = [];
+    const receivedBinary: Uint8Array[] = [];
+    adapter.on('transportChange', (mode, details) => transitions.push({ mode, details }));
+    adapter.on('binaryData', (bytes) => receivedBinary.push(bytes));
 
     adapter.connect();
-    await vi.advanceTimersByTimeAsync(10);
+    const ws = latestSocket();
+    ws.simulateOpen();
 
-    const ws = FakeWs.instances[0];
-    const hello = ws.sentJson()[0];
-    expect(hello.capabilities).toContain('p2p_webrtc');
+    const hello = sentRelayJson(ws).find((m) => m.type === 'hello');
+    expect(hello?.capabilities).toContain('p2p_webtransport');
 
-    ws.receiveJson({
-      type: 'ready',
-      role: 'controller',
-      hostId: 'host-1',
-      clientId: 'client-1',
-      relayMode: 'remote',
-      p2p: {
-        enabled: true,
-        sessionId: 'p2p_session_1234',
-        iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }],
-        connectTimeoutMs: 2500,
-      },
-    });
-    await vi.advanceTimersByTimeAsync(10);
+    ws.simulateMessage(
+      JSON.stringify({
+        type: 'ready',
+        role: 'controller',
+        hostId: 'host-1',
+        clientId: 'client-1',
+        relayMode: 'remote',
+        p2p: {
+          enabled: true,
+          sessionId: 'p2p_session_1234',
+          token: 'secret_token_0123456789abcdef',
+          certHash: TEST_CERT_HASH,
+          endpoints: [
+            { url: 'https://203.0.113.10:48787/herdr', scope: 'stun', ipVersion: 'ipv4' },
+            { url: 'https://[2001:db8::5]:48787/herdr', scope: 'ipv6', ipVersion: 'ipv6' },
+            { url: 'https://192.168.1.10:48787/herdr', scope: 'lan', ipVersion: 'ipv4' },
+          ],
+          connectTimeoutMs: 2500,
+        },
+      }),
+    );
 
     expect(adapter.getTransportMode()).toBe('connecting');
-    const pc = FakePeerConnection.instances[0];
-    expect(pc).toBeDefined();
-    expect(pc.channels[0].label).toBe(P2P_CHANNEL_LABEL);
-    expect(
-      ws
-        .sentJson()
-        .some((m) => m.type === 'p2p_signal' && (m.signal as { kind: string }).kind === 'offer'),
-    ).toBe(true);
+    // Tier 0 (LAN) starts immediately; IPv6 starts at +60ms; STUN starts at +120ms.
+    expect(FakeWebTransport.instances.map((x) => x.url)).toEqual([
+      'https://192.168.1.10:48787/herdr',
+    ]);
 
-    // Host answers and DataChannel opens
-    ws.receiveJson({
-      type: 'p2p_signal',
+    vi.advanceTimersByTime(60);
+    expect(FakeWebTransport.instances.map((x) => x.url)).toEqual([
+      'https://192.168.1.10:48787/herdr',
+      'https://[2001:db8::5]:48787/herdr',
+    ]);
+
+    // IPv6 wins the race -> LAN loser is closed and STUN is never even launched.
+    const lanWt = FakeWebTransport.instances[0];
+    const ipv6Wt = FakeWebTransport.instances[1];
+    ipv6Wt.succeed();
+    await flushMicrotasks();
+
+    expect(lanWt.closedFlag).toBe(true);
+    expect(ipv6Wt.hasStream()).toBe(true);
+
+    const helloFrame = ipv6Wt.decodedSent().find((f) => f.kind === 'json');
+    expect(helloFrame?.kind === 'json' && JSON.parse(helloFrame.text)).toEqual({
+      type: 'p2p_hello',
       sessionId: 'p2p_session_1234',
-      signal: { kind: 'answer', sdp: 'v=0\r\no=host' },
-    });
-    await vi.advanceTimersByTimeAsync(10);
-
-    const dc = pc.channels[0];
-    dc.simulateOpen();
-    const sentAfterOpen = decodeDcMessages(dc.sent);
-    expect(sentAfterOpen[0]).toEqual({
-      kind: 'json',
-      json: { type: 'p2p_hello', sessionId: 'p2p_session_1234' },
+      token: 'secret_token_0123456789abcdef',
     });
 
-    dc.simulateReceive(encodeP2pJson({ type: 'p2p_ready', sessionId: 'p2p_session_1234' }));
-    await vi.advanceTimersByTimeAsync(10);
+    // Host sends p2p_ready + binary PTY data on the QUIC stream.
+    ipv6Wt.pushFromHost(encodeP2pStreamJson({ type: 'p2p_ready', sessionId: 'p2p_session_1234' }));
+    ipv6Wt.pushFromHost(encodeP2pStreamBinary(new Uint8Array([65, 66, 67])));
+    await flushMicrotasks();
 
     expect(adapter.getTransportMode()).toBe('direct');
     expect(adapter.getTransportDetails()).toEqual({
-      candidateType: 'prflx',
-      protocol: 'udp',
+      protocol: 'quic',
+      endpointScope: 'ipv6',
       ipVersion: 'ipv6',
     });
+    expect(receivedBinary.map((b) => Array.from(b))).toEqual([[65, 66, 67]]);
 
-    // Terminal I/O and resize go strictly over DataChannel, NOT Relay WS.
-    const wsCountBefore = ws.sent.length;
-    adapter.sendBinary(new Uint8Array([104, 105]));
-    adapter.sendResize(120, 40);
-    expect(ws.sent.length).toBe(wsCountBefore);
+    // Keystrokes travel over direct QUIC instead of the relay WebSocket.
+    const wsSentBefore = ws.sent.length;
+    adapter.sendInput(new TextEncoder().encode('echo hi\r'));
+    vi.advanceTimersByTime(20);
+    await flushMicrotasks();
+    expect(ws.sent.length).toBe(wsSentBefore);
+    const binSent = ipv6Wt.decodedSent().filter((f) => f.kind === 'binary');
+    expect(binSent.length).toBeGreaterThan(0);
 
-    const dcDecoded = decodeDcMessages(dc.sent);
-    expect(
-      dcDecoded.some((f) => f.kind === 'binary' && f.data[0] === 104 && f.data[1] === 105),
-    ).toBe(true);
-    expect(
-      dcDecoded.some((f) => f.kind === 'json' && f.json.type === 'resize' && f.json.cols === 120),
-    ).toBe(true);
-
-    dc.simulateReceive(encodeP2pBinary(new Uint8Array([65, 66, 67])));
-    await vi.advanceTimersByTimeAsync(10);
-    expect(Array.from(binaryReceived[0])).toEqual([65, 66, 67]);
-    expect(transportEvents.some((e) => e.mode === 'direct' && e.details.ipVersion === 'ipv6')).toBe(
-      true,
+    // Relay receives direct transport report.
+    const directReport = sentRelayJson(ws).find(
+      (m) => m.type === 'p2p_transport' && m.mode === 'direct',
     );
+    expect(directReport).toMatchObject({
+      mode: 'direct',
+      protocol: 'quic',
+      endpointScope: 'ipv6',
+      ipVersion: 'ipv6',
+    });
+    expect(transitions.some((t) => t.mode === 'direct')).toBe(true);
+
     adapter.disconnect();
   });
 
-  it('falls back to relay after priority timeout and upgrades cleanly on late cutover', async () => {
-    const adapter = new HerdrClientAdapter(config);
+  it('falls back to relay after priority timeout and supports lossless cutover on retry', async () => {
+    vi.useFakeTimers();
+    const adapter = new HerdrClientAdapter(baseConfig('dev-2', 'tok-2'));
     adapter.connect();
-    await vi.advanceTimersByTimeAsync(10);
+    const ws = latestSocket();
+    ws.simulateOpen();
 
-    const ws = FakeWs.instances[0];
-    ws.receiveJson({
-      type: 'ready',
-      role: 'controller',
-      hostId: 'host-1',
-      clientId: 'client-1',
-      relayMode: 'remote',
-      p2p: {
-        enabled: true,
-        sessionId: 'p2p_timeout_9999',
-        iceServers: [],
-        connectTimeoutMs: 2500,
-      },
-    });
-    await vi.advanceTimersByTimeAsync(2600);
+    ws.simulateMessage(
+      JSON.stringify({
+        type: 'ready',
+        role: 'controller',
+        hostId: 'host-2',
+        clientId: 'client-2',
+        relayMode: 'remote',
+        p2p: {
+          enabled: true,
+          sessionId: 'p2p_slow_1234',
+          token: 'secret_token_slow_0123456789',
+          certHash: TEST_CERT_HASH,
+          endpoints: [
+            { url: 'https://198.51.100.1:48787/herdr', scope: 'stun', ipVersion: 'ipv4' },
+          ],
+          connectTimeoutMs: 2500,
+        },
+      }),
+    );
 
+    expect(adapter.getTransportMode()).toBe('connecting');
+    // Priority window expires -> relay takes over immediately with priority_timeout.
+    vi.advanceTimersByTime(2500);
     expect(adapter.getTransportMode()).toBe('relay');
     expect(
-      ws
-        .sentJson()
-        .some((m) => m.type === 'p2p_transport' && m.mode === 'relay' && m.reason === 'timeout'),
-    ).toBe(true);
-
-    // Late DataChannel opens during grace period -> ordered cutover upgrades to direct
-    const pc = FakePeerConnection.instances[0];
-    const dc = pc.channels[0];
-    dc.simulateOpen();
-    ws.receiveJson({ type: 'p2p_cutover', sessionId: 'p2p_timeout_9999' });
-    await vi.advanceTimersByTimeAsync(10);
-
-    expect(adapter.getTransportMode()).toBe('direct');
-    const dcDecoded = decodeDcMessages(dc.sent);
-    expect(
-      dcDecoded.some(
-        (f) =>
-          f.kind === 'json' &&
-          f.json.type === 'p2p_cutover_ack' &&
-          f.json.sessionId === 'p2p_timeout_9999',
+      sentRelayJson(ws).some(
+        (m) => m.type === 'p2p_transport' && m.mode === 'relay' && m.reason === 'priority_timeout',
       ),
     ).toBe(true);
 
-    // Mid-session DataChannel drop immediately returns to relay without closing WS
-    dc.close();
+    // Late grace expires -> notifies relay with timeout and cancels in-flight dial.
+    vi.advanceTimersByTime(4000);
+    expect(FakeWebTransport.instances[0].closedFlag).toBe(true);
+    expect(
+      sentRelayJson(ws).some(
+        (m) => m.type === 'p2p_transport' && m.mode === 'relay' && m.reason === 'timeout',
+      ),
+    ).toBe(true);
+
+    // Manual retry requests fresh credentials via p2p_retry.
+    adapter.retryP2p();
+    expect(sentRelayJson(ws).some((m) => m.type === 'p2p_retry')).toBe(true);
+
+    ws.simulateMessage(
+      JSON.stringify({
+        type: 'p2p_retry_ready',
+        p2p: {
+          enabled: true,
+          sessionId: 'p2p_retry_5678',
+          token: 'secret_token_retry_012345678',
+          certHash: TEST_CERT_HASH,
+          endpoints: [{ url: 'https://100.122.0.1:48787/herdr', scope: 'vpn', ipVersion: 'ipv4' }],
+          connectTimeoutMs: 2500,
+        },
+      }),
+    );
+
+    const retryWt = FakeWebTransport.instances[1];
+    retryWt.succeed();
+    await flushMicrotasks();
+
+    // Host sends ordered p2p_cutover on relay WS -> browser acks on QUIC and enters direct!
+    ws.simulateMessage(JSON.stringify({ type: 'p2p_cutover', sessionId: 'p2p_retry_5678' }));
+    await flushMicrotasks();
+
+    expect(adapter.getTransportMode()).toBe('direct');
+    expect(adapter.getTransportDetails().endpointScope).toBe('vpn');
+    expect(
+      retryWt
+        .decodedSent()
+        .some(
+          (f) =>
+            f.kind === 'json' &&
+            JSON.parse(f.text).type === 'p2p_cutover_ack' &&
+            JSON.parse(f.text).sessionId === 'p2p_retry_5678',
+        ),
+    ).toBe(true);
+
+    // Transport drops -> falls back cleanly to relay.
+    retryWt.close();
+    await flushMicrotasks();
     expect(adapter.getTransportMode()).toBe('relay');
-    expect(adapter.getState()).toBe('connected');
-    expect(ws.readyState).toBe(FakeWs.OPEN);
+
+    adapter.disconnect();
+  });
+
+  it('reports webtransport_unsupported when browser lacks WebTransport', () => {
+    delete (globalThis as { WebTransport?: unknown }).WebTransport;
+    const adapter = new HerdrClientAdapter(baseConfig('dev-3', 'tok-3'));
+    adapter.connect();
+    const ws = latestSocket();
+    ws.simulateOpen();
+
+    const hello = sentRelayJson(ws).find((m) => m.type === 'hello');
+    expect(hello?.capabilities).not.toContain('p2p_webtransport');
+
+    ws.simulateMessage(
+      JSON.stringify({
+        type: 'ready',
+        role: 'controller',
+        hostId: 'host-3',
+        clientId: 'client-3',
+        relayMode: 'remote',
+      }),
+    );
+    expect(adapter.getTransportMode()).toBe('relay');
+    expect(adapter.getTransportDetails().fallbackReason).toBe('webtransport_unsupported');
     adapter.disconnect();
   });
 });

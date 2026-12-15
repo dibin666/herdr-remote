@@ -85,8 +85,8 @@ export function dispatchRelayMessage(
       targets.pasteUploads.drop(streamId);
       return undefined;
     }
-    case 'p2p_signal':
-      targets.p2p.handleSignal(message);
+    case 'p2p_prepare':
+      targets.p2p.handlePrepare(message);
       return undefined;
     case 'p2p_transport':
       targets.p2p.handleTransport(message);

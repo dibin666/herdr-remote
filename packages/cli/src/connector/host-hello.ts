@@ -42,7 +42,7 @@ export function hostHello(identity: HostHelloIdentity) {
       CAPABILITY.pasteStream,
       CAPABILITY.fsBrowse,
       CAPABILITY.paneActions,
-      ...(identity.p2pAvailable ? [CAPABILITY.p2pWebrtc] : []),
+      ...(identity.p2pAvailable ? [CAPABILITY.p2pWebtransport] : []),
       ...(process.platform === 'win32' ? [CAPABILITY.adminTabs] : []),
     ],
   };

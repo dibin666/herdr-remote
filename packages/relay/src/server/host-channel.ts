@@ -33,7 +33,7 @@ import {
 import { forwardPasteFileChunkRequest, settlePasteUpload } from './paste-proxy.js';
 import {
   forwardHostP2pCutover,
-  forwardHostP2pSignal,
+  handleHostP2pEndpoints,
   resolveRelayIceServers,
 } from './p2p-proxy.js';
 import {
@@ -106,7 +106,7 @@ function createHostRecord(
     pasteStream: capabilities.includes(CAPABILITY.pasteStream),
     fsBrowse: capabilities.includes(CAPABILITY.fsBrowse),
     paneActions: capabilities.includes(CAPABILITY.paneActions),
-    p2pWebrtc: capabilities.includes(CAPABILITY.p2pWebrtc),
+    p2pWebtransport: capabilities.includes(CAPABILITY.p2pWebtransport),
     streamIndices: new Map(),
     nextStreamIndex: 0,
     shutdownRequested: false,
@@ -203,7 +203,7 @@ export function handleHostConnection(
         capabilities: [
           CAPABILITY.openLink,
           CAPABILITY.clipboardForward,
-          ...(relay.p2pEnabled ? [CAPABILITY.p2pWebrtc] : []),
+          ...(relay.p2pEnabled ? [CAPABILITY.p2pWebtransport] : []),
         ],
         ...(relay.p2pEnabled ? { iceServers: resolveRelayIceServers(relay) } : {}),
       });
@@ -297,6 +297,10 @@ function handleHostMessage(
     broadcastTerminalFont(relay, host, message);
     return;
   }
+  if (message.type === 'host_p2p_endpoints') {
+    handleHostP2pEndpoints(relay, host, message);
+    return;
+  }
   // Session events target the single client that owns this stream.
   const addressed = message as { clientId?: unknown; streamId?: unknown };
   const streamId =
@@ -351,8 +355,6 @@ function handleHostMessage(
     // clipboard and answers through clipboard_read_reply.
     const requestId = sanitizeClipboardRequestId(message.requestId);
     if (requestId) jsonSend(client.ws, { type: 'clipboard_read', requestId });
-  } else if (message.type === 'p2p_signal') {
-    forwardHostP2pSignal(client, message);
   } else if (message.type === 'p2p_cutover') {
     forwardHostP2pCutover(client, message);
   } else if (message.type === 'error') {

@@ -151,6 +151,50 @@ test('a release that asks for a different native dependency is left to npm', asy
   assert.deepEqual(fs.readdirSync(root), ['herdr-remote']);
 });
 
+test('scoped ESM dependencies whose exports hide ./package.json are still carried across updates', async (t) => {
+  const root = tempDir(t);
+  const target = path.join(root, 'herdr-remote');
+  const deps = {
+    'node-pty': '^1.1.0',
+    '@fails-components/webtransport': '^1.6.13',
+  };
+  writeTree(target, {
+    'package.json': manifest('1.0.0', deps),
+    'dist/old.js': 'old',
+    'node_modules/node-pty/package.json': '{"name":"node-pty"}',
+    'node_modules/@fails-components/webtransport/package.json': JSON.stringify({
+      name: '@fails-components/webtransport',
+      type: 'module',
+      exports: { '.': { node: { import: './dist/index.js' } } },
+    }),
+    'node_modules/@fails-components/webtransport/dist/index.js': 'export {};',
+  });
+  const release = {
+    ...RELEASE,
+    'package.json': manifest(
+      '1.1.0',
+      { 'herdr-remote-relay': '1.1.0', ...deps },
+      { bundleDependencies: ['herdr-remote-relay'] },
+    ),
+  };
+
+  const result = await installRelease({
+    url: URL,
+    version: '1.1.0',
+    target,
+    fetchImpl: serve(tarball(release)),
+  });
+
+  assert.equal(result.ok, true, result.output);
+  assert.equal(
+    fs.readFileSync(
+      path.join(target, 'node_modules/@fails-components/webtransport/dist/index.js'),
+      'utf8',
+    ),
+    'export {};',
+  );
+});
+
 test('a tarball that is not the release asked for changes nothing', async (t) => {
   const { target } = installed(t);
 

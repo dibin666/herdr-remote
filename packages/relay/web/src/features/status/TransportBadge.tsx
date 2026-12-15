@@ -1,5 +1,5 @@
-// Shows whether the active session is peer-to-peer direct (hole-punched),
-// negotiating P2P, relayed through the server, or connected to a local service.
+// Shows whether the active session is direct (WebTransport QUIC),
+// negotiating direct connect, relayed through the server, or local.
 
 import type React from 'react';
 import type { P2pTransportDetails, TransportMode } from '@/connection/types';
@@ -20,11 +20,23 @@ function formatTransportMeta(details: P2pTransportDetails, t: Translate): string
   const parts: string[] = [];
   if (details.protocol) parts.push(details.protocol.toUpperCase());
   if (details.ipVersion) parts.push(details.ipVersion === 'ipv6' ? 'IPv6' : 'IPv4');
-  if (details.candidateType === 'host') parts.push(t('transport.candidateHost'));
-  else if (details.candidateType === 'srflx') parts.push(t('transport.candidateSrflx'));
-  else if (details.candidateType === 'prflx') parts.push(t('transport.candidatePrflx'));
-  else if (details.candidateType === 'relay') parts.push(t('transport.candidateRelay'));
+  if (details.endpointScope === 'lan') parts.push(t('transport.scopeLan'));
+  else if (details.endpointScope === 'vpn') parts.push(t('transport.scopeVpn'));
+  else if (details.endpointScope === 'ipv6') parts.push(t('transport.scopeIpv6'));
+  else if (details.endpointScope === 'upnp') parts.push(t('transport.scopeUpnp'));
+  else if (details.endpointScope === 'stun') parts.push(t('transport.scopeStun'));
+  else if (details.endpointScope === 'custom') parts.push(t('transport.scopeCustom'));
   return parts.join(' · ');
+}
+
+function describeFallbackReason(reason: string | undefined, t: Translate): string | null {
+  if (!reason) return null;
+  if (reason === 'webtransport_unsupported') return t('transport.reasonUnsupported');
+  if (reason === 'timeout' || reason === 'priority_timeout' || reason === 'connect_failed') {
+    return t('transport.reasonUnreachable');
+  }
+  if (reason === 'no_endpoints') return t('transport.reasonNoEndpoints');
+  return null;
 }
 
 export function describeTransport(
@@ -35,16 +47,6 @@ export function describeTransport(
 ): TransportPresentation {
   const meta = formatTransportMeta(details, t);
   if (mode === 'direct') {
-    if (details.candidateType === 'relay') {
-      return {
-        label: t('transport.turn'),
-        compactLabel: t('transport.turnCompact'),
-        title: t('transport.turnTitle', { meta: meta || 'TURN' }),
-        meta,
-        toneClass: 'text-tui-warn',
-        badgeTone: 'warn',
-      };
-    }
     return {
       label: t('transport.direct'),
       compactLabel: t('transport.directCompact'),
@@ -74,11 +76,14 @@ export function describeTransport(
       badgeTone: 'ok',
     };
   }
+  const reasonText = describeFallbackReason(details.fallbackReason, t);
+  const baseTitle = canRetry ? t('transport.relayRetryTitle') : t('transport.relayTitle');
+  const title = reasonText ? `${baseTitle} (${reasonText})` : baseTitle;
   return {
     label: t('transport.relay'),
     compactLabel: t('transport.relayCompact'),
-    title: canRetry ? t('transport.relayRetryTitle') : t('transport.relayTitle'),
-    meta: '',
+    title,
+    meta: reasonText ?? '',
     toneClass: 'text-tui-warn',
     badgeTone: 'warn',
   };

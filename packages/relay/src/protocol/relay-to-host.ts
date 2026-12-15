@@ -16,7 +16,7 @@ export interface RelayHostReadyMessage {
   clientCount: number;
   /** What this relay does for hosts; older relays leave it out. */
   capabilities?: string[];
-  /** Default ICE servers configured on this relay for P2P hole punching. */
+  /** Default STUN servers configured on this relay for host endpoint discovery. */
   iceServers?: P2p.IceServerConfig[];
 }
 
@@ -33,11 +33,15 @@ export interface RelaySessionStartMessage extends StreamAddressed {
   role: ClientRole;
   /** Present when the host negotiated v2 frames and an index was free. */
   streamIndex?: number;
-  /** When true, buffer initial PTY output while WebRTC P2P races to connect. */
+  /** When true, buffer initial PTY output while direct WebTransport races to connect. */
   p2pPending?: boolean;
-  /** Unique token binding P2P signaling and DataChannel hello for this session. */
+  /** Unique id binding direct WebTransport auth and cutover for this session. */
   p2pSessionId?: string;
-  /** ICE servers to use for this session's PeerConnection. */
+  /** Single-use secret token the browser presents inside `p2p_hello`. */
+  p2pToken?: string;
+  /** Browser's public IP as seen by the relay, for best-effort NAT pinhole packets. */
+  clientIp?: string;
+  /** STUN servers to use for host external endpoint discovery. */
   iceServers?: P2p.IceServerConfig[];
 }
 
@@ -138,6 +142,6 @@ export type RelayToHostMessage =
   | Fs.RelayFsRenameRequestMessage
   | Fs.RelayFsDeleteRequestMessage
   | Clipboard.RelayClipboardReadReplyMessage
-  | P2p.RelayP2pSignalMessage
+  | P2p.RelayP2pPrepareMessage
   | P2p.RelayP2pTransportMessage
   | RelayErrorMessage;

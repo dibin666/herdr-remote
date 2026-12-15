@@ -12,9 +12,8 @@ import type {
 import { AdapterEvents } from './adapterEvents';
 import { encodeStringToBytes } from '@/shared/keys/keyEncoder';
 import { type BinarySendSink, InputQueue } from './inputQueue';
-import { readChannelBytes } from './p2pStats';
 import { P2pTransport } from './p2pTransport';
-import { RELAY_ONLY_CLIENT_TYPES, resolveWsUrl } from './wsUrl';
+import { RELAY_ONLY_CLIENT_TYPES, readSocketBinary, resolveWsUrl } from './wsUrl';
 
 /** How long a ping may go unanswered before the socket is written off. */
 const PROBE_TIMEOUT_MS = 3000;
@@ -53,8 +52,7 @@ export abstract class RelaySocket extends AdapterEvents {
     super();
     this.config = { ...config };
     this.p2p = new P2pTransport({
-      sendRelaySignal: (sessionId, signal) =>
-        this.sendRelayOnlyJson({ type: 'p2p_signal', sessionId, signal }),
+      sendRelayRetry: () => this.sendRelayOnlyJson({ type: 'p2p_retry' }),
       sendRelayTransport: (mode, meta) =>
         this.sendRelayOnlyJson({ type: 'p2p_transport', mode, ...meta }),
       onBeforeCutover: () => this.flushInput(),
@@ -311,7 +309,7 @@ export abstract class RelaySocket extends AdapterEvents {
       this.emit('binaryData', new Uint8Array(event.data));
       return;
     }
-    const bytes = await readChannelBytes(event.data);
+    const bytes = await readSocketBinary(event.data);
     if (bytes) this.emit('binaryData', bytes);
   }
 

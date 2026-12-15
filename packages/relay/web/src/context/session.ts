@@ -38,7 +38,7 @@ export interface SessionState {
   herdrPrefixKeys?: string[];
   /** The host terminal's own colors, or null when the host could not report them. */
   hostPalette: HostTerminalPalette | null;
-  /** Active data transport mode (direct WebRTC P2P, relay fallback, connecting, or local). */
+  /** Active data transport mode (direct WebTransport QUIC, relay fallback, connecting, or local). */
   transportMode: TransportMode;
   transportDetails: P2pTransportDetails;
   p2pSupported: boolean;

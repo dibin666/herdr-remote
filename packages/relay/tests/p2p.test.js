@@ -7,20 +7,21 @@ import path from 'node:path';
 import { test } from 'vitest';
 import {
   CAPABILITY,
-  P2P_MAX_CHUNK_BYTES,
-  P2pFrameAssembler,
+  P2P_DIRECT_PATH,
+  P2pStreamDecoder,
   PROTOCOL_VERSION,
-  encodeP2pBinary,
-  encodeP2pJson,
+  encodeP2pStreamBinary,
+  encodeP2pStreamJson,
+  isValidP2pCertHash,
   parseIceServers,
-  sanitizeP2pSignal,
-} from '../dist/protocol/index.js';
-import { RelayServer } from '../dist/relay-server.js';
+  sanitizeP2pEndpoints,
+} from '../src/protocol/index.js';
+import { RelayServer } from '../src/relay-server.js';
 import {
   StunServer,
   buildStunBindingResponse,
   parseStunBindingRequest,
-} from '../dist/server/stun-server.js';
+} from '../src/server/stun-server.js';
 import { nextJson, openWebSocket, postJson, relayConfig } from './helpers.js';
 
 function relayTempDir(t) {
@@ -33,56 +34,57 @@ function getJson(url) {
   return fetch(url).then((res) => res.json());
 }
 
-test('P2P chunked framing round-trips small and multi-chunk binary and JSON messages', () => {
-  const assembler = new P2pFrameAssembler();
+const VALID_CERT_HASH = crypto.createHash('sha256').update('test-cert').digest('base64');
+const HOST_TOKEN = 'host-secret-token-123456';
+const HOST_AUTH = { 'X-Herdr-Host-Id': 'host-wt-1', 'X-Herdr-Host-Token': HOST_TOKEN };
 
-  // Single-chunk binary fast path
+test('P2P length-prefixed stream framing round-trips split and coalesced binary/JSON frames', () => {
+  const decoder = new P2pStreamDecoder();
+
   const small = new Uint8Array([0x1b, 0x5b, 0x33, 0x31, 0x6d, 0x41]);
-  const smallPackets = encodeP2pBinary(small);
-  assert.equal(smallPackets.length, 1);
-  const smallDecoded = assembler.push(smallPackets[0]);
-  assert.equal(smallDecoded?.kind, 'binary');
-  assert.deepEqual(Array.from(smallDecoded.data), Array.from(small));
+  const smallFrame = encodeP2pStreamBinary(small);
+  const big = crypto.randomBytes(64 * 1024 + 123);
+  const bigFrame = encodeP2pStreamBinary(big);
+  const jsonPayload = { type: 'paste_file_chunk', requestId: 'req1', data: 'a'.repeat(40_000) };
+  const jsonFrame = encodeP2pStreamJson(jsonPayload);
 
-  // Multi-chunk binary (> 16 KiB)
-  const big = crypto.randomBytes(P2P_MAX_CHUNK_BYTES * 3 + 123);
-  const bigPackets = encodeP2pBinary(big);
-  assert.equal(bigPackets.length, 4);
-  let bigResult = null;
-  for (const packet of bigPackets) {
-    assert.ok(packet.byteLength <= P2P_MAX_CHUNK_BYTES + 1);
-    bigResult = assembler.push(packet);
+  // Coalesce all three frames and feed them through awkward chunk boundaries.
+  const combined = Buffer.concat([smallFrame, bigFrame, jsonFrame]);
+  const decoded = [];
+  for (let offset = 0; offset < combined.length; ) {
+    const step = offset % 7 === 0 ? 3 : 4097;
+    decoded.push(...decoder.push(combined.subarray(offset, offset + step)));
+    offset += step;
   }
-  assert.equal(bigResult?.kind, 'binary');
-  assert.deepEqual(Buffer.from(bigResult.data), big);
 
-  // Multi-chunk JSON (> 16 KiB)
-  const bigJson = { type: 'paste_file_chunk', requestId: 'req1', data: 'a'.repeat(40_000) };
-  const jsonPackets = encodeP2pJson(bigJson);
-  assert.ok(jsonPackets.length >= 3);
-  let jsonResult = null;
-  for (const packet of jsonPackets) jsonResult = assembler.push(packet);
-  assert.equal(jsonResult?.kind, 'json');
-  assert.deepEqual(JSON.parse(jsonResult.text), bigJson);
+  assert.equal(decoded.length, 3);
+  assert.equal(decoded[0].kind, 'binary');
+  assert.deepEqual(Array.from(decoded[0].data), Array.from(small));
+  assert.equal(decoded[1].kind, 'binary');
+  assert.deepEqual(Buffer.from(decoded[1].data), big);
+  assert.equal(decoded[2].kind, 'json');
+  assert.deepEqual(JSON.parse(decoded[2].text), jsonPayload);
 });
 
-test('P2P protocol sanitizers validate ICE servers and signaling payloads', () => {
-  assert.deepEqual(parseIceServers('stun:a.example:3478, bad://x, turn:b.example:3478'), [
+test('P2P protocol sanitizers validate STUN lists, cert hashes and direct endpoints', () => {
+  assert.deepEqual(parseIceServers('stun:a.example:3478, bad://x, stun:b.example:3478'), [
     { urls: 'stun:a.example:3478' },
-    { urls: 'turn:b.example:3478' },
+    { urls: 'stun:b.example:3478' },
   ]);
-  assert.deepEqual(
-    parseIceServers('[{"urls":"turns:t.example:5349","username":"u","credential":"p"}]'),
-    [{ urls: 'turns:t.example:5349', username: 'u', credential: 'p' }],
-  );
   assert.deepEqual(parseIceServers(''), []);
-  assert.equal(sanitizeP2pSignal({ kind: 'offer', sdp: 'v=0\r\n' })?.kind, 'offer');
-  assert.equal(sanitizeP2pSignal({ kind: 'offer', sdp: '' }), null);
-  assert.equal(
-    sanitizeP2pSignal({ kind: 'candidate', candidate: 'candidate:1', mid: '0' })?.mid,
-    '0',
-  );
-  assert.equal(sanitizeP2pSignal({ kind: 'unknown' }), null);
+  assert.equal(isValidP2pCertHash(VALID_CERT_HASH), true);
+  assert.equal(isValidP2pCertHash('not-a-sha256'), false);
+
+  const sanitized = sanitizeP2pEndpoints([
+    { url: `https://192.168.1.10:48787${P2P_DIRECT_PATH}`, scope: 'lan', ipVersion: 'ipv4' },
+    { url: `https://192.168.1.10:48787${P2P_DIRECT_PATH}`, scope: 'lan', ipVersion: 'ipv4' },
+    { url: `https://[2409:8a55::1]:48787${P2P_DIRECT_PATH}`, scope: 'ipv6', ipVersion: 'ipv6' },
+    { url: 'http://insecure.example:48787/herdr', scope: 'lan', ipVersion: 'ipv4' },
+    { url: 'https://bad-scope.example:48787/herdr', scope: 'bogus', ipVersion: 'ipv4' },
+  ]);
+  assert.equal(sanitized.length, 2);
+  assert.equal(sanitized[0].scope, 'lan');
+  assert.equal(sanitized[1].ipVersion, 'ipv6');
 });
 
 test('built-in RFC 5389 STUN server answers IPv4 UDP Binding Requests with XOR-MAPPED-ADDRESS', async (t) => {
@@ -101,10 +103,13 @@ test('built-in RFC 5389 STUN server answers IPv4 UDP Binding Requests with XOR-M
   req.writeUInt16BE(0, 2);
   req.writeUInt32BE(0x2112a442, 4);
   txId.copy(req, 8);
-  assert.deepEqual(parseStunBindingRequest(req), txId);
 
-  const reply = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('STUN timeout')), 3000);
+  const parsed = parseStunBindingRequest(req);
+  assert.ok(parsed);
+  assert.deepEqual(parsed, txId);
+
+  const response = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('STUN timeout')), 2000);
     client.once('message', (msg) => {
       clearTimeout(timer);
       resolve(msg);
@@ -112,168 +117,201 @@ test('built-in RFC 5389 STUN server answers IPv4 UDP Binding Requests with XOR-M
     client.send(req, addr.port, '127.0.0.1');
   });
 
-  assert.equal(reply.readUInt16BE(0), 0x0101);
-  assert.equal(reply.readUInt32BE(4), 0x2112a442);
-  assert.deepEqual(reply.subarray(8, 20), txId);
-  assert.equal(reply.readUInt16BE(20), 0x0020); // XOR-MAPPED-ADDRESS
-  assert.equal(reply.readUInt8(25), 0x01); // IPv4
-  const mappedPort = reply.readUInt16BE(26) ^ 0x2112;
-  assert.equal(mappedPort, localPort);
-  const ip = [reply[28] ^ 0x21, reply[29] ^ 0x12, reply[30] ^ 0xa4, reply[31] ^ 0x42].join('.');
+  assert.equal(response.readUInt16BE(0), 0x0101);
+  assert.equal(response.readUInt32BE(4), 0x2112a442);
+  assert.deepEqual(response.subarray(8, 20), txId);
+  const attrType = response.readUInt16BE(20);
+  assert.equal(attrType, 0x0020);
+  assert.equal(response.readUInt8(25), 0x01);
+  const xPort = response.readUInt16BE(26) ^ 0x2112;
+  assert.equal(xPort, localPort);
+  const ip = [
+    response[28] ^ 0x21,
+    response[29] ^ 0x12,
+    response[30] ^ 0xa4,
+    response[31] ^ 0x42,
+  ].join('.');
   assert.equal(ip, '127.0.0.1');
 
-  // Verify IPv6 XOR-MAPPED-ADDRESS builder directly as well.
-  const v6Reply = buildStunBindingResponse(txId, '2001:db8::1', 54321);
-  assert.ok(v6Reply);
-  assert.equal(v6Reply.readUInt8(25), 0x02);
-  assert.equal(v6Reply.readUInt16BE(26) ^ 0x2112, 54321);
+  const v6Resp = buildStunBindingResponse(txId, '2001:db8::1', 54321);
+  assert.equal(v6Resp.readUInt16BE(20), 0x0020);
+  assert.equal(v6Resp.readUInt8(25), 0x02);
+  assert.equal(v6Resp.readUInt16BE(26) ^ 0x2112, 54321);
 });
 
-test('remote relay coordinates P2P signaling, built-in STUN advertisement, and transport reporting', async (t) => {
+test('relay coordinates WebTransport direct endpoints, retry credentials, cutover and transport status', async (t) => {
   const dir = relayTempDir(t);
-  const config = relayConfig();
-  config.relay.mode = 'remote';
-  config.relay.publicUrl = 'https://relay.example.test';
-  config.relay.stunPort = 34789;
-  config.relay.stunBind = '127.0.0.1';
-  config.relay.iceServers = [{ urls: 'stun:stun.cloudflare.com:3478' }];
-  config.auth.adminToken = 'admin-secret';
+  const cfg = relayConfig();
+  cfg.relay.mode = 'remote';
+  cfg.relay.publicUrl = 'https://relay.example.com';
+  cfg.relay.iceServers = [{ urls: 'stun:stun.example.com:3478' }];
 
-  const relay = new RelayServer(config, { stateFile: path.join(dir, 'auth.json') });
-  const address = await relay.listen(0, '127.0.0.1');
+  const relay = new RelayServer(cfg, { stateFile: path.join(dir, 'auth.json') });
+  const addr = await relay.listen(0, '127.0.0.1');
   t.onTestFinished(() => relay.close());
-  const baseHttp = `http://127.0.0.1:${address.port}`;
-  const baseWs = `ws://127.0.0.1:${address.port}`;
 
-  const info = await getJson(`${baseHttp}/api/info`);
+  const info = await getJson(`http://127.0.0.1:${addr.port}/api/info`);
   assert.equal(info.p2pEnabled, true);
-  assert.equal(info.stunPort, 34789);
 
-  const hostWs = await openWebSocket(`${baseWs}/ws/host`);
+  const hostWs = await openWebSocket(`ws://127.0.0.1:${addr.port}/ws/host`);
   t.onTestFinished(() => hostWs.close());
+  const hostReadyP = nextJson(hostWs, (m) => m.type === 'host_ready');
   hostWs.send(
     JSON.stringify({
       type: 'host_hello',
       protocol: PROTOCOL_VERSION,
-      hostId: 'host-p2p',
-      token: 'host-p2p-secret-token-123456',
-      capabilities: [CAPABILITY.hostHandoff, CAPABILITY.binaryFrameV2, CAPABILITY.p2pWebrtc],
+      hostId: 'host-wt-1',
+      token: HOST_TOKEN,
+      capabilities: [CAPABILITY.hostHandoff, CAPABILITY.p2pWebtransport],
     }),
   );
-  const hostReady = await nextJson(hostWs, (m) => m.type === 'host_ready');
-  assert.ok(hostReady.capabilities.includes(CAPABILITY.p2pWebrtc));
-  assert.deepEqual(hostReady.iceServers, [
-    { urls: 'stun:relay.example.test:34789' },
-    { urls: 'stun:stun.cloudflare.com:3478' },
-  ]);
+  const hostReady = await hostReadyP;
+  assert.ok(hostReady.capabilities.includes(CAPABILITY.p2pWebtransport));
+  assert.equal(hostReady.iceServers[0].urls, 'stun:stun.example.com:3478');
 
-  const pair = await postJson(`${baseHttp}/api/pair/start`, {
-    'X-Herdr-Host-Id': 'host-p2p',
-    'X-Herdr-Host-Token': 'host-p2p-secret-token-123456',
-  });
+  // Host advertises its WebTransport certificate hash & endpoints.
+  const endpoints = [
+    { url: `https://192.168.1.20:48787${P2P_DIRECT_PATH}`, scope: 'lan', ipVersion: 'ipv4' },
+    { url: `https://[2001:db8::2]:48787${P2P_DIRECT_PATH}`, scope: 'ipv6', ipVersion: 'ipv6' },
+  ];
+  hostWs.send(
+    JSON.stringify({
+      type: 'host_p2p_endpoints',
+      certHash: VALID_CERT_HASH,
+      endpoints,
+    }),
+  );
 
-  const clientWs = await openWebSocket(`${baseWs}/ws/client`);
+  const pair = await postJson(`http://127.0.0.1:${addr.port}/api/pair/start`, HOST_AUTH);
+  assert.ok(pair.code);
+
+  const clientWs = await openWebSocket(`ws://127.0.0.1:${addr.port}/ws/client`);
   t.onTestFinished(() => clientWs.close());
-  const hostSessionStartPromise = nextJson(hostWs, (m) => m.type === 'session_start');
+  const sessionStartP = nextJson(hostWs, (m) => m.type === 'session_start');
+  const clientReadyP = nextJson(clientWs, (m) => m.type === 'ready');
   clientWs.send(
     JSON.stringify({
       type: 'hello',
       protocol: PROTOCOL_VERSION,
       pairCode: pair.code,
-      clientId: 'browser-1',
+      clientId: 'browser-wt-1',
       cols: 80,
       rows: 24,
-      capabilities: [CAPABILITY.hostHandoff, CAPABILITY.p2pWebrtc],
+      capabilities: [CAPABILITY.hostHandoff, CAPABILITY.p2pWebtransport],
     }),
   );
 
-  const ready = await nextJson(clientWs, (m) => m.type === 'ready');
-  const sessionStart = await hostSessionStartPromise;
-  assert.equal(ready.relayMode, 'remote');
-  assert.equal(ready.p2p?.enabled, true);
+  const [sessionStart, clientReady] = await Promise.all([sessionStartP, clientReadyP]);
+  assert.equal(clientReady.relayMode, 'remote');
+  assert.equal(clientReady.p2p.enabled, true);
+  assert.equal(clientReady.p2p.certHash, VALID_CERT_HASH);
+  assert.deepEqual(clientReady.p2p.endpoints, endpoints);
   assert.equal(sessionStart.p2pPending, true);
-  assert.equal(sessionStart.p2pSessionId, ready.p2p.sessionId);
+  assert.equal(sessionStart.p2pSessionId, clientReady.p2p.sessionId);
+  assert.equal(sessionStart.p2pToken, clientReady.p2p.token);
 
-  // Forward offer Browser -> Relay -> Host
-  const hostOfferPromise = nextJson(hostWs, (m) => m.type === 'p2p_signal');
-  clientWs.send(
-    JSON.stringify({
-      type: 'p2p_signal',
-      sessionId: ready.p2p.sessionId,
-      signal: { kind: 'offer', sdp: 'v=0\r\no=browser' },
-    }),
-  );
-  const hostOffer = await hostOfferPromise;
-  assert.equal(hostOffer.streamId, sessionStart.streamId);
-  assert.equal(hostOffer.signal.sdp, 'v=0\r\no=browser');
-
-  // Forward answer & cutover Host -> Relay -> Browser
-  const clientAnswerPromise = nextJson(clientWs, (m) => m.type === 'p2p_signal');
-  hostWs.send(
-    JSON.stringify({
-      type: 'p2p_signal',
-      clientId: sessionStart.streamId,
-      sessionId: ready.p2p.sessionId,
-      signal: { kind: 'answer', sdp: 'v=0\r\no=host' },
-    }),
-  );
-  const clientAnswer = await clientAnswerPromise;
-  assert.equal(clientAnswer.signal.sdp, 'v=0\r\no=host');
-
-  // Report direct transport -> visible in /api/admin/status
-  const hostTransportPromise = nextJson(hostWs, (m) => m.type === 'p2p_transport');
+  // Client reports direct QUIC connection -> reflected in /api/status.
+  const hostTransportP = nextJson(hostWs, (m) => m.type === 'p2p_transport');
   clientWs.send(
     JSON.stringify({
       type: 'p2p_transport',
-      sessionId: ready.p2p.sessionId,
+      sessionId: clientReady.p2p.sessionId,
       mode: 'direct',
-      candidateType: 'srflx',
-      protocol: 'udp',
+      endpointScope: 'ipv6',
+      protocol: 'quic',
       ipVersion: 'ipv6',
     }),
   );
-  const hostTransport = await hostTransportPromise;
+  const hostTransport = await hostTransportP;
   assert.equal(hostTransport.mode, 'direct');
 
-  const statusRes = await fetch(`${baseHttp}/api/admin/status`, {
-    headers: { 'X-Relay-Admin-Token': 'admin-secret' },
+  const statusResp = await fetch(`http://127.0.0.1:${addr.port}/api/status`, {
+    headers: HOST_AUTH,
   });
-  const adminStatus = await statusRes.json();
-  assert.equal(adminStatus.clients[0].transportMode, 'direct');
-  assert.equal(adminStatus.clients[0].p2pCandidateType, 'srflx');
-  assert.equal(adminStatus.clients[0].p2pProtocol, 'udp');
-  assert.equal(adminStatus.clients[0].p2pIpVersion, 'ipv6');
+  const status = await statusResp.json();
+  assert.equal(status.clients[0].transportMode, 'direct');
+  assert.equal(status.clients[0].p2pEndpointScope, 'ipv6');
+  assert.equal(status.clients[0].p2pProtocol, 'quic');
+  assert.equal(status.clients[0].p2pIpVersion, 'ipv6');
+
+  // Client falls back to relay with a reason -> reflected in /api/status and host.
+  const fallbackP = nextJson(hostWs, (m) => m.type === 'p2p_transport' && m.mode === 'relay');
+  clientWs.send(
+    JSON.stringify({
+      type: 'p2p_transport',
+      sessionId: clientReady.p2p.sessionId,
+      mode: 'relay',
+      reason: 'timeout',
+    }),
+  );
+  const fallbackMsg = await fallbackP;
+  assert.equal(fallbackMsg.reason, 'timeout');
+
+  const statusAfter = await (
+    await fetch(`http://127.0.0.1:${addr.port}/api/status`, {
+      headers: HOST_AUTH,
+    })
+  ).json();
+  assert.equal(statusAfter.clients[0].transportMode, 'relay');
+  assert.equal(statusAfter.clients[0].p2pFallbackReason, 'timeout');
+
+  // Client requests a fresh retry -> relay mints new token for both host and browser.
+  const prepareP = nextJson(hostWs, (m) => m.type === 'p2p_prepare');
+  const retryReadyP = nextJson(clientWs, (m) => m.type === 'p2p_retry_ready');
+  clientWs.send(JSON.stringify({ type: 'p2p_retry' }));
+  const [prepare, retryReady] = await Promise.all([prepareP, retryReadyP]);
+  assert.equal(prepare.sessionId, retryReady.p2p.sessionId);
+  assert.equal(prepare.token, retryReady.p2p.token);
+  assert.notEqual(prepare.sessionId, clientReady.p2p.sessionId);
+
+  // Host sends ordered cutover marker -> forwarded to client.
+  const cutoverP = nextJson(clientWs, (m) => m.type === 'p2p_cutover');
+  hostWs.send(
+    JSON.stringify({
+      type: 'p2p_cutover',
+      clientId: sessionStart.streamId,
+      streamId: sessionStart.streamId,
+      sessionId: prepare.sessionId,
+    }),
+  );
+  const cutover = await cutoverP;
+  assert.equal(cutover.sessionId, prepare.sessionId);
 });
 
-test('local relay disables P2P by default and reports local transport mode', async (t) => {
+test('local relay mode disables direct WebTransport and reports transportMode=local', async (t) => {
   const dir = relayTempDir(t);
-  const config = relayConfig();
-  config.relay.mode = 'local';
-  const relay = new RelayServer(config, { stateFile: path.join(dir, 'auth.json') });
-  const address = await relay.listen(0, '127.0.0.1');
-  t.onTestFinished(() => relay.close());
-  const baseHttp = `http://127.0.0.1:${address.port}`;
-  const baseWs = `ws://127.0.0.1:${address.port}`;
+  const cfg = relayConfig();
+  cfg.relay.mode = 'local';
 
-  const hostWs = await openWebSocket(`${baseWs}/ws/host`);
+  const relay = new RelayServer(cfg, { stateFile: path.join(dir, 'auth.json') });
+  const addr = await relay.listen(0, '127.0.0.1');
+  t.onTestFinished(() => relay.close());
+
+  const info = await getJson(`http://127.0.0.1:${addr.port}/api/info`);
+  assert.equal(info.p2pEnabled, false);
+
+  const hostWs = await openWebSocket(`ws://127.0.0.1:${addr.port}/ws/host`);
   t.onTestFinished(() => hostWs.close());
+  const hostReadyP = nextJson(hostWs, (m) => m.type === 'host_ready');
   hostWs.send(
     JSON.stringify({
       type: 'host_hello',
       protocol: PROTOCOL_VERSION,
       hostId: 'host-local',
-      token: 'host-local-secret-token-1234',
-      capabilities: [CAPABILITY.p2pWebrtc],
+      token: HOST_TOKEN,
+      capabilities: [CAPABILITY.p2pWebtransport],
     }),
   );
-  await nextJson(hostWs, (m) => m.type === 'host_ready');
+  const hostReady = await hostReadyP;
+  assert.ok(!hostReady.capabilities.includes(CAPABILITY.p2pWebtransport));
 
-  const pair = await postJson(`${baseHttp}/api/pair/start`, {
+  const pair = await postJson(`http://127.0.0.1:${addr.port}/api/pair/start`, {
     'X-Herdr-Host-Id': 'host-local',
-    'X-Herdr-Host-Token': 'host-local-secret-token-1234',
+    'X-Herdr-Host-Token': HOST_TOKEN,
   });
-  const clientWs = await openWebSocket(`${baseWs}/ws/client`);
+  const clientWs = await openWebSocket(`ws://127.0.0.1:${addr.port}/ws/client`);
   t.onTestFinished(() => clientWs.close());
+  const readyP = nextJson(clientWs, (m) => m.type === 'ready');
   clientWs.send(
     JSON.stringify({
       type: 'hello',
@@ -282,10 +320,10 @@ test('local relay disables P2P by default and reports local transport mode', asy
       clientId: 'browser-local',
       cols: 80,
       rows: 24,
-      capabilities: [CAPABILITY.p2pWebrtc],
+      capabilities: [CAPABILITY.p2pWebtransport],
     }),
   );
-  const ready = await nextJson(clientWs, (m) => m.type === 'ready');
+  const ready = await readyP;
   assert.equal(ready.relayMode, 'local');
   assert.equal(ready.p2p, undefined);
 });

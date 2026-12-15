@@ -1,23 +1,22 @@
-// WebRTC P2P signaling, transport state and DataChannel chunk framing.
-// Browser-safe (Uint8Array / TextEncoder / TextDecoder only, no Node Buffer) so
-// both the host connector and the web app share the exact same implementation.
+// Direct WebTransport (HTTP/3 QUIC) bootstrap, transport state and stream framing.
+// Browser-safe (Uint8Array / DataView / TextEncoder / TextDecoder only, no Node
+// Buffer) so both the host connector and the web app share one implementation.
 
-export const P2P_CHANNEL_LABEL = 'herdr-v1';
-/** Safe across every browser and SCTP stack without hitting maxMessageSize. */
-export const P2P_MAX_CHUNK_BYTES = 16_384;
+export const P2P_DIRECT_PATH = '/herdr';
 /** Covers a 3 MB base64 one-shot paste and multi-MB Kitty graphics frames. */
 export const P2P_MAX_MESSAGE_BYTES = 8 * 1024 * 1024;
-/** Priority hole-punching window before falling back to relayed data. */
+/** Priority direct-connect window before falling back to relayed data. */
 export const P2P_CONNECT_TIMEOUT_MS = 2_500;
 export const P2P_RETRY_INITIAL_MS = 5_000;
 export const P2P_RETRY_MAX_MS = 60_000;
-export const P2P_MAX_SDP_BYTES = 32_768;
-export const P2P_MAX_CANDIDATE_BYTES = 1_024;
-export const P2P_MAX_MID_LENGTH = 64;
 export const P2P_MAX_ICE_SERVERS = 8;
+export const P2P_MAX_ENDPOINTS = 12;
 export const P2P_MAX_REASON_LENGTH = 64;
 
 const P2P_SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
+const P2P_TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
+/** Base64-encoded 32-byte SHA-256 digest of the host's X.509 DER certificate. */
+const P2P_CERT_HASH_PATTERN = /^[A-Za-z0-9+/]{43}=$/;
 const ICE_URL_PATTERN = /^(?:stuns?|turns?):[^\s,]{3,256}$/i;
 
 export interface IceServerConfig {
@@ -27,23 +26,30 @@ export interface IceServerConfig {
 }
 
 /**
- * Default multi-region STUN pool: global Anycast + mainland China domestic
- * endpoints + Google fallback so discovery stays fast both inside and outside China.
+ * Default multi-region STUN pool used by the host connector to discover its
+ * external UDP mapping. The host probes these in parallel on ephemeral sockets
+ * and uses the lowest-latency reachable server so domestic/direct paths win.
  */
 export const DEFAULT_ICE_SERVERS: readonly IceServerConfig[] = [
-  { urls: 'stun:stun.cloudflare.com:3478' },
-  { urls: 'stun:stun.miwifi.com:3478' },
   { urls: 'stun:stun.chat.bilibili.com:3478' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
   { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun.miwifi.com:3478' },
 ];
 
 export type TransportMode = 'local' | 'connecting' | 'direct' | 'relay';
-export type P2pCandidateType = 'host' | 'srflx' | 'prflx' | 'relay' | 'unknown';
-export type P2pProtocol = 'udp' | 'tcp';
+export type P2pEndpointScope = 'custom' | 'lan' | 'vpn' | 'ipv6' | 'upnp' | 'stun';
+export type P2pProtocol = 'quic';
 export type P2pIpVersion = 'ipv4' | 'ipv6';
 
+export interface P2pDirectEndpoint {
+  url: string;
+  scope: P2pEndpointScope;
+  ipVersion: P2pIpVersion;
+}
+
 export interface P2pTransportDetails {
-  candidateType?: P2pCandidateType;
+  endpointScope?: P2pEndpointScope;
   protocol?: P2pProtocol;
   ipVersion?: P2pIpVersion;
   fallbackReason?: string;
@@ -52,23 +58,19 @@ export interface P2pTransportDetails {
 export interface P2pBootstrapConfig {
   enabled: boolean;
   sessionId: string;
-  iceServers: IceServerConfig[];
+  token: string;
+  certHash: string;
+  endpoints: P2pDirectEndpoint[];
   connectTimeoutMs: number;
 }
 
-export type P2pSignalPayload =
-  | { kind: 'offer'; sdp: string }
-  | { kind: 'answer'; sdp: string }
-  | { kind: 'candidate'; candidate: string; mid: string };
-
 // ---------------------------------------------------------------------------
-// Signaling & transport messages across the relay WebSocket
+// Coordination messages across the relay WebSocket
 // ---------------------------------------------------------------------------
 
-export interface ClientP2pSignalMessage {
-  type: 'p2p_signal';
-  sessionId: string;
-  signal: P2pSignalPayload;
+/** Browser asks the relay for a fresh direct-connect token & latest endpoints. */
+export interface ClientP2pRetryMessage {
+  type: 'p2p_retry';
 }
 
 export interface ClientP2pTransportMessage {
@@ -76,33 +78,32 @@ export interface ClientP2pTransportMessage {
   sessionId?: string;
   mode: 'direct' | 'relay';
   reason?: string;
-  candidateType?: P2pCandidateType;
+  endpointScope?: P2pEndpointScope;
   protocol?: P2pProtocol;
   ipVersion?: P2pIpVersion;
 }
 
-export interface ServerP2pSignalMessage {
-  type: 'p2p_signal';
-  sessionId: string;
-  signal: P2pSignalPayload;
+/** Relay answers `p2p_retry` with fresh session credentials and host endpoints. */
+export interface ServerP2pRetryReadyMessage {
+  type: 'p2p_retry_ready';
+  p2p: P2pBootstrapConfig;
 }
 
 /**
  * Ordered cutover marker sent over the relay WebSocket right before the host
- * moves an already-relayed stream onto an open DataChannel, guaranteeing every
- * earlier relayed byte reaches the terminal before any direct byte does.
+ * moves an already-relayed stream onto an open WebTransport stream, guaranteeing
+ * every earlier relayed byte reaches the terminal before any direct byte does.
  */
 export interface ServerP2pCutoverMessage {
   type: 'p2p_cutover';
   sessionId: string;
 }
 
-export interface HostP2pSignalMessage {
-  type: 'p2p_signal';
-  clientId?: string;
-  streamId?: string;
-  sessionId: string;
-  signal: P2pSignalPayload;
+/** Host advertises its WebTransport certificate hash and reachable endpoints. */
+export interface HostP2pEndpointsMessage {
+  type: 'host_p2p_endpoints';
+  certHash: string;
+  endpoints: P2pDirectEndpoint[];
 }
 
 export interface HostP2pCutoverMessage {
@@ -112,12 +113,14 @@ export interface HostP2pCutoverMessage {
   sessionId: string;
 }
 
-export interface RelayP2pSignalMessage {
-  type: 'p2p_signal';
+/** Relay authorizes a fresh direct WebTransport attempt for an active stream. */
+export interface RelayP2pPrepareMessage {
+  type: 'p2p_prepare';
   clientId?: string;
   streamId?: string;
   sessionId: string;
-  signal: P2pSignalPayload;
+  token: string;
+  clientIp?: string;
 }
 
 export interface RelayP2pTransportMessage {
@@ -130,12 +133,13 @@ export interface RelayP2pTransportMessage {
 }
 
 // ---------------------------------------------------------------------------
-// Control messages carried inside the WebRTC DataChannel
+// Control messages carried inside the direct WebTransport bidirectional stream
 // ---------------------------------------------------------------------------
 
 export interface P2pChannelHelloMessage {
   type: 'p2p_hello';
   sessionId: string;
+  token: string;
 }
 
 export interface P2pChannelReadyMessage {
@@ -154,6 +158,71 @@ export interface P2pChannelCutoverAckMessage {
 
 export function isValidP2pSessionId(value: unknown): value is string {
   return typeof value === 'string' && P2P_SESSION_ID_PATTERN.test(value);
+}
+
+export function isValidP2pToken(value: unknown): value is string {
+  return typeof value === 'string' && P2P_TOKEN_PATTERN.test(value);
+}
+
+export function isValidP2pCertHash(value: unknown): value is string {
+  return typeof value === 'string' && P2P_CERT_HASH_PATTERN.test(value);
+}
+
+export function sanitizeP2pEndpointScope(value: unknown): P2pEndpointScope | undefined {
+  if (
+    value === 'custom' ||
+    value === 'lan' ||
+    value === 'vpn' ||
+    value === 'ipv6' ||
+    value === 'upnp' ||
+    value === 'stun'
+  ) {
+    return value;
+  }
+  return undefined;
+}
+
+export function sanitizeP2pProtocol(value: unknown): P2pProtocol | undefined {
+  return value === 'quic' ? 'quic' : undefined;
+}
+
+export function sanitizeP2pIpVersion(value: unknown): P2pIpVersion | undefined {
+  return value === 'ipv4' || value === 'ipv6' ? value : undefined;
+}
+
+export function sanitizeP2pReason(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value.trim().slice(0, P2P_MAX_REASON_LENGTH);
+  return cleaned || undefined;
+}
+
+export function sanitizeP2pEndpoints(value: unknown): P2pDirectEndpoint[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const result: P2pDirectEndpoint[] = [];
+  for (const raw of value) {
+    if (result.length >= P2P_MAX_ENDPOINTS) break;
+    if (!raw || typeof raw !== 'object') continue;
+    const entry = raw as Record<string, unknown>;
+    if (typeof entry.url !== 'string' || entry.url.length > 256) continue;
+    const scope = sanitizeP2pEndpointScope(entry.scope);
+    const ipVersion = sanitizeP2pIpVersion(entry.ipVersion);
+    if (!scope || !ipVersion) continue;
+    let parsed: URL;
+    try {
+      parsed = new URL(entry.url.trim());
+    } catch {
+      continue;
+    }
+    if (parsed.protocol !== 'https:' || !parsed.hostname) continue;
+    const port = parsed.port ? Number.parseInt(parsed.port, 10) : 443;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
+    const normalized = parsed.toString();
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    result.push({ url: normalized, scope, ipVersion });
+  }
+  return result;
 }
 
 export function sanitizeIceServers(value: unknown): IceServerConfig[] {
@@ -190,7 +259,7 @@ export function sanitizeIceServers(value: unknown): IceServerConfig[] {
   return result;
 }
 
-/** Parse ICE servers from an array, JSON array string, or comma-separated STUN/TURN URLs. */
+/** Parse STUN/ICE servers from an array, JSON array string, or comma-separated URLs. */
 export function parseIceServers(value: unknown): IceServerConfig[] | null {
   if (Array.isArray(value)) return sanitizeIceServers(value);
   if (typeof value !== 'string') return null;
@@ -211,152 +280,90 @@ export function parseIceServers(value: unknown): IceServerConfig[] | null {
   );
 }
 
-export function sanitizeP2pSignal(value: unknown): P2pSignalPayload | null {
-  if (!value || typeof value !== 'object') return null;
-  const raw = value as Record<string, unknown>;
-  if (raw.kind === 'offer' || raw.kind === 'answer') {
-    if (typeof raw.sdp !== 'string' || raw.sdp.length === 0 || raw.sdp.length > P2P_MAX_SDP_BYTES) {
-      return null;
-    }
-    return { kind: raw.kind, sdp: raw.sdp };
-  }
-  if (raw.kind === 'candidate') {
-    if (
-      typeof raw.candidate !== 'string' ||
-      raw.candidate.length === 0 ||
-      raw.candidate.length > P2P_MAX_CANDIDATE_BYTES ||
-      typeof raw.mid !== 'string' ||
-      raw.mid.length > P2P_MAX_MID_LENGTH
-    ) {
-      return null;
-    }
-    return { kind: 'candidate', candidate: raw.candidate, mid: raw.mid };
-  }
-  return null;
-}
-
-export function sanitizeCandidateType(value: unknown): P2pCandidateType | undefined {
-  if (
-    value === 'host' ||
-    value === 'srflx' ||
-    value === 'prflx' ||
-    value === 'relay' ||
-    value === 'unknown'
-  ) {
-    return value;
-  }
-  return undefined;
-}
-
-export function sanitizeP2pProtocol(value: unknown): P2pProtocol | undefined {
-  return value === 'udp' || value === 'tcp' ? value : undefined;
-}
-
-export function sanitizeP2pIpVersion(value: unknown): P2pIpVersion | undefined {
-  return value === 'ipv4' || value === 'ipv6' ? value : undefined;
-}
-
-export function sanitizeP2pReason(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const cleaned = value.trim().slice(0, P2P_MAX_REASON_LENGTH);
-  return cleaned || undefined;
-}
-
 // ---------------------------------------------------------------------------
-// DataChannel chunked framing (1-byte header, ordered reliable SCTP channel)
+// Length-prefixed framing on a reliable ordered WebTransport bidirectional stream
 //
-// Bit 7 (0x80): 1 = final chunk of logical message, 0 = more chunks follow.
-// Bit 6 (0x40): 0 = raw binary terminal payload, 1 = UTF-8 JSON message.
+// Byte 0:     0x00 = raw binary terminal payload, 0x01 = UTF-8 JSON message.
+// Bytes 1..4: uint32 big-endian payload byte length (<= P2P_MAX_MESSAGE_BYTES).
+// Bytes 5..:  payload bytes.
 // ---------------------------------------------------------------------------
 
-const FRAME_FLAG_FINAL = 0x80;
-const FRAME_FLAG_JSON = 0x40;
+const STREAM_HEADER_BYTES = 5;
+const STREAM_KIND_BINARY = 0x00;
+const STREAM_KIND_JSON = 0x01;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-function splitFramed(bytes: Uint8Array, kindFlag: number): Uint8Array[] {
-  if (bytes.byteLength <= P2P_MAX_CHUNK_BYTES) {
-    const packet = new Uint8Array(1 + bytes.byteLength);
-    packet[0] = FRAME_FLAG_FINAL | kindFlag;
-    packet.set(bytes, 1);
-    return [packet];
+function packStreamFrame(kind: number, body: Uint8Array): Uint8Array {
+  if (body.byteLength > P2P_MAX_MESSAGE_BYTES) {
+    throw new RangeError('P2P message exceeds size limit');
   }
-  const packets: Uint8Array[] = [];
-  for (let offset = 0; offset < bytes.byteLength; offset += P2P_MAX_CHUNK_BYTES) {
-    const end = Math.min(bytes.byteLength, offset + P2P_MAX_CHUNK_BYTES);
-    const isFinal = end >= bytes.byteLength;
-    const slice = bytes.subarray(offset, end);
-    const packet = new Uint8Array(1 + slice.byteLength);
-    packet[0] = (isFinal ? FRAME_FLAG_FINAL : 0) | kindFlag;
-    packet.set(slice, 1);
-    packets.push(packet);
-  }
-  return packets;
+  const packet = new Uint8Array(STREAM_HEADER_BYTES + body.byteLength);
+  packet[0] = kind;
+  new DataView(packet.buffer, packet.byteOffset, STREAM_HEADER_BYTES).setUint32(
+    1,
+    body.byteLength,
+    false,
+  );
+  packet.set(body, STREAM_HEADER_BYTES);
+  return packet;
 }
 
-export function encodeP2pBinary(data: Uint8Array): Uint8Array[] {
-  return splitFramed(data, 0);
+export function encodeP2pStreamBinary(data: Uint8Array): Uint8Array {
+  return packStreamFrame(STREAM_KIND_BINARY, data);
 }
 
-export function encodeP2pJson(payload: unknown): Uint8Array[] {
-  return splitFramed(textEncoder.encode(JSON.stringify(payload)), FRAME_FLAG_JSON);
+export function encodeP2pStreamJson(payload: unknown): Uint8Array {
+  return packStreamFrame(STREAM_KIND_JSON, textEncoder.encode(JSON.stringify(payload)));
 }
 
 export type DecodedP2pFrame = { kind: 'binary'; data: Uint8Array } | { kind: 'json'; text: string };
 
-export class P2pFrameAssembler {
-  private chunks: Uint8Array[] = [];
-  private bufferedBytes = 0;
-  private activeKind: 'binary' | 'json' | null = null;
+export class P2pStreamDecoder {
+  private buffer: Uint8Array = new Uint8Array(0);
 
-  push(packet: Uint8Array): DecodedP2pFrame | null {
-    if (packet.byteLength === 0) return null;
-    const header = packet[0];
-    const isFinal = (header & FRAME_FLAG_FINAL) !== 0;
-    const kind: 'binary' | 'json' = (header & FRAME_FLAG_JSON) !== 0 ? 'json' : 'binary';
-    const body = packet.subarray(1);
+  push(chunk: Uint8Array): DecodedP2pFrame[] {
+    if (chunk.byteLength === 0) return [];
+    let data: Uint8Array;
+    if (this.buffer.byteLength === 0) {
+      data = chunk;
+    } else {
+      data = new Uint8Array(this.buffer.byteLength + chunk.byteLength);
+      data.set(this.buffer, 0);
+      data.set(chunk, this.buffer.byteLength);
+    }
 
-    // Fast path: single-chunk complete message (99% of keystrokes and echoes).
-    if (this.chunks.length === 0 && isFinal) {
-      if (body.byteLength > P2P_MAX_MESSAGE_BYTES) {
+    const frames: DecodedP2pFrame[] = [];
+    let offset = 0;
+
+    while (offset + STREAM_HEADER_BYTES <= data.byteLength) {
+      const kindByte = data[offset];
+      if (kindByte !== STREAM_KIND_BINARY && kindByte !== STREAM_KIND_JSON) {
+        this.reset();
+        throw new Error(`Invalid P2P stream frame kind: ${kindByte}`);
+      }
+      const length = new DataView(data.buffer, data.byteOffset + offset + 1, 4).getUint32(0, false);
+      if (length > P2P_MAX_MESSAGE_BYTES) {
+        this.reset();
         throw new RangeError('P2P message exceeds size limit');
       }
-      if (kind === 'json') return { kind: 'json', text: textDecoder.decode(body) };
-      // Copy out of the header-bearing packet so callers own a clean view.
-      return { kind: 'binary', data: body.slice() };
+      const frameEnd = offset + STREAM_HEADER_BYTES + length;
+      if (frameEnd > data.byteLength) break;
+      const body = data.subarray(offset + STREAM_HEADER_BYTES, frameEnd);
+      if (kindByte === STREAM_KIND_JSON) {
+        frames.push({ kind: 'json', text: textDecoder.decode(body) });
+      } else {
+        frames.push({ kind: 'binary', data: body.slice() });
+      }
+      offset = frameEnd;
     }
 
-    if (this.activeKind !== null && this.activeKind !== kind) {
-      this.reset();
-      throw new Error('P2P frame kind changed mid-message');
-    }
-    if (this.bufferedBytes + body.byteLength > P2P_MAX_MESSAGE_BYTES) {
-      this.reset();
-      throw new RangeError('P2P message exceeds size limit');
-    }
-
-    this.activeKind = kind;
-    this.chunks.push(body.slice());
-    this.bufferedBytes += body.byteLength;
-
-    if (!isFinal) return null;
-
-    const merged = new Uint8Array(this.bufferedBytes);
-    let offset = 0;
-    for (const chunk of this.chunks) {
-      merged.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    this.reset();
-    return kind === 'json'
-      ? { kind: 'json', text: textDecoder.decode(merged) }
-      : { kind: 'binary', data: merged };
+    this.buffer = offset < data.byteLength ? data.slice(offset) : new Uint8Array(0);
+    return frames;
   }
 
   reset(): void {
-    this.chunks = [];
-    this.bufferedBytes = 0;
-    this.activeKind = null;
+    this.buffer = new Uint8Array(0);
   }
 }

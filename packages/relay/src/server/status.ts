@@ -36,9 +36,10 @@ export function statusSnapshot(
     bytesSent: client.bytesSent,
     ip: client.ip,
     transportMode: client.transportMode,
-    ...(client.p2pCandidateType ? { p2pCandidateType: client.p2pCandidateType } : {}),
+    ...(client.p2pEndpointScope ? { p2pEndpointScope: client.p2pEndpointScope } : {}),
     ...(client.p2pProtocol ? { p2pProtocol: client.p2pProtocol } : {}),
     ...(client.p2pIpVersion ? { p2pIpVersion: client.p2pIpVersion } : {}),
+    ...(client.p2pFallbackReason ? { p2pFallbackReason: client.p2pFallbackReason } : {}),
   }));
   // The roster is read once and used twice: the operator response carries it
   // whole, and every response carries the per-host tally derived from it. A

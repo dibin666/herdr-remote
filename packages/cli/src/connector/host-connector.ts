@@ -48,7 +48,7 @@ export type HostConnectorOptions = Partial<
     terminalPalette?: unknown;
     lockPath?: string;
     tools?: Partial<ToolForwardOptions>;
-    /** WebRTC P2P options (enable/disable or custom peer factory for tests). */
+    /** Direct WebTransport options (enable/disable or custom server factory for tests). */
     p2p?: P2pPeersOptions;
     /** Where staged download zips are written; tests keep it inside temp dirs. */
     downloadsDir?: string;
@@ -384,7 +384,7 @@ export class HostConnector {
     this.reconnectAttempts = 0;
     this.startKeepalive();
     this.tools.setRelayCapabilities(message.capabilities);
-    if (message.iceServers !== undefined) this.p2p.setDefaultIceServers(message.iceServers);
+    void this.p2p.onRelayReady(message);
     if (Object.hasOwn(message, 'clientCount')) {
       this.legacyHeartbeat = false;
       this.setClientCount(message.clientCount);
@@ -401,19 +401,11 @@ export class HostConnector {
   }
 
   startSession(
-    message: Parameters<Sessions['start']>[0] & {
-      p2pPending?: boolean;
-      p2pSessionId?: string;
-      iceServers?: import('herdr-remote-relay/protocol').IceServerConfig[];
-    },
+    message: Parameters<Sessions['start']>[0] & Parameters<P2pPeers['initSession']>[1],
   ): Promise<void> | undefined {
     const streamId = streamOf(message);
     if (!streamId) return undefined;
-    this.p2p.initSession(streamId, {
-      p2pPending: message.p2pPending,
-      p2pSessionId: message.p2pSessionId,
-      iceServers: message.iceServers,
-    });
+    this.p2p.initSession(streamId, message);
     // A window opening is when a person is looking; that is when to ask.
     this.updates.report();
     this.font.pickUp();
