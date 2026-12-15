@@ -33,7 +33,7 @@ cli 和 relay 都是 ES module，源码是 TypeScript，由 `tsc` 把 `src/` 编
 - 线协议（消息类型、常量、校验）以及发布地址只在 `packages/relay/src/protocol/` 定义：cli 通过 `herdr-remote-relay/protocol` 引用，web 通过 `@protocol/*` 引用，任何地方都不要另抄一份。web 只能引用不依赖 Node 的模块（`messages`、`terminal`、`paste`、`http`、`release`、`files`），不能引用 `frames`。
 - Herdr socket 路径和 host token 只存在于 host connector，绝不能发给浏览器。
 - 依赖方向：cli → relay；web 只依赖 relay 的协议；relay 不依赖 cli；web 的 `shared/` 不依赖 `features/`、`context/`、`app/`、`connection/`。这些由 `biome.json` 的 `noRestrictedImports` 检查。
-- push master 会自动发布：cli 和 relay 合并发布、共用一个版本号。GitHub Release（主渠道，`herdr-remote-v<版本>`，含内置 relay 的 CLI 包、独立 relay 包和 `latest.json`）、npm（备份渠道，只发 `herdr-remote`，失败只警告）和同版本的 relay 镜像，所以只通过 PR 合并。只有 master 上最新的提交会发布，较旧的运行会跳过。不要手改两个 `package.json` 的 `version` 或 `herdr-plugin.toml` 里的版本号，CI 会自动升版本。发布流程见 `.github/workflows/release.yml`。
+- 改动直接推送到 master 即可自动发布：cli 和 relay 合并发布、共用一个版本号。GitHub Release（主渠道，`herdr-remote-v<版本>`，含内置 relay 的 CLI 包、独立 relay 包和 `latest.json`）、npm（备份渠道，只发 `herdr-remote`，失败只警告）和同版本的 relay 镜像由 `.github/workflows/release.yml` 自动构建并发布。只有 master 上最新的提交会发布，较旧的运行会跳过。不要手改两个 `package.json` 的 `version` 或 `herdr-plugin.toml` 里的版本号，发布流程会自动升版本。
 - 发布的是 `scripts/bundle-release.mjs` 用 esbuild 打出的 bundle，不是 tsc 的 `dist/`：除 node-pty 外的依赖都打进 bundle，`herdr-remote update` 因此能直接下载 GitHub 的包替换安装目录、不经过 npm。被单独启动的入口（`dist/cli.js`、`dist/connector/main.js`、`dist/connector/admin-broker.js`）路径不能变；运行时找自身文件用 `PACKAGE_ROOT`，不要用 `import.meta.url`（bundle 后会指向共享 chunk）。本地可用 `.github/scripts/pack-release.sh` 打包、`verify-release.sh` 验证。
 - `node bin/herdr-remote.js` 及其子命令是插件的对外接口，不能改名。
 - 新增文案要同时加 en 和 zh（cli 在 `src/i18n/`，web 在 `src/shared/i18n/`）；README 和 docs 的中英文版本要一起改。web 的文案结构以 `en.ts` 为准，`t()` 的 key 由编译器检查；动态拼出的 key 只有在查不到时另有回退的地方才能 `as TranslationKey`。
@@ -57,8 +57,7 @@ cli 和 relay 都是 ES module，源码是 TypeScript，由 `tsc` 把 `src/` 编
 - 三个包都用 vitest。cli、relay 的测试放在各包的 `tests/`，断言用 `node:assert/strict`，清理逻辑写在 `t.onTestFinished` 里；用依赖注入和 `HERDR_REMOTE_CONFIG_DIR`、`HERDR_REMOTE_STATE_DIR` 做隔离，不要碰真实的 home 目录。公用的 helper 在各包的 `tests/helpers.js`（cli 的 `isolateState`、`tempDir`，relay 的 WebSocket 和 HTTP 客户端），不要再在测试文件里另写一份。
 - web：用 Testing Library，测试文件 `*.test.ts(x)` 和被测代码放在同一目录；`src/test/` 只放 setup、helpers 和 fixtures。`src/test/setup.ts` 全局 mock 了 WebSocket、xterm 和 canvas 渲染器。`fixtures/screens/*.json` 由 `scripts/capture-herdr-screens.mjs` 生成，不要手改。
 
-## 提交与 PR
+## 提交
 
 - 提交信息用英文祈使句，首字母大写，描述用户能看到的结果，不加前缀和句号；正文写原因。
-- 一个 PR 只做一件事，控制在 800 行以内；重构和行为改动分开提交。
-- 用 merge commit 合并 PR（不要 squash），这样 `.git-blame-ignore-revs` 里记录的提交才能在 master 上保留。
+- 重构和行为改动分开提交；直接推送到 `master` 触发 `.github/workflows/release.yml` 发布。

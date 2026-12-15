@@ -213,8 +213,7 @@ jobs:
         # five minutes.
         run: npm ci --no-audit
 
-      # The same checks as ci.yml, so nothing is released that a pull request
-      # would have rejected.
+      # Verify formatting, types, tests, and release bundles before publishing.
       - name: Check
         if: steps.plan.outputs.release == 'true'
         run: npm run check
