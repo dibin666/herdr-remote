@@ -1,32 +1,36 @@
-// Browser-side WebRTC DataChannel transport with priority hole punching,
-// lossless cutover from relay, automatic relay fallback, and background retry.
+// Browser-side direct WebTransport (HTTP/3 QUIC) transport with parallel
+// endpoint racing, priority direct connect, lossless cutover from relay,
+// automatic relay fallback, and background retry.
 
 import type { ClientJsonMessage, ServerJsonMessage } from '@protocol/messages';
 import {
-  type IceServerConfig,
-  P2P_CHANNEL_LABEL,
   P2P_CONNECT_TIMEOUT_MS,
   P2P_RETRY_INITIAL_MS,
   P2P_RETRY_MAX_MS,
   type P2pBootstrapConfig,
-  P2pFrameAssembler,
-  type P2pSignalPayload,
+  type P2pDirectEndpoint,
+  P2pStreamDecoder,
   type P2pTransportDetails,
   type TransportMode,
-  encodeP2pBinary,
-  encodeP2pJson,
+  encodeP2pStreamBinary,
+  encodeP2pStreamJson,
 } from '@protocol/p2p';
-import { generateP2pSessionId, inspectSelectedPair, readChannelBytes } from './p2pStats';
+import {
+  type BrowserWebTransport,
+  type DialRaceHandle,
+  decodeBase64Sha256,
+  getWebTransportCtor,
+  orderEndpoints,
+  startEndpointRace,
+} from './webTransportDial';
 
-/** Allow a slow STUN/ICE handshake a few extra seconds to finish in the background. */
-const LATE_OPEN_GRACE_MS = 8_000;
-/** Brief tolerance for transient ICE disconnected states before falling back. */
-const DISCONNECTED_GRACE_MS = 2_000;
-/** Backpressure ceiling on the browser DataChannel send buffer. */
-const MAX_DC_BUFFERED_BYTES = 16 * 1024 * 1024;
+/** Allow a slow direct QUIC dial a few extra seconds to finish in background. */
+const LATE_OPEN_GRACE_MS = 4_000;
+/** Backpressure ceiling on queued outgoing bytes before falling back to relay. */
+const MAX_STREAM_BUFFERED_BYTES = 16 * 1024 * 1024;
 
 export interface P2pTransportCallbacks {
-  sendRelaySignal(sessionId: string, signal: P2pSignalPayload): void;
+  sendRelayRetry(): void;
   sendRelayTransport(
     mode: 'direct' | 'relay',
     meta: { sessionId?: string; reason?: string } & P2pTransportDetails,
@@ -41,24 +45,25 @@ export class P2pTransport {
   private mode: TransportMode = 'relay';
   private details: P2pTransportDetails = {};
   private supported = false;
-  private iceServers: IceServerConfig[] = [];
-  private connectTimeoutMs = P2P_CONNECT_TIMEOUT_MS;
   private activeSessionId: string | null = null;
-  private pc: RTCPeerConnection | null = null;
-  private dc: RTCDataChannel | null = null;
-  private remoteDescSet = false;
-  private earlyCandidates: Array<{ candidate: string; mid: string }> = [];
-  private assembler = new P2pFrameAssembler();
+  private activeEndpoint: P2pDirectEndpoint | null = null;
+  private wt: BrowserWebTransport | null = null;
+  private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
+  private reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  private activeRace: DialRaceHandle | null = null;
+  private queuedBytes = 0;
+  private writeChain = Promise.resolve();
+  private decoder = new P2pStreamDecoder();
   private priorityTimer: ReturnType<typeof setTimeout> | null = null;
   private lateGraceTimer: ReturnType<typeof setTimeout> | null = null;
-  private disconnectedTimer: ReturnType<typeof setTimeout> | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private retryAttempts = 0;
+  private attemptInFlight = false;
 
   constructor(private readonly callbacks: P2pTransportCallbacks) {}
 
   public static isBrowserSupported(): boolean {
-    return typeof RTCPeerConnection === 'function';
+    return getWebTransportCtor() !== null;
   }
 
   public getMode(): TransportMode {
@@ -70,7 +75,7 @@ export class P2pTransport {
   }
 
   public isDirect(): boolean {
-    return this.mode === 'direct' && this.dc?.readyState === 'open';
+    return this.mode === 'direct' && this.wt !== null && this.writer !== null;
   }
 
   public canRetry(): boolean {
@@ -78,88 +83,60 @@ export class P2pTransport {
   }
 
   public getBufferedAmount(): number {
-    return this.dc?.bufferedAmount ?? 0;
+    return this.queuedBytes;
   }
 
-  /** Set passive non-P2P mode (local relay, or remote relay without P2P support). */
+  /** Set passive non-direct mode (local relay, or remote relay without direct support). */
   public setStaticMode(mode: 'local' | 'relay', reason?: string): void {
     this.stop(false);
     this.supported = false;
     this.updateState(mode, reason ? { fallbackReason: reason } : {});
   }
 
-  /** Begin priority hole punching for a newly established or restarted session. */
+  /** Begin priority direct WebTransport dial for a newly established or restarted session. */
   public start(bootstrap: P2pBootstrapConfig): void {
     this.stop(false);
     this.supported = bootstrap.enabled;
-    this.iceServers = bootstrap.iceServers;
-    this.connectTimeoutMs = bootstrap.connectTimeoutMs || P2P_CONNECT_TIMEOUT_MS;
     this.retryAttempts = 0;
 
     if (!bootstrap.enabled) {
-      this.updateState('relay');
+      this.updateState('relay', {});
       return;
     }
     if (!P2pTransport.isBrowserSupported()) {
       this.supported = false;
-      this.updateState('relay', { fallbackReason: 'webrtc_unsupported' });
+      this.updateState('relay', { fallbackReason: 'webtransport_unsupported' });
       this.callbacks.sendRelayTransport('relay', {
         sessionId: bootstrap.sessionId,
-        reason: 'webrtc_unsupported',
+        reason: 'webtransport_unsupported',
       });
       return;
     }
 
     this.updateState('connecting', {});
-    void this.beginAttempt(bootstrap.sessionId, true);
+    void this.beginAttempt(bootstrap, true);
   }
 
-  /** Attempt a fresh background P2P upgrade while staying live on relay. */
-  public retryNow(): void {
-    if (!this.canRetry()) return;
+  /** Handle a relay-issued retry bundle while staying live on relay. */
+  public handleRetryReady(bootstrap: P2pBootstrapConfig): void {
+    if (!bootstrap.enabled || !P2pTransport.isBrowserSupported()) return;
+    if (this.mode === 'direct') return;
+    this.supported = true;
     this.clearRetryTimer();
-    void this.beginAttempt(generateP2pSessionId(), false);
+    void this.beginAttempt(bootstrap, false);
   }
 
-  public handleSignal(sessionId: string, signal: P2pSignalPayload): void {
-    if (!this.pc || sessionId !== this.activeSessionId) return;
-    if (signal.kind === 'answer') {
-      const pc = this.pc;
-      void pc
-        .setRemoteDescription({ type: 'answer', sdp: signal.sdp })
-        .then(() => {
-          if (this.pc !== pc) return;
-          this.remoteDescSet = true;
-          const queued = this.earlyCandidates;
-          this.earlyCandidates = [];
-          for (const item of queued) {
-            void pc.addIceCandidate({ candidate: item.candidate, sdpMid: item.mid }).catch(() => {
-              // Ignore unsupported or stale remote ICE candidates.
-            });
-          }
-        })
-        .catch(() => {
-          if (this.pc === pc) this.failAttempt('answer_rejected');
-        });
-      return;
-    }
-    if (signal.kind === 'candidate') {
-      if (!this.remoteDescSet) {
-        this.earlyCandidates.push({ candidate: signal.candidate, mid: signal.mid });
-        return;
-      }
-      void this.pc
-        .addIceCandidate({ candidate: signal.candidate, sdpMid: signal.mid })
-        .catch(() => {
-          // Ignore candidates the browser's ICE agent rejects.
-        });
-    }
+  /** Request a fresh background direct-connect attempt while staying live on relay. */
+  public retryNow(): void {
+    if (!this.canRetry() || this.attemptInFlight) return;
+    this.clearRetryTimer();
+    this.callbacks.sendRelayRetry();
   }
 
   public handleCutover(sessionId: string): void {
-    if (sessionId !== this.activeSessionId || !this.dc || this.dc.readyState !== 'open') return;
+    if (sessionId !== this.activeSessionId || !this.wt || !this.writer) return;
     this.callbacks.onBeforeCutover();
-    if (!this.sendPackets(encodeP2pJson({ type: 'p2p_cutover_ack', sessionId }))) {
+    if (!this.sendPacket(encodeP2pStreamJson({ type: 'p2p_cutover_ack', sessionId }))) {
       this.failAttempt('cutover_send_failed');
       return;
     }
@@ -173,22 +150,23 @@ export class P2pTransport {
 
   public sendBinary(data: Uint8Array): boolean {
     if (!this.isDirect()) return false;
-    if (this.sendPackets(encodeP2pBinary(data))) return true;
+    if (this.sendPacket(encodeP2pStreamBinary(data))) return true;
     this.failAttempt('send_failed');
     return false;
   }
 
   public sendJson(msg: ClientJsonMessage): boolean {
     if (!this.isDirect()) return false;
-    if (this.sendPackets(encodeP2pJson(msg))) return true;
+    if (this.sendPacket(encodeP2pStreamJson(msg))) return true;
     this.failAttempt('send_failed');
     return false;
   }
 
   public stop(resetMode = true): void {
     this.clearAllTimers();
-    this.teardownPeer();
+    this.teardownTransport();
     this.activeSessionId = null;
+    this.attemptInFlight = false;
     if (resetMode) {
       this.supported = false;
       this.retryAttempts = 0;
@@ -196,176 +174,167 @@ export class P2pTransport {
     }
   }
 
-  private async beginAttempt(sessionId: string, isPriority: boolean): Promise<void> {
+  private async beginAttempt(bootstrap: P2pBootstrapConfig, isPriority: boolean): Promise<void> {
     this.clearAttemptTimers();
-    this.teardownPeer();
-    this.activeSessionId = sessionId;
-    this.remoteDescSet = false;
-    this.earlyCandidates = [];
-    this.assembler.reset();
+    this.teardownTransport();
+    this.activeSessionId = bootstrap.sessionId;
+    this.attemptInFlight = true;
+    this.decoder.reset();
 
-    let pc: RTCPeerConnection;
-    try {
-      pc = new RTCPeerConnection({ iceServers: this.iceServers });
-    } catch {
-      this.failAttempt('pc_init_failed');
+    const ctor = getWebTransportCtor();
+    if (!ctor) {
+      this.failAttempt('webtransport_unsupported');
       return;
     }
-    this.pc = pc;
+    const certHashBytes = decodeBase64Sha256(bootstrap.certHash);
+    if (!certHashBytes) {
+      this.failAttempt('invalid_cert_hash');
+      return;
+    }
+    const ordered = orderEndpoints(bootstrap.endpoints);
+    if (ordered.length === 0) {
+      this.failAttempt('no_endpoints');
+      return;
+    }
 
-    const dc = pc.createDataChannel(P2P_CHANNEL_LABEL, { ordered: true });
-    dc.binaryType = 'arraybuffer';
-    this.dc = dc;
-
+    const connectTimeoutMs = bootstrap.connectTimeoutMs || P2P_CONNECT_TIMEOUT_MS;
     if (isPriority) {
       this.priorityTimer = setTimeout(() => {
         this.priorityTimer = null;
-        if (this.activeSessionId !== sessionId || this.mode !== 'connecting') return;
+        if (this.activeSessionId !== bootstrap.sessionId || this.mode !== 'connecting') return;
         // Switch user onto relay after the short priority window while letting
-        // a slow STUN/ICE handshake finish for a few more seconds in background.
+        // an in-flight direct QUIC handshake finish in background.
         this.updateState('relay', { fallbackReason: 'timeout' });
-        this.callbacks.sendRelayTransport('relay', { sessionId, reason: 'timeout' });
-      }, this.connectTimeoutMs);
+        this.callbacks.sendRelayTransport('relay', {
+          sessionId: bootstrap.sessionId,
+          reason: 'priority_timeout',
+        });
+      }, connectTimeoutMs);
     }
 
     this.lateGraceTimer = setTimeout(() => {
       this.lateGraceTimer = null;
-      if (this.pc === pc && this.mode !== 'direct') {
+      if (this.activeSessionId === bootstrap.sessionId && this.mode !== 'direct') {
         this.failAttempt('timeout');
       }
-    }, this.connectTimeoutMs + LATE_OPEN_GRACE_MS);
+    }, connectTimeoutMs + LATE_OPEN_GRACE_MS);
 
-    pc.onicecandidate = (event) => {
-      if (this.pc !== pc) return;
-      const candidate = event.candidate?.candidate;
-      if (!candidate) return;
-      this.callbacks.sendRelaySignal(sessionId, {
-        kind: 'candidate',
-        candidate,
-        mid: event.candidate.sdpMid ?? '0',
-      });
-    };
+    const race = startEndpointRace(ctor, ordered, certHashBytes);
+    this.activeRace = race;
+    const winner = await race.promise;
+    if (this.activeRace === race) this.activeRace = null;
+    if (this.activeSessionId !== bootstrap.sessionId) {
+      winner?.wt.close();
+      return;
+    }
+    if (!winner) {
+      this.failAttempt('connect_failed');
+      return;
+    }
 
-    const handleConnectionState = () => {
-      if (this.pc !== pc) return;
-      const ice = pc.iceConnectionState;
-      const conn = pc.connectionState;
-      if (ice === 'failed' || conn === 'failed' || conn === 'closed') {
-        this.failAttempt('ice_failed');
-        return;
-      }
-      if (ice === 'disconnected' || conn === 'disconnected') {
-        if (!this.disconnectedTimer && this.mode === 'direct') {
-          this.disconnectedTimer = setTimeout(() => {
-            this.disconnectedTimer = null;
-            if (
-              this.pc === pc &&
-              (pc.iceConnectionState === 'disconnected' || pc.connectionState === 'disconnected')
-            ) {
-              this.failAttempt('ice_disconnected');
-            }
-          }, DISCONNECTED_GRACE_MS);
-        }
-        return;
-      }
-      if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
-        if (this.disconnectedTimer) {
-          clearTimeout(this.disconnectedTimer);
-          this.disconnectedTimer = null;
-        }
-      }
-    };
-    pc.oniceconnectionstatechange = handleConnectionState;
-    pc.onconnectionstatechange = handleConnectionState;
-
-    dc.onopen = () => {
-      if (this.dc !== dc) return;
-      this.assembler.reset();
-      if (!this.sendPackets(encodeP2pJson({ type: 'p2p_hello', sessionId }))) {
-        this.failAttempt('hello_send_failed');
-      }
-    };
-
-    dc.onmessage = (event) => {
-      if (this.dc !== dc) return;
-      void this.handleChannelData(sessionId, event.data);
-    };
-
-    dc.onclose = () => {
-      if (this.dc !== dc) return;
-      this.failAttempt('dc_closed');
-    };
-
-    dc.onerror = () => {
-      if (this.dc !== dc) return;
-      this.failAttempt('dc_error');
-    };
+    this.wt = winner.wt;
+    this.activeEndpoint = winner.endpoint;
+    const activeWt = winner.wt;
+    void activeWt.closed.then(
+      () => {
+        if (this.wt === activeWt) this.failAttempt('stream_closed');
+      },
+      () => {
+        if (this.wt === activeWt) this.failAttempt('stream_closed');
+      },
+    );
 
     try {
-      const offer = await pc.createOffer();
-      if (this.pc !== pc) return;
-      await pc.setLocalDescription(offer);
-      if (this.pc !== pc || !offer.sdp) return;
-      this.callbacks.sendRelaySignal(sessionId, { kind: 'offer', sdp: offer.sdp });
+      const bidi = await activeWt.createBidirectionalStream();
+      if (this.wt !== activeWt || this.activeSessionId !== bootstrap.sessionId) {
+        activeWt.close();
+        return;
+      }
+      this.reader = bidi.readable.getReader();
+      this.writer = bidi.writable.getWriter();
+      void this.readLoop(activeWt, bootstrap.sessionId, this.reader);
+      if (
+        !this.sendPacket(
+          encodeP2pStreamJson({
+            type: 'p2p_hello',
+            sessionId: bootstrap.sessionId,
+            token: bootstrap.token,
+          }),
+        )
+      ) {
+        this.failAttempt('hello_send_failed');
+      }
     } catch {
-      if (this.pc === pc) this.failAttempt('offer_failed');
+      if (this.wt === activeWt) this.failAttempt('stream_open_failed');
     }
   }
 
-  private async handleChannelData(sessionId: string, raw: unknown): Promise<void> {
-    const bytes = await readChannelBytes(raw);
-    if (!bytes) return;
-
-    let decoded: ReturnType<P2pFrameAssembler['push']>;
+  private async readLoop(
+    activeWt: BrowserWebTransport,
+    sessionId: string,
+    reader: ReadableStreamDefaultReader<Uint8Array>,
+  ): Promise<void> {
     try {
-      decoded = this.assembler.push(bytes);
+      while (this.wt === activeWt && this.activeSessionId === sessionId) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        let frames: ReturnType<P2pStreamDecoder['push']>;
+        try {
+          frames = this.decoder.push(value);
+        } catch {
+          if (this.wt === activeWt) this.failAttempt('frame_error');
+          return;
+        }
+        for (const frame of frames) {
+          if (this.wt !== activeWt) return;
+          if (frame.kind === 'binary') {
+            this.callbacks.onBinaryData(frame.data);
+            continue;
+          }
+          let msg: ServerJsonMessage | { type: 'p2p_ready'; sessionId?: string };
+          try {
+            msg = JSON.parse(frame.text);
+          } catch {
+            continue;
+          }
+          if (!msg || typeof msg !== 'object') continue;
+          if (msg.type === 'p2p_ready') {
+            if (msg.sessionId === sessionId) this.activateDirect(sessionId);
+            continue;
+          }
+          this.callbacks.onServerJson(msg as ServerJsonMessage);
+        }
+      }
     } catch {
-      this.failAttempt('frame_error');
-      return;
+      // QUIC stream reset or closed by peer.
     }
-    if (!decoded) return;
-
-    if (decoded.kind === 'binary') {
-      this.callbacks.onBinaryData(decoded.data);
-      return;
-    }
-
-    let msg: ServerJsonMessage | { type: 'p2p_ready'; sessionId?: string };
-    try {
-      msg = JSON.parse(decoded.text);
-    } catch {
-      return;
-    }
-    if (!msg || typeof msg !== 'object') return;
-    if (msg.type === 'p2p_ready') {
-      if (msg.sessionId === sessionId) this.activateDirect(sessionId);
-      return;
-    }
-    this.callbacks.onServerJson(msg as ServerJsonMessage);
+    if (this.wt === activeWt) this.failAttempt('stream_closed');
   }
 
   private activateDirect(sessionId: string): void {
     this.clearAttemptTimers();
     this.clearRetryTimer();
     this.retryAttempts = 0;
-    this.updateState('direct', {});
-    this.callbacks.sendRelayTransport('direct', { sessionId });
-
-    const pc = this.pc;
-    if (!pc) return;
-    void inspectSelectedPair(pc).then((info) => {
-      if (this.pc !== pc || this.mode !== 'direct') return;
-      this.updateState('direct', info);
-      this.callbacks.sendRelayTransport('direct', { sessionId, ...info });
-    });
+    this.attemptInFlight = false;
+    const info: P2pTransportDetails = {
+      protocol: 'quic',
+      ...(this.activeEndpoint
+        ? { endpointScope: this.activeEndpoint.scope, ipVersion: this.activeEndpoint.ipVersion }
+        : {}),
+    };
+    this.updateState('direct', info);
+    this.callbacks.sendRelayTransport('direct', { sessionId, ...info });
   }
 
   private failAttempt(reason: string): void {
     const sessionId = this.activeSessionId ?? undefined;
-    const shouldNotifyRelay = this.mode === 'connecting' || this.mode === 'direct';
+    const shouldNotifyRelay =
+      this.mode === 'connecting' || this.mode === 'direct' || Boolean(sessionId);
     this.clearAttemptTimers();
-    this.teardownPeer();
+    this.teardownTransport();
     this.activeSessionId = null;
+    this.attemptInFlight = false;
     this.updateState('relay', { fallbackReason: reason });
     if (shouldNotifyRelay) {
       this.callbacks.sendRelayTransport('relay', { sessionId, reason });
@@ -382,28 +351,34 @@ export class P2pTransport {
     this.retryAttempts += 1;
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
-      if (this.canRetry()) void this.beginAttempt(generateP2pSessionId(), false);
+      if (this.canRetry() && !this.attemptInFlight) this.callbacks.sendRelayRetry();
     }, delay);
   }
 
-  private sendPackets(packets: Uint8Array[]): boolean {
-    const dc = this.dc;
-    if (dc?.readyState !== 'open') return false;
-    if ((dc.bufferedAmount ?? 0) > MAX_DC_BUFFERED_BYTES) return false;
-    try {
-      for (const packet of packets) {
-        dc.send(packet as Uint8Array<ArrayBuffer>);
-      }
-      return true;
-    } catch {
-      return false;
-    }
+  private sendPacket(packet: Uint8Array): boolean {
+    const writer = this.writer;
+    const activeWt = this.wt;
+    if (!writer || !activeWt) return false;
+    if (this.queuedBytes + packet.byteLength > MAX_STREAM_BUFFERED_BYTES) return false;
+    this.queuedBytes += packet.byteLength;
+    this.writeChain = this.writeChain
+      .then(() => {
+        if (this.writer !== writer) return;
+        return writer.write(packet);
+      })
+      .catch(() => {
+        if (this.wt === activeWt) this.failAttempt('send_failed');
+      })
+      .finally(() => {
+        this.queuedBytes = Math.max(0, this.queuedBytes - packet.byteLength);
+      });
+    return true;
   }
 
   private updateState(mode: TransportMode, details: P2pTransportDetails = {}): void {
     const changed =
       this.mode !== mode ||
-      this.details.candidateType !== details.candidateType ||
+      this.details.endpointScope !== details.endpointScope ||
       this.details.protocol !== details.protocol ||
       this.details.ipVersion !== details.ipVersion ||
       this.details.fallbackReason !== details.fallbackReason;
@@ -412,57 +387,50 @@ export class P2pTransport {
     if (changed) this.callbacks.onStateChange(mode, { ...details });
   }
 
-  private teardownPeer(): void {
-    const dc = this.dc;
-    const pc = this.pc;
-    this.dc = null;
-    this.pc = null;
-    this.remoteDescSet = false;
-    this.earlyCandidates = [];
-    this.assembler.reset();
-    if (dc) {
-      dc.onopen = null;
-      dc.onmessage = null;
-      dc.onclose = null;
-      dc.onerror = null;
-      try {
-        dc.close();
-      } catch {
-        // Channel already closed.
-      }
+  private teardownTransport(): void {
+    const race = this.activeRace;
+    this.activeRace = null;
+    race?.cancel();
+
+    const reader = this.reader;
+    const writer = this.writer;
+    const wt = this.wt;
+    this.reader = null;
+    this.writer = null;
+    this.wt = null;
+    this.activeEndpoint = null;
+    this.queuedBytes = 0;
+    this.decoder.reset();
+
+    if (reader) {
+      reader.cancel().catch(() => {
+        // Reader already closed.
+      });
     }
-    if (pc) {
-      pc.onicecandidate = null;
-      pc.oniceconnectionstatechange = null;
-      pc.onconnectionstatechange = null;
+    if (writer) {
+      writer.abort().catch(() => {
+        // Writer already closed.
+      });
+    }
+    if (wt) {
       try {
-        pc.close();
+        wt.close();
       } catch {
-        // PeerConnection already closed.
+        // Transport already closed.
       }
     }
   }
 
   private clearAttemptTimers(): void {
-    if (this.priorityTimer) {
-      clearTimeout(this.priorityTimer);
-      this.priorityTimer = null;
-    }
-    if (this.lateGraceTimer) {
-      clearTimeout(this.lateGraceTimer);
-      this.lateGraceTimer = null;
-    }
-    if (this.disconnectedTimer) {
-      clearTimeout(this.disconnectedTimer);
-      this.disconnectedTimer = null;
-    }
+    if (this.priorityTimer) clearTimeout(this.priorityTimer);
+    if (this.lateGraceTimer) clearTimeout(this.lateGraceTimer);
+    this.priorityTimer = null;
+    this.lateGraceTimer = null;
   }
 
   private clearRetryTimer(): void {
-    if (this.retryTimer) {
-      clearTimeout(this.retryTimer);
-      this.retryTimer = null;
-    }
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
   }
 
   private clearAllTimers(): void {

@@ -1,37 +1,37 @@
-// Per-stream WebRTC DataChannel peer manager on the host connector.
+// Per-stream direct WebTransport (HTTP/3 QUIC) peer state machine on the host.
 //
-// Each browser window gets its own PeerConnection when P2P is negotiated:
-//   - p2p_pending : initial priority hole-punching window; PTY output is held
-//                   briefly so 0 bytes traverse the relay when P2P connects.
-//   - direct      : DataChannel open and authenticated; PTY I/O and session
-//                   JSON travel peer-to-peer over 16 KiB framed SCTP chunks.
+// Each browser window transitions cleanly across four states:
+//   - p2p_pending : initial priority direct-connect window; PTY output is held
+//                   briefly so 0 bytes traverse the relay when QUIC opens.
+//   - direct      : WebTransport bidirectional stream open and authenticated;
+//                   PTY I/O and session JSON travel peer-to-peer over framed QUIC.
 //   - cutover     : transitioning an already-relayed stream onto a newly opened
-//                   DataChannel behind an ordered `p2p_cutover` barrier on WS.
+//                   WebTransport stream behind an ordered `p2p_cutover` barrier.
 //   - relay       : standard WebSocket relay path.
 
 import {
-  DEFAULT_ICE_SERVERS,
-  type IceServerConfig,
-  P2P_CHANNEL_LABEL,
-  P2pFrameAssembler,
-  type RelayP2pSignalMessage,
+  CAPABILITY,
+  type P2pDirectEndpoint,
+  P2pStreamDecoder,
+  type RelayP2pPrepareMessage,
   type RelayP2pTransportMessage,
-  encodeP2pBinary,
-  encodeP2pJson,
+  encodeP2pStreamBinary,
+  encodeP2pStreamJson,
   isValidP2pSessionId,
-  sanitizeIceServers,
+  isValidP2pToken,
 } from 'herdr-remote-relay/protocol';
+import { DirectEndpointHost } from './p2p-endpoint-host.js';
 import {
-  type NativeDataChannel,
-  type NativePeerConnection,
+  type DirectServerFactory,
+  type DirectTransportStream,
   P2P_DIRECT_HOST_TYPES,
-  type PeerConnectionFactory,
-  addCandidateSafe,
-  closeChannelAndPeer,
-  loadPeerConnectionFactory,
+  createDirectTransportServer,
+  isDirectTransportAvailable,
+  isHostP2pEnabled,
   packRelayOutput,
+  parseJsonObject,
+  timingSafeTokenEquals,
   toBrowserJsonPayload,
-  toNativeIceServers,
 } from './p2p-loader.js';
 import { streamOf } from './wire.js';
 
@@ -39,10 +39,12 @@ import { streamOf } from './wire.js';
 const PENDING_SAFETY_TIMEOUT_MS = 5_000;
 /** Max time to hold PTY output waiting for the browser's cutover ack. */
 const CUTOVER_TIMEOUT_MS = 2_000;
+/** Time a newly connected QUIC stream has to present a valid `p2p_hello`. */
+const HELLO_AUTH_TIMEOUT_MS = 4_000;
+/** Single-use session token validity window. */
+const AUTH_TOKEN_TTL_MS = 30_000;
 /** Cap buffered output during p2p_pending / cutover so bursts never bloat RAM. */
 const MAX_HOLD_BUFFER_BYTES = 4 * 1024 * 1024;
-/** Drop a stalled DataChannel if its SCTP send queue backs up past this limit. */
-const MAX_DC_BUFFERED_BYTES = 16 * 1024 * 1024;
 
 type StreamTransportState = 'p2p_pending' | 'direct' | 'cutover' | 'relay';
 
@@ -51,18 +53,19 @@ interface BufferedOutput {
   streamIndex: number | null;
 }
 
+interface PendingAuth {
+  streamId: string;
+  token: string;
+  expiresAt: number;
+}
+
 interface StreamPeer {
   streamId: string;
   state: StreamTransportState;
   sessionId: string | null;
-  iceServers: IceServerConfig[];
-  pc: NativePeerConnection | null;
-  dc: NativeDataChannel | null;
-  pcSessionId: string | null;
-  remoteDescSet: boolean;
+  stream: DirectTransportStream | null;
+  streamSessionId: string | null;
   authenticated: boolean;
-  earlyCandidates: Array<{ candidate: string; mid: string }>;
-  assembler: P2pFrameAssembler;
   heldOutput: BufferedOutput[];
   heldBytes: number;
   pendingTimer: NodeJS.Timeout | null;
@@ -78,109 +81,131 @@ export interface P2pPeersLink {
 
 export interface P2pPeersOptions {
   enabled?: boolean;
-  peerFactory?: PeerConnectionFactory | null;
+  directPort?: number;
+  customDirectUrls?: string;
+  serverFactory?: DirectServerFactory | null;
+  /** Skip live STUN / NAT-PMP probes (used by unit tests with injected servers). */
+  disableDiscovery?: boolean;
+  /** Override discovered endpoints (used by tests). */
+  staticEndpoints?: P2pDirectEndpoint[];
   pendingSafetyTimeoutMs?: number;
   cutoverTimeoutMs?: number;
   maxPayloadBytes?: number;
+  debug?: boolean;
 }
 
 export class P2pPeers {
-  private readonly factory: PeerConnectionFactory | null;
+  private readonly host: DirectEndpointHost;
   private readonly peers = new Map<string, StreamPeer>();
-  private defaultIceServers: IceServerConfig[] = [...DEFAULT_ICE_SERVERS];
+  private readonly pendingAuth = new Map<string, PendingAuth>();
   private readonly pendingSafetyTimeoutMs: number;
   private readonly cutoverTimeoutMs: number;
   private readonly maxPayloadBytes: number;
+  private readonly debugEnabled: boolean;
 
   constructor(
     private readonly link: P2pPeersLink,
     options: P2pPeersOptions = {},
   ) {
-    if (options.enabled === false) this.factory = null;
-    else if (options.peerFactory !== undefined) this.factory = options.peerFactory;
-    else this.factory = loadPeerConnectionFactory();
+    const serverFactory =
+      options.enabled === false || !isHostP2pEnabled()
+        ? null
+        : options.serverFactory !== undefined
+          ? options.serverFactory
+          : isDirectTransportAvailable()
+            ? createDirectTransportServer
+            : null;
+    this.debugEnabled = options.debug ?? process.env.HERDR_REMOTE_P2P_DEBUG === '1';
+    this.host = new DirectEndpointHost({
+      serverFactory,
+      directPort: options.directPort,
+      customDirectUrls: options.customDirectUrls ?? process.env.HERDR_REMOTE_DIRECT_URL,
+      disableDiscovery: options.disableDiscovery,
+      staticEndpoints: options.staticEndpoints,
+      onPublish: (certHash, endpoints) =>
+        this.link.sendRelayJson({ type: 'host_p2p_endpoints', certHash, endpoints }),
+      onStream: (stream) => this.handleIncomingStream(stream),
+      log: (msg) => this.log(msg),
+    });
     this.pendingSafetyTimeoutMs = options.pendingSafetyTimeoutMs ?? PENDING_SAFETY_TIMEOUT_MS;
     this.cutoverTimeoutMs = options.cutoverTimeoutMs ?? CUTOVER_TIMEOUT_MS;
     this.maxPayloadBytes = options.maxPayloadBytes ?? 5 * 1024 * 1024;
   }
 
   get available(): boolean {
-    return this.factory !== null;
+    return this.host.available;
   }
 
-  setDefaultIceServers(servers: unknown): void {
-    const sanitized = sanitizeIceServers(servers);
-    if (sanitized.length > 0 || Array.isArray(servers)) this.defaultIceServers = sanitized;
+  get serverInfo(): { port: number; certHash: string } | null {
+    return this.host.serverInfo;
+  }
+
+  onRelayReady(message: { capabilities?: unknown; iceServers?: unknown }): Promise<void> {
+    const caps = Array.isArray(message.capabilities) ? message.capabilities : [];
+    if (!caps.includes(CAPABILITY.p2pWebtransport) && message.iceServers === undefined) {
+      return Promise.resolve();
+    }
+    return this.host.startOrPublish(message.iceServers);
   }
 
   initSession(
     streamId: string,
-    opts: { p2pPending?: boolean; p2pSessionId?: string; iceServers?: IceServerConfig[] } = {},
+    opts: {
+      p2pPending?: boolean;
+      p2pSessionId?: string;
+      p2pToken?: string;
+      clientIp?: string;
+      iceServers?: unknown;
+    } = {},
   ): void {
     this.drop(streamId);
+    if (opts.iceServers !== undefined) this.host.setStunServers(opts.iceServers);
     const pending = Boolean(
-      opts.p2pPending && this.factory && isValidP2pSessionId(opts.p2pSessionId),
+      opts.p2pPending &&
+        this.host.available &&
+        isValidP2pSessionId(opts.p2pSessionId) &&
+        isValidP2pToken(opts.p2pToken),
     );
     const peer: StreamPeer = {
       streamId,
       state: pending ? 'p2p_pending' : 'relay',
       sessionId: pending ? (opts.p2pSessionId as string) : null,
-      iceServers: Array.isArray(opts.iceServers)
-        ? sanitizeIceServers(opts.iceServers)
-        : this.defaultIceServers,
-      pc: null,
-      dc: null,
-      pcSessionId: null,
-      remoteDescSet: false,
+      stream: null,
+      streamSessionId: null,
       authenticated: false,
-      earlyCandidates: [],
-      assembler: new P2pFrameAssembler(),
       heldOutput: [],
       heldBytes: 0,
       pendingTimer: null,
       cutoverTimer: null,
     };
     this.peers.set(streamId, peer);
-    if (pending) {
-      peer.pendingTimer = setTimeout(() => {
-        peer.pendingTimer = null;
-        if (this.peers.get(streamId) === peer && peer.state === 'p2p_pending') {
-          this.fallbackToRelay(peer, false);
-        }
-      }, this.pendingSafetyTimeoutMs);
-      peer.pendingTimer.unref?.();
-    }
+    if (!pending || !opts.p2pSessionId || !opts.p2pToken) return;
+    this.registerPendingAuth(streamId, opts.p2pSessionId, opts.p2pToken);
+    this.host.pokeClient(opts.clientIp);
+    peer.pendingTimer = setTimeout(() => {
+      peer.pendingTimer = null;
+      if (this.peers.get(streamId) === peer && peer.state === 'p2p_pending') {
+        this.fallbackToRelay(peer, false);
+      }
+    }, this.pendingSafetyTimeoutMs);
+    peer.pendingTimer.unref?.();
   }
 
   getState(streamId: string): StreamTransportState {
     return this.peers.get(streamId)?.state ?? 'relay';
   }
 
-  handleSignal(message: RelayP2pSignalMessage): void {
-    if (!this.factory) return;
+  handlePrepare(message: RelayP2pPrepareMessage): void {
+    if (!this.host.available) return;
     const streamId = streamOf(message);
-    if (!streamId || !isValidP2pSessionId(message.sessionId)) return;
-    const peer = this.peers.get(streamId);
-    if (!peer) return;
-
-    const { sessionId, signal } = message;
-    if (signal.kind === 'offer') {
-      this.acceptOffer(peer, sessionId, signal.sdp);
+    if (!streamId || !isValidP2pSessionId(message.sessionId) || !isValidP2pToken(message.token)) {
       return;
     }
-    if (signal.kind === 'candidate') {
-      if (peer.pcSessionId !== sessionId) {
-        if (peer.sessionId === sessionId || !peer.pc) {
-          peer.earlyCandidates.push({ candidate: signal.candidate, mid: signal.mid });
-        }
-        return;
-      }
-      if (!peer.remoteDescSet) {
-        peer.earlyCandidates.push({ candidate: signal.candidate, mid: signal.mid });
-        return;
-      }
-      addCandidateSafe(peer.pc, signal.candidate, signal.mid);
-    }
+    const peer = this.peers.get(streamId);
+    if (!peer) return;
+    peer.sessionId = message.sessionId;
+    this.registerPendingAuth(streamId, message.sessionId, message.token);
+    this.host.pokeClient(message.clientIp);
   }
 
   handleTransport(message: RelayP2pTransportMessage): void {
@@ -188,12 +213,20 @@ export class P2pPeers {
     if (!streamId) return;
     const peer = this.peers.get(streamId);
     if (!peer || message.mode !== 'relay') return;
-    const closeAttempt =
+    const keepPendingAuth =
+      message.reason === 'priority_timeout' &&
+      Boolean(message.sessionId) &&
+      peer.state === 'p2p_pending';
+    if (!keepPendingAuth && message.sessionId) {
+      this.pendingAuth.delete(message.sessionId);
+    }
+    const closeStream =
       !message.sessionId ||
       peer.state === 'direct' ||
       peer.state === 'cutover' ||
-      (peer.pcSessionId === message.sessionId && message.reason !== 'timeout');
-    this.fallbackToRelay(peer, closeAttempt);
+      (!keepPendingAuth && peer.streamSessionId === message.sessionId);
+    if (message.reason) this.log(`stream ${streamId} -> relay (${message.reason})`);
+    this.fallbackToRelay(peer, closeStream);
   }
 
   sendOutput(streamId: string, payload: Buffer, streamIndex: number | null): void {
@@ -212,7 +245,7 @@ export class P2pPeers {
       peer.heldBytes += payload.length;
       return;
     }
-    if (!this.sendDirectPackets(peer, encodeP2pBinary(payload))) {
+    if (!this.sendDirectPacket(peer, encodeP2pStreamBinary(payload))) {
       this.fallbackToRelay(peer, true);
       this.link.sendRelayFrame(packRelayOutput(streamId, payload, streamIndex));
     }
@@ -228,7 +261,7 @@ export class P2pPeers {
         if (peer && peer.state === 'direct') {
           const browserPayload = toBrowserJsonPayload(record);
           if (!browserPayload) return;
-          if (this.sendDirectPackets(peer, encodeP2pJson(browserPayload))) return;
+          if (this.sendDirectPacket(peer, encodeP2pStreamJson(browserPayload))) return;
           this.fallbackToRelay(peer, true);
         }
       }
@@ -238,189 +271,165 @@ export class P2pPeers {
 
   sendDirectJson(streamId: string, payload: unknown): void {
     const peer = this.peers.get(streamId);
-    if (!peer?.dc?.isOpen()) return;
-    if (!this.sendDirectPackets(peer, encodeP2pJson(payload))) this.fallbackToRelay(peer, true);
+    if (!peer?.stream) return;
+    if (!this.sendDirectPacket(peer, encodeP2pStreamJson(payload))) {
+      this.fallbackToRelay(peer, true);
+    }
   }
 
   drop(streamId: string): void {
     const peer = this.peers.get(streamId);
     if (!peer) return;
     this.peers.delete(streamId);
-    this.clearTimers(peer);
-    this.closeNativePeer(peer);
+    this.clearPeerAuth(streamId);
+    this.clearPeerTimers(peer);
+    this.closePeerStream(peer);
     peer.heldOutput = [];
     peer.heldBytes = 0;
   }
 
   stopAll(): void {
     for (const streamId of [...this.peers.keys()]) this.drop(streamId);
+    this.pendingAuth.clear();
+    this.host.stop();
   }
 
-  private acceptOffer(peer: StreamPeer, sessionId: string, sdp: string): void {
-    if (!this.factory) return;
-    this.closeNativePeer(peer);
-    if (peer.state === 'direct' || peer.state === 'cutover') this.fallbackToRelay(peer, false);
-    peer.sessionId = sessionId;
-    peer.pcSessionId = sessionId;
-    peer.remoteDescSet = false;
-    peer.authenticated = false;
-    peer.assembler.reset();
-
-    let pc: NativePeerConnection;
-    try {
-      pc = this.factory(`herdr-${peer.streamId}`, {
-        iceServers: toNativeIceServers(peer.iceServers),
-        enableIceTcp: true,
-      });
-    } catch (error) {
-      process.stderr.write(
-        `herdr-remote host connector: failed to create PeerConnection: ${(error as Error).message}\n`,
-      );
-      this.fallbackToRelay(peer, true);
-      return;
+  private registerPendingAuth(streamId: string, sessionId: string, token: string): void {
+    const now = Date.now();
+    for (const [sid, auth] of this.pendingAuth) {
+      if (auth.expiresAt <= now) this.pendingAuth.delete(sid);
     }
-    peer.pc = pc;
+    this.clearPeerAuth(streamId);
+    this.pendingAuth.set(sessionId, { streamId, token, expiresAt: now + AUTH_TOKEN_TTL_MS });
+  }
 
-    pc.onLocalDescription((answerSdp, type) => {
-      if (peer.pc !== pc) return;
-      this.link.sendRelayJson({
-        type: 'p2p_signal',
-        clientId: peer.streamId,
-        streamId: peer.streamId,
-        sessionId,
-        signal: { kind: type === 'offer' ? 'offer' : 'answer', sdp: answerSdp },
-      });
-    });
+  private clearPeerAuth(streamId: string): void {
+    for (const [sid, auth] of this.pendingAuth) {
+      if (auth.streamId === streamId) this.pendingAuth.delete(sid);
+    }
+  }
 
-    pc.onLocalCandidate((candidate, mid) => {
-      if (peer.pc !== pc || !candidate) return;
-      this.link.sendRelayJson({
-        type: 'p2p_signal',
-        clientId: peer.streamId,
-        streamId: peer.streamId,
-        sessionId,
-        signal: { kind: 'candidate', candidate, mid: mid || '0' },
-      });
-    });
+  private handleIncomingStream(stream: DirectTransportStream): void {
+    const decoder = new P2pStreamDecoder();
+    let boundPeer: StreamPeer | null = null;
+    let boundSessionId: string | null = null;
+    const authTimer = setTimeout(() => {
+      if (!boundPeer) stream.close();
+    }, HELLO_AUTH_TIMEOUT_MS);
+    authTimer.unref?.();
 
-    const handleFailure = (state: string) => {
-      if (peer.pc === pc && (state === 'failed' || state === 'closed')) {
-        this.fallbackToRelay(peer, true);
-      }
+    const failStream = () => {
+      clearTimeout(authTimer);
+      stream.close();
+      if (boundPeer?.stream === stream) this.fallbackToRelay(boundPeer, true);
     };
-    pc.onStateChange(handleFailure);
-    pc.onIceStateChange(handleFailure);
-
-    pc.onDataChannel((dc) => {
-      if (peer.pc !== pc || dc.getLabel() !== P2P_CHANNEL_LABEL) {
-        closeChannelAndPeer(dc, null);
+    stream.onClose(() => {
+      clearTimeout(authTimer);
+      if (boundPeer?.stream === stream) this.fallbackToRelay(boundPeer, true);
+    });
+    stream.onData((chunk) => {
+      let frames: ReturnType<P2pStreamDecoder['push']>;
+      try {
+        frames = decoder.push(chunk);
+      } catch {
+        failStream();
         return;
       }
-      peer.dc = dc;
-      peer.assembler.reset();
-      dc.onMessage((raw) => {
-        if (peer.dc === dc) this.handleChannelMessage(peer, sessionId, raw);
-      });
-      dc.onClosed(() => {
-        if (peer.dc === dc) this.fallbackToRelay(peer, true);
-      });
-      dc.onError(() => {
-        if (peer.dc === dc) this.fallbackToRelay(peer, true);
-      });
+      for (const frame of frames) {
+        if (!boundPeer) {
+          const matched = frame.kind === 'json' ? this.authenticateHello(frame.text) : null;
+          if (!matched) {
+            failStream();
+            return;
+          }
+          clearTimeout(authTimer);
+          boundPeer = matched.peer;
+          boundSessionId = matched.sessionId;
+          this.attachAuthenticatedStream(boundPeer, boundSessionId, stream);
+        } else if (boundPeer.stream !== stream) {
+          return;
+        } else if (frame.kind === 'binary') {
+          if (boundPeer.authenticated && frame.data.byteLength <= this.maxPayloadBytes) {
+            this.link.onClientBinary(boundPeer.streamId, Buffer.from(frame.data));
+          }
+        } else {
+          this.handleAuthenticatedJson(boundPeer, boundSessionId as string, frame.text);
+        }
+      }
     });
-
-    try {
-      pc.setRemoteDescription(sdp, 'offer');
-      peer.remoteDescSet = true;
-    } catch {
-      this.fallbackToRelay(peer, true);
-      return;
-    }
-
-    const queued = peer.earlyCandidates;
-    peer.earlyCandidates = [];
-    for (const item of queued) addCandidateSafe(pc, item.candidate, item.mid);
   }
 
-  private handleChannelMessage(
+  private authenticateHello(rawText: string): { peer: StreamPeer; sessionId: string } | null {
+    const parsed = parseJsonObject(rawText);
+    if (
+      parsed?.type !== 'p2p_hello' ||
+      !isValidP2pSessionId(parsed.sessionId) ||
+      !isValidP2pToken(parsed.token)
+    ) {
+      return null;
+    }
+    const auth = this.pendingAuth.get(parsed.sessionId);
+    if (!auth) return null;
+    this.pendingAuth.delete(parsed.sessionId);
+    if (auth.expiresAt <= Date.now() || !timingSafeTokenEquals(auth.token, parsed.token)) {
+      return null;
+    }
+    const peer = this.peers.get(auth.streamId);
+    return peer ? { peer, sessionId: parsed.sessionId } : null;
+  }
+
+  private attachAuthenticatedStream(
     peer: StreamPeer,
     sessionId: string,
-    raw: string | Buffer | ArrayBuffer,
+    stream: DirectTransportStream,
   ): void {
-    const bytes =
-      typeof raw === 'string'
-        ? Buffer.from(raw, 'utf8')
-        : Buffer.isBuffer(raw)
-          ? raw
-          : new Uint8Array(raw);
-    let decoded: ReturnType<P2pFrameAssembler['push']>;
-    try {
-      decoded = peer.assembler.push(bytes);
-    } catch {
-      this.fallbackToRelay(peer, true);
-      return;
-    }
-    if (!decoded) return;
+    this.closePeerStream(peer);
+    peer.stream = stream;
+    peer.streamSessionId = sessionId;
+    peer.authenticated = true;
+    this.log(`direct WebTransport authenticated for ${peer.streamId} (${stream.peerAddress})`);
+    if (peer.state === 'p2p_pending') this.activateDirect(peer, sessionId, true);
+    else if (peer.state === 'relay') this.beginCutover(peer, sessionId);
+  }
 
-    if (decoded.kind === 'binary') {
-      if (peer.authenticated && decoded.data.byteLength <= this.maxPayloadBytes) {
-        this.link.onClientBinary(peer.streamId, Buffer.from(decoded.data));
-      }
-      return;
-    }
-
-    let parsed: { type?: unknown; sessionId?: unknown } | null = null;
-    try {
-      parsed = JSON.parse(decoded.text);
-    } catch {
-      return;
-    }
-    if (!parsed || typeof parsed !== 'object') return;
-
-    if (parsed.type === 'p2p_hello') {
-      if (parsed.sessionId !== sessionId) return;
-      peer.authenticated = true;
-      if (peer.state === 'p2p_pending') this.activateDirect(peer, sessionId, true);
-      else if (peer.state === 'relay') this.beginCutover(peer, sessionId);
-      return;
-    }
+  private handleAuthenticatedJson(peer: StreamPeer, sessionId: string, rawText: string): void {
+    const parsed = parseJsonObject(rawText);
+    if (!parsed) return;
     if (parsed.type === 'p2p_cutover_ack') {
       if (parsed.sessionId === sessionId && peer.state === 'cutover') {
         this.activateDirect(peer, sessionId, false);
       }
       return;
     }
-    if (peer.authenticated) this.link.onClientJson(peer.streamId, decoded.text);
+    if (peer.authenticated) this.link.onClientJson(peer.streamId, rawText);
   }
 
   private activateDirect(peer: StreamPeer, sessionId: string, sendReady: boolean): void {
-    this.clearTimers(peer);
+    this.clearPeerTimers(peer);
     peer.state = 'direct';
     if (
       sendReady &&
-      !this.sendDirectPackets(peer, encodeP2pJson({ type: 'p2p_ready', sessionId }))
+      !this.sendDirectPacket(peer, encodeP2pStreamJson({ type: 'p2p_ready', sessionId }))
     ) {
       this.fallbackToRelay(peer, true);
       return;
     }
-    const buffered = peer.heldOutput;
-    peer.heldOutput = [];
+    const buffered = peer.heldOutput.splice(0);
     peer.heldBytes = 0;
     for (let i = 0; i < buffered.length; i += 1) {
-      if (!this.sendDirectPackets(peer, encodeP2pBinary(buffered[i].payload))) {
-        this.fallbackToRelay(peer, true);
-        for (let j = i; j < buffered.length; j += 1) {
-          this.link.sendRelayFrame(
-            packRelayOutput(peer.streamId, buffered[j].payload, buffered[j].streamIndex),
-          );
-        }
-        return;
+      if (this.sendDirectPacket(peer, encodeP2pStreamBinary(buffered[i].payload))) continue;
+      this.fallbackToRelay(peer, true);
+      for (let j = i; j < buffered.length; j += 1) {
+        this.link.sendRelayFrame(
+          packRelayOutput(peer.streamId, buffered[j].payload, buffered[j].streamIndex),
+        );
       }
+      return;
     }
   }
 
   private beginCutover(peer: StreamPeer, sessionId: string): void {
-    this.clearTimers(peer);
+    this.clearPeerTimers(peer);
     peer.state = 'cutover';
     this.link.sendRelayJson({
       type: 'p2p_cutover',
@@ -437,51 +446,42 @@ export class P2pPeers {
     peer.cutoverTimer.unref?.();
   }
 
-  private fallbackToRelay(peer: StreamPeer, closePeer: boolean): void {
-    this.clearTimers(peer);
+  private fallbackToRelay(peer: StreamPeer, closeStream: boolean): void {
+    this.clearPeerTimers(peer);
     peer.state = 'relay';
-    if (closePeer) this.closeNativePeer(peer);
-    const buffered = peer.heldOutput;
-    peer.heldOutput = [];
+    if (closeStream) this.closePeerStream(peer);
+    const buffered = peer.heldOutput.splice(0);
     peer.heldBytes = 0;
     for (const item of buffered) {
       this.link.sendRelayFrame(packRelayOutput(peer.streamId, item.payload, item.streamIndex));
     }
   }
 
-  private sendDirectPackets(peer: StreamPeer, packets: Uint8Array[]): boolean {
-    const dc = peer.dc;
-    if (!dc?.isOpen() || dc.bufferedAmount() > MAX_DC_BUFFERED_BYTES) return false;
+  private sendDirectPacket(peer: StreamPeer, packet: Uint8Array): boolean {
+    if (!peer.stream) return false;
     try {
-      for (const packet of packets) {
-        if (!dc.sendMessageBinary(packet)) return false;
-      }
-      return true;
+      return peer.stream.send(packet);
     } catch {
       return false;
     }
   }
 
-  private clearTimers(peer: StreamPeer): void {
-    if (peer.pendingTimer) {
-      clearTimeout(peer.pendingTimer);
-      peer.pendingTimer = null;
-    }
-    if (peer.cutoverTimer) {
-      clearTimeout(peer.cutoverTimer);
-      peer.cutoverTimer = null;
-    }
+  private closePeerStream(peer: StreamPeer): void {
+    const stream = peer.stream;
+    peer.stream = null;
+    peer.streamSessionId = null;
+    peer.authenticated = false;
+    stream?.close();
   }
 
-  private closeNativePeer(peer: StreamPeer): void {
-    const { dc, pc } = peer;
-    peer.dc = null;
-    peer.pc = null;
-    peer.pcSessionId = null;
-    peer.remoteDescSet = false;
-    peer.authenticated = false;
-    peer.earlyCandidates = [];
-    peer.assembler.reset();
-    closeChannelAndPeer(dc, pc);
+  private clearPeerTimers(peer: StreamPeer): void {
+    if (peer.pendingTimer) clearTimeout(peer.pendingTimer);
+    if (peer.cutoverTimer) clearTimeout(peer.cutoverTimer);
+    peer.pendingTimer = null;
+    peer.cutoverTimer = null;
+  }
+
+  private log(message: string): void {
+    if (this.debugEnabled) process.stderr.write(`herdr-remote p2p: ${message}\n`);
   }
 }

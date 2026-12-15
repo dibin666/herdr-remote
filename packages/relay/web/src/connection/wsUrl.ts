@@ -5,11 +5,25 @@ import { WS_CLIENT_PATH } from '@protocol/messages';
 /** Messages that always travel on the relay WebSocket (auth, signaling, control). */
 export const RELAY_ONLY_CLIENT_TYPES = new Set([
   'hello',
-  'p2p_signal',
+  'p2p_retry',
   'p2p_transport',
   'claim_control',
   'release_control',
 ]);
+
+export async function readSocketBinary(raw: unknown): Promise<Uint8Array | null> {
+  if (ArrayBuffer.isView(raw)) {
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  }
+  if (typeof Blob !== 'undefined' && raw instanceof Blob) {
+    try {
+      return new Uint8Array(await raw.arrayBuffer());
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
 
 export function resolveWsUrl(configuredUrl: string): string {
   if (/^wss?:\/\//i.test(configuredUrl)) {

@@ -55,6 +55,30 @@ function installedDependencies(manifest: Manifest): [string, string][] {
   return Object.entries(manifest.dependencies ?? {}).filter(([name]) => !bundled.has(name));
 }
 
+function hasInstalledDependency(
+  resolve: NodeJS.RequireResolve,
+  target: string,
+  name: string,
+): boolean {
+  try {
+    resolve(`${name}/package.json`);
+    return true;
+  } catch (error) {
+    // ESM packages whose "exports" map omits "./package.json" throw
+    // ERR_PACKAGE_PATH_NOT_EXPORTED even when installed on disk.
+    if ((error as NodeJS.ErrnoException)?.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') return false;
+  }
+  let dir = target;
+  for (;;) {
+    if (fs.existsSync(path.join(dir, 'node_modules', ...name.split('/'), 'package.json'))) {
+      return true;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return false;
+    dir = parent;
+  }
+}
+
 /**
  * Whether the release can run on the dependencies installed for this one:
  * each one it asks npm for is asked for identically here and resolves.
@@ -64,12 +88,7 @@ function dependenciesMatch(current: Manifest, next: Manifest, target: string): b
   const resolve = createRequire(path.join(target, 'package.json')).resolve;
   return installedDependencies(next).every(([name, range]) => {
     if (current.dependencies?.[name] !== range) return false;
-    try {
-      resolve(`${name}/package.json`);
-      return true;
-    } catch {
-      return false;
-    }
+    return hasInstalledDependency(resolve, target, name);
   });
 }
 

@@ -929,43 +929,55 @@ status endpoints list each host's `version`, falling back to the `current` of
 its last `update_status`, and `latestVersion` when that status found a newer
 release; the operator board shows both.
 
-## Direct WebRTC P2P (`p2p_webrtc`)
+## Direct WebTransport (`p2p_webtransport`)
 
 When the relay runs in `remote` mode (or with `RELAY_P2P_ENABLED=1`) and both
-the host connector and browser advertise `"p2p_webrtc"` in their `capabilities`,
-the relay acts as a signaling and fallback server:
+the host connector and browser advertise `"p2p_webtransport"` in their
+`capabilities`, the relay coordinates direct HTTP/3 QUIC (WebTransport)
+connections and serves as the automatic fallback path (no WebRTC):
 
-1. **Bootstrap**: `ready` (and `session_restarted`) carries `relayMode` and a
-   `p2p` block (`{ enabled, sessionId, iceServers, connectTimeoutMs }`). The
-   matching `session_start` sent to the host carries `p2pPending: true`,
-   `p2pSessionId`, and `iceServers`, instructing the host to briefly hold early
-   PTY output so zero data bytes traverse the relay when hole punching succeeds.
-2. **Trickle ICE signaling**: The browser creates the `"herdr-v1"` ordered
-   reliable DataChannel and SDP offer, exchanging `{ type: "p2p_signal",
-   sessionId, signal }` (`offer`, `answer`, `candidate`) over the authenticated
-   relay WebSockets. The host enables dual-stack IPv4/IPv6, STUN (`srflx`),
-   LAN host candidates, and ICE-TCP (`enableIceTcp: true`).
-3. **Priority activation & ordered cutover**: Once the DataChannel opens, the
-   browser sends `{ type: "p2p_hello", sessionId }` inside the channel.
-   - If the host is still in `p2p_pending`, it replies `{ type: "p2p_ready",
-     sessionId }` on the DataChannel and flushes buffered PTY output directly.
+1. **Host advertisement**: The host starts a shared dual-stack UDP HTTP/3
+   WebTransport server (`Http3Server`) with an ephemeral 10-day self-signed
+   ECDSA P-256 certificate (rotated every 7 days) and sends
+   `{ type: "host_p2p_endpoints", certHash, endpoints }` to the relay.
+   `certHash` is the base64 SHA-256 digest of the DER certificate (for browser
+   `serverCertificateHashes`), and `endpoints` lists clean LAN, VPN/mesh,
+   global IPv6, NAT-PMP, STUN, and operator-supplied custom `https://…/herdr`
+   URLs. STUN discovery probes configured STUN servers on separate ephemeral
+   sockets first so proxied overseas probes never pollute the QUIC UDP socket.
+2. **Bootstrap**: `ready` (and `session_restarted`) carries `relayMode` and a
+   `p2p` block (`{ enabled, sessionId, token, certHash, endpoints,
+   connectTimeoutMs }`). The matching `session_start` sent to the host carries
+   `p2pPending: true`, `p2pSessionId`, `p2pToken`, and `clientIp`. The host
+   registers the single-use token, sends best-effort UDP pinhole packets to
+   `clientIp` (for address-restricted NAT2 / stateful IPv6 firewalls), and
+   briefly holds early PTY output so zero data bytes traverse the relay when
+   direct QUIC connects.
+3. **Endpoint racing & authentication**: The browser races `new WebTransport(url,
+   { serverCertificateHashes })` across scope tiers (`custom`, `lan`, `vpn`,
+   `ipv6`, `upnp`, `stun`), cancels losers on first `ready`, opens a single
+   ordered bidirectional stream, and sends `{ type: "p2p_hello", sessionId,
+   token }`.
+   - If the host is still in `p2p_pending`, it verifies `token` in constant time,
+     replies `{ type: "p2p_ready", sessionId }` on the QUIC stream, and flushes
+     buffered PTY output directly.
    - If the stream already fell back to relayed WebSocket traffic (after
-     `connectTimeoutMs` or a transient failure), the host buffers new output and
-     sends `{ type: "p2p_cutover", sessionId }` on the TCP-ordered relay
-     WebSocket; after the browser sees the marker (guaranteeing all prior
-     relayed bytes are delivered) and sends `{ type: "p2p_cutover_ack",
-     sessionId }` on the DataChannel, the host switches cleanly to direct
+     `connectTimeoutMs` or a later retry), the host holds new output and sends
+     `{ type: "p2p_cutover", sessionId }` on the TCP-ordered relay WebSocket;
+     once the browser sees the marker and sends `{ type: "p2p_cutover_ack",
+     sessionId }` on the QUIC stream, the host switches cleanly to direct
      delivery with zero reordered or duplicated ANSI bytes.
-4. **Chunked framing**: Messages on `"herdr-v1"` use a 1-byte header
-   (`0x80` = final chunk, `0x40` = UTF-8 JSON, `0x00` = binary PTY payload)
-   split into 16 KiB chunks (`P2P_MAX_CHUNK_BYTES = 16384`), staying safely
-   below every browser's SCTP `maxMessageSize`.
-5. **Fallback & recovery**: If ICE fails, times out, or a live DataChannel
-   closes/stalls, both ends fall back to the already-open relay WebSocket
-   without interrupting the PTY session, reporting `{ type: "p2p_transport",
-   mode: "direct" | "relay", ... }` so `/api/status` and `/api/admin/status`
-   reflect the active transport. The browser retries direct upgrades in the
-   background with exponential backoff and on wake/online events.
+4. **Length-prefixed stream framing**: Frames on the bidirectional QUIC stream
+   use a 5-byte header: 1-byte kind (`0x00` = binary PTY payload, `0x01` = UTF-8
+   JSON) followed by a big-endian `uint32` payload byte length (capped at
+   `P2P_MAX_MESSAGE_BYTES = 8 MiB`).
+5. **Fallback & retries**: If direct QUIC fails, times out, or closes, both ends
+   fall back seamlessly to the relay WebSocket and report
+   `{ type: "p2p_transport", mode: "direct" | "relay", endpointScope?, protocol:
+   "quic", ipVersion?, reason? }` so `/api/status` and `/api/admin/status`
+   reflect live transport state and fallback reasons. Background or manual
+   retries send `{ type: "p2p_retry" }`, prompting the relay to mint fresh
+   credentials via `p2p_prepare` (to host) and `p2p_retry_ready` (to browser).
 6. **Built-in STUN**: Setting `RELAY_STUN_PORT` (e.g. `3478`) starts a stateless
    RFC 5389 UDP STUN Binding Server (IPv4 + IPv6) inside `herdr-remote-relay`
    and prepends it ahead of `RELAY_ICE_SERVERS`.

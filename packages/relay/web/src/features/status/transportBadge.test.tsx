@@ -1,7 +1,7 @@
 import { useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
-import { encodeP2pJson } from '@protocol/p2p';
+import { encodeP2pStreamJson } from '@protocol/p2p';
 import { TerminalProvider, useConnection } from '@/context/TerminalContext';
 import { saveSettings } from '@/features/settings/storage';
 import { ClientsTable } from '@/features/admin/ClientsTable';
@@ -9,6 +9,8 @@ import { MobileControlSheet } from '@/features/mobile/MobileControlSheet';
 import { MobileStatusBar } from '@/features/mobile/MobileStatusBar';
 import type { MockWebSocket } from '@/test/setup';
 import { SessionStatusLine } from './SessionStatusLine';
+
+const TEST_CERT_HASH = btoa('0123456789abcdef0123456789abcdef');
 
 function ConnectOnMount() {
   const { connect } = useConnection();
@@ -24,105 +26,81 @@ function latestSocket(): MockWebSocket {
   return list[list.length - 1];
 }
 
-class UiFakeDataChannel {
-  public readyState: RTCDataChannelState = 'connecting';
-  public binaryType: BinaryType = 'arraybuffer';
-  public bufferedAmount = 0;
-  public onopen: (() => void) | null = null;
-  public onmessage: ((ev: { data: unknown }) => void) | null = null;
-  public onclose: (() => void) | null = null;
-  public onerror: (() => void) | null = null;
-  send(): void {}
-  close(): void {
-    this.readyState = 'closed';
-    this.onclose?.();
-  }
-  open(): void {
-    this.readyState = 'open';
-    this.onopen?.();
-  }
-  receive(packets: Uint8Array[]): void {
-    for (const packet of packets) {
-      this.onmessage?.({ data: new Uint8Array(packet).buffer });
-    }
-  }
-}
+class UiFakeWebTransport {
+  public static instances: UiFakeWebTransport[] = [];
+  public readonly ready: Promise<void>;
+  public readonly closed: Promise<void>;
+  private resolveReady!: () => void;
+  private resolveClosed!: () => void;
+  private controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+  private closedFlag = false;
 
-class UiFakePeerConnection {
-  public static instances: UiFakePeerConnection[] = [];
-  public iceConnectionState: RTCIceConnectionState = 'new';
-  public connectionState: RTCPeerConnectionState = 'new';
-  public onicecandidate: ((ev: { candidate: RTCIceCandidate | null }) => void) | null = null;
-  public oniceconnectionstatechange: (() => void) | null = null;
-  public onconnectionstatechange: (() => void) | null = null;
-  public channels: UiFakeDataChannel[] = [];
-  constructor() {
-    UiFakePeerConnection.instances.push(this);
+  constructor(public readonly url: string) {
+    this.ready = new Promise<void>((resolve) => {
+      this.resolveReady = resolve;
+    });
+    this.closed = new Promise<void>((resolve) => {
+      this.resolveClosed = resolve;
+    });
+    UiFakeWebTransport.instances.push(this);
   }
-  createDataChannel(): RTCDataChannel {
-    const dc = new UiFakeDataChannel();
-    this.channels.push(dc);
-    return dc as unknown as RTCDataChannel;
+
+  public succeed(): void {
+    this.resolveReady();
   }
-  async createOffer(): Promise<RTCSessionDescriptionInit> {
-    return { type: 'offer', sdp: 'v=0' };
-  }
-  async setLocalDescription(): Promise<void> {}
-  async setRemoteDescription(): Promise<void> {}
-  async addIceCandidate(): Promise<void> {}
-  async getStats(): Promise<Map<string, Record<string, unknown>>> {
-    return new Map([
-      ['t', { id: 't', type: 'transport', selectedCandidatePairId: 'p' }],
-      ['p', { id: 'p', type: 'candidate-pair', localCandidateId: 'l', remoteCandidateId: 'r' }],
-      [
-        'l',
-        {
-          id: 'l',
-          type: 'local-candidate',
-          candidateType: 'srflx',
-          protocol: 'udp',
-          address: '2001:db8::1',
+
+  public async createBidirectionalStream(): Promise<{
+    readable: ReadableStream<Uint8Array>;
+    writable: WritableStream<Uint8Array>;
+  }> {
+    return {
+      readable: new ReadableStream<Uint8Array>({
+        start: (c) => {
+          this.controller = c;
         },
-      ],
-      [
-        'r',
-        {
-          id: 'r',
-          type: 'remote-candidate',
-          candidateType: 'host',
-          protocol: 'udp',
-          address: '2001:db8::2',
-        },
-      ],
-    ]);
+      }),
+      writable: new WritableStream<Uint8Array>({ write() {} }),
+    };
   }
-  close(): void {
-    this.connectionState = 'closed';
+
+  public push(packet: Uint8Array): void {
+    this.controller?.enqueue(packet);
+  }
+
+  public close(): void {
+    if (this.closedFlag) return;
+    this.closedFlag = true;
+    try {
+      this.controller?.close();
+    } catch {
+      // Already closed.
+    }
+    this.resolveClosed();
   }
 }
 
 describe('transport mode display across WebUI', () => {
-  let origRtc: typeof RTCPeerConnection | undefined;
+  let origWt: unknown;
 
   beforeEach(() => {
     localStorage.clear();
     const list = (globalThis as unknown as { __webSocketInstances: MockWebSocket[] })
       .__webSocketInstances;
     list.length = 0;
-    UiFakePeerConnection.instances = [];
-    origRtc = globalThis.RTCPeerConnection;
+    UiFakeWebTransport.instances = [];
+    origWt = (globalThis as { WebTransport?: unknown }).WebTransport;
   });
 
   afterEach(() => {
-    if (origRtc === undefined) {
-      delete (globalThis as { RTCPeerConnection?: typeof RTCPeerConnection }).RTCPeerConnection;
+    if (origWt === undefined) {
+      delete (globalThis as { WebTransport?: unknown }).WebTransport;
     } else {
-      globalThis.RTCPeerConnection = origRtc;
+      (globalThis as { WebTransport?: unknown }).WebTransport = origWt;
     }
   });
 
-  it('shows 打洞中 -> 打洞直连 -> 中转 -> 本地直连 in desktop SessionStatusLine', async () => {
-    globalThis.RTCPeerConnection = UiFakePeerConnection as unknown as typeof RTCPeerConnection;
+  it('shows 直连中… -> QUIC 直连 -> 中转 (with retry) -> 本地直连 in desktop SessionStatusLine', async () => {
+    (globalThis as { WebTransport?: unknown }).WebTransport = UiFakeWebTransport;
     saveSettings({ language: 'zh', token: 'tok-1', wsUrl: '/ws/client' });
     render(
       <TerminalProvider>
@@ -141,40 +119,57 @@ describe('transport mode display across WebUI', () => {
           hostId: 'workstation',
           clientId: 'client-1',
           relayMode: 'remote',
-          p2p: { enabled: true, sessionId: 'p2p_ui_1234', iceServers: [], connectTimeoutMs: 2500 },
+          p2p: {
+            enabled: true,
+            sessionId: 'p2p_ui_1234',
+            token: 'tok_ui_0123456789abcdef',
+            certHash: TEST_CERT_HASH,
+            endpoints: [
+              { url: 'https://[2001:db8::1]:48787/herdr', scope: 'ipv6', ipVersion: 'ipv6' },
+            ],
+            connectTimeoutMs: 2500,
+          },
         }),
       );
     });
 
-    expect(screen.getByTestId('transport-mode-badge').textContent).toBe('打洞中…');
+    expect(screen.getByTestId('transport-mode-badge').textContent).toBe('直连中…');
 
-    // DataChannel connects -> shows 打洞直连
-    const dc = UiFakePeerConnection.instances[0].channels[0];
+    // WebTransport connects -> shows QUIC 直连 with QUIC · IPv6 metadata.
+    const wt = UiFakeWebTransport.instances[0];
     await act(async () => {
-      dc.open();
-      dc.receive(encodeP2pJson({ type: 'p2p_ready', sessionId: 'p2p_ui_1234' }));
+      wt.succeed();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      wt.push(encodeP2pStreamJson({ type: 'p2p_ready', sessionId: 'p2p_ui_1234' }));
       await Promise.resolve();
       await Promise.resolve();
     });
 
     const directBadge = screen.getByTestId('transport-mode-badge');
     expect(directBadge.getAttribute('data-transport-mode')).toBe('direct');
-    expect(directBadge.textContent).toBe('打洞直连');
-    expect(directBadge.getAttribute('title')).toContain('UDP · IPv6 · STUN');
+    expect(directBadge.textContent).toBe('QUIC 直连');
+    expect(directBadge.getAttribute('title')).toContain('QUIC · IPv6');
 
-    // DataChannel drops -> falls back to 中转 and clicking retries P2P
+    // Direct stream drops -> falls back to 中转 and clicking sends p2p_retry.
     await act(async () => {
-      dc.close();
+      wt.close();
+      await Promise.resolve();
+      await Promise.resolve();
     });
     const relayBadge = screen.getByTestId('transport-mode-badge');
     expect(relayBadge.getAttribute('data-transport-mode')).toBe('relay');
     expect(relayBadge.textContent).toBe('中转');
     expect(relayBadge.tagName).toBe('BUTTON');
-    const pcCountBeforeRetry = UiFakePeerConnection.instances.length;
+
     await act(async () => {
       fireEvent.click(relayBadge);
     });
-    expect(UiFakePeerConnection.instances.length).toBe(pcCountBeforeRetry + 1);
+    const sent = ws.sent
+      .filter((x): x is string => typeof x === 'string')
+      .map((s) => JSON.parse(s) as { type: string });
+    expect(sent.some((m) => m.type === 'p2p_retry')).toBe(true);
 
     // Local relay displays 本地直连
     await act(async () => {
@@ -192,6 +187,7 @@ describe('transport mode display across WebUI', () => {
   });
 
   it('shows compact transport indicator in MobileStatusBar and detailed link in MobileControlSheet', () => {
+    delete (globalThis as { WebTransport?: unknown }).WebTransport;
     saveSettings({ language: 'en', token: 'tok-2', wsUrl: '/ws/client' });
     render(
       <TerminalProvider>
@@ -222,12 +218,13 @@ describe('transport mode display across WebUI', () => {
 
     const badges = screen.getAllByTestId('transport-mode-badge');
     expect(badges.every((el) => el.textContent === 'Relay')).toBe(true);
+    expect(badges[0].getAttribute('title')).toContain('WebTransport');
 
     fireEvent.click(screen.getByText('Connection details'));
     expect(screen.getByText('Link')).toBeInTheDocument();
   });
 
-  it('renders P2P and Relay transport badges in Admin ClientsTable', () => {
+  it('renders Direct and Relay transport badges in Admin ClientsTable', () => {
     saveSettings({ language: 'zh' });
     render(
       <TerminalProvider>
@@ -238,15 +235,16 @@ describe('transport mode display across WebUI', () => {
               role: 'controller',
               connectedAt: new Date().toISOString(),
               transportMode: 'direct',
-              p2pProtocol: 'udp',
+              p2pProtocol: 'quic',
               p2pIpVersion: 'ipv6',
-              p2pCandidateType: 'srflx',
+              p2pEndpointScope: 'ipv6',
             },
             {
               id: 'c-relay',
               role: 'controller',
               connectedAt: new Date().toISOString(),
               transportMode: 'relay',
+              p2pFallbackReason: 'timeout',
             },
           ]}
         />

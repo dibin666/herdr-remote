@@ -91,21 +91,22 @@ Relay 与 `herdr-remote` 一起发布、使用同一个版本号：每个 GitHub
 | `RELAY_MAX_PENDING_HANDSHAKES` | `1024` | 最大未认证 WebSocket 握手数 |
 | `RELAY_MAX_BUFFERED_BYTES_PER_CLIENT` | `4194304` | 单个浏览器最大待发送缓冲，超出仅断开该慢客户端 |
 | `RELAY_HOST_RECONNECT_GRACE_MS` | `30000` | 工作站短暂断线时保留已授权浏览器的宽限时间 |
-| `RELAY_P2P_ENABLED` | `remote` 模式为 `1`，`local` 模式为 `0` | 开启 WebRTC P2P 辅助打洞，优先直连、不通自动回落中转 |
-| `RELAY_P2P_CONNECT_TIMEOUT_MS` | `2500` | 优先打洞等待窗口（毫秒），超时或失败后自动切入服务端中转 |
-| `RELAY_ICE_SERVERS` | 内置国内外混合 STUN 池 | 自定义 STUN/TURN 服务器列表（逗号分隔 URL 或 JSON 数组；留空则禁用公共 STUN） |
+| `RELAY_P2P_ENABLED` | `remote` 模式为 `1`，`local` 模式为 `0` | 开启 WebTransport（HTTP/3 QUIC）优先直连协调，不通自动回落中转 |
+| `RELAY_P2P_CONNECT_TIMEOUT_MS` | `2500` | 优先直连等待窗口（毫秒），超时或失败后自动切入服务端中转 |
+| `RELAY_ICE_SERVERS` | 内置国内外混合 STUN 池 | 供工作站探测公网映射的 STUN 列表（逗号分隔 URL 或 JSON 数组；留空则禁用公共 STUN） |
 | `RELAY_STUN_PORT` | `0` *（关闭）* | 可选：开启内置 RFC 5389 UDP STUN 服务端口（如 `3478`），对外开放后自动优先下发 |
 | `RELAY_STUN_BIND` | *（跟随 `RELAY_BIND`）* | 内置 UDP STUN 服务监听地址 |
 | `RELAY_STUN_HOST` | *（从 `RELAY_PUBLIC_URL` 提取）* | 对外通告的内置 STUN 主机名或 IP |
 
-## P2P 打洞直连与中转兜底
+## WebTransport (HTTP/3 QUIC) 直连与中转兜底
 
-在 `remote` 模式下，relay 服务端优先承担认证、信令辅助打洞与兜底中转职责：
+在 `remote` 模式下，relay 服务端优先承担认证、直连协调与兜底中转职责（不依赖 WebRTC）：
 
-1. 浏览器通过 `/ws/client` 完成认证后，立即通过服务端交换 SDP 与 Trickle ICE 候选，并行探测 **局域网直连、IPv6 直连、UDP STUN 穿透与 ICE-TCP**。
-2. 打洞成功后（通常 200~600 ms），终端 I/O、文件传输、字体分发与 RTT 探测全部通过 DTLS 加密的 WebRTC DataChannel 点对点直连，服务端不经手任何数据流量。
-3. 当两端均处于严格对称 NAT 或防火墙完全封锁直连时，超过 `RELAY_P2P_CONNECT_TIMEOUT_MS`（或 ICE 失败即刻）自动无缝回落为已有 HTTPS/WSS 中转，并在后台低频重试升级回直连；中途切网（如 Wi-Fi 切 5G）导致直连断开也会无感回落中转而不中断终端会话。
-4. 如希望彻底摆脱第三方公共 STUN，可映射 UDP 端口（如 `-p 3478:3478/udp -e RELAY_STUN_PORT=3478`）直接启用服务端内置的轻量 STUN 服务。
+1. 工作站启动双栈 HTTP/3 WebTransport 服务，自动签发并定期轮换 10 天有效期的自签 ECDSA 证书，通过中继通道将证书 SHA-256 哈希与可达地址（**局域网、Tailscale/组网、公网 IPv6、NAT-PMP、STUN 与可选的 `HERDR_REMOTE_DIRECT_URL`**）通告给已认证浏览器。
+2. 浏览器通过 `WebTransport` + `serverCertificateHashes` 并行竞速直连（不受 WebRTC 隐私屏蔽扩展影响，且不受浏览器端 NAT 类型限制）。
+3. 直连建立后（通常 10~150 ms），终端 I/O、文件传输、字体分发与 RTT 探测全部通过 TLS 1.3 加密的 QUIC 双向流点对点传输，服务端不经手任何数据流量。
+4. 当工作站位于无 IPv6 / 无组网 / 无端口映射的严格 IPv4 NAT（NAT3/NAT4）或防火墙拦截 UDP 时，超过 `RELAY_P2P_CONNECT_TIMEOUT_MS`（或直连失败即刻）自动无缝回落为已有 HTTPS/WSS 中转，并在后台低频重试升级回直连；若工作站有公网 IPv6 或路由器端口转发，可通过环境变量 `HERDR_REMOTE_DIRECT_PORT`（如 `48787`）固定 UDP 端口并在防火墙放行，即可实现稳定直连。
+5. 如希望摆脱第三方公共 STUN，可映射 UDP 端口（如 `-p 3478:3478/udp -e RELAY_STUN_PORT=3478`）直接启用服务端内置的轻量 STUN 服务。
 
 ## 反向代理
 

@@ -2,7 +2,12 @@
 // relay: detaching, host hand-off and the reconnect grace period.
 
 import { WebSocket } from 'ws';
-import { buildP2pBootstrap, isP2pAvailable, resolveRelayIceServers } from './p2p-proxy.js';
+import {
+  buildP2pBootstrap,
+  generateP2pToken,
+  isP2pAvailable,
+  resolveRelayIceServers,
+} from './p2p-proxy.js';
 import { closeSocket, isOpen, jsonSend, randomId, terminateSocket } from './sockets.js';
 import { broadcastToClients, notifyHostClientCount } from './transport.js';
 import type { RelayClient, RelayContext, RelayHost } from './types.js';
@@ -55,7 +60,11 @@ export function startSession(
   relay: RelayContext,
   host: RelayHost,
   client: RelayClient | null | undefined,
-  { restarted = false, p2pSessionId }: { restarted?: boolean; p2pSessionId?: string } = {},
+  {
+    restarted = false,
+    p2pSessionId,
+    p2pToken,
+  }: { restarted?: boolean; p2pSessionId?: string; p2pToken?: string } = {},
 ): void {
   if (!client || !isOpen(host.ws)) return;
   const streamId = randomId('session');
@@ -68,10 +77,12 @@ export function startSession(
   }
   const canP2p = isP2pAvailable(relay, host, client);
   const resolvedP2pSessionId = canP2p ? p2pSessionId || randomId('p2p') : undefined;
+  const resolvedP2pToken = canP2p ? p2pToken || generateP2pToken() : undefined;
   client.transportMode = canP2p ? 'connecting' : relay.relayMode === 'local' ? 'local' : 'relay';
-  client.p2pCandidateType = undefined;
+  client.p2pEndpointScope = undefined;
   client.p2pProtocol = undefined;
   client.p2pIpVersion = undefined;
+  client.p2pFallbackReason = undefined;
   client.session = {
     streamId,
     streamIndex,
@@ -90,12 +101,18 @@ export function startSession(
     rows: Math.max(MIN_SESSION_ROWS, client.rows),
     role: 'controller',
     ...(streamIndex !== null ? { streamIndex } : {}),
-    ...(canP2p && resolvedP2pSessionId
-      ? { p2pPending: true, p2pSessionId: resolvedP2pSessionId, iceServers }
+    ...(canP2p && resolvedP2pSessionId && resolvedP2pToken
+      ? {
+          p2pPending: true,
+          p2pSessionId: resolvedP2pSessionId,
+          p2pToken: resolvedP2pToken,
+          ...(client.ip ? { clientIp: client.ip } : {}),
+          iceServers,
+        }
       : {}),
   });
   if (restarted) {
-    const p2p = buildP2pBootstrap(relay, host, client, resolvedP2pSessionId);
+    const p2p = buildP2pBootstrap(relay, host, client, resolvedP2pSessionId, resolvedP2pToken);
     jsonSend(client.ws, {
       type: 'session_restarted',
       streamId,

@@ -30,9 +30,9 @@ Options:
   --max-pending-handshakes <n> Max unauthenticated WebSockets (default 1024)
   --max-buffered-bytes <n>   Max queued bytes per browser (default 4194304)
   --host-reconnect-grace-ms <n> Grace period for host handoff (default 30000)
-  --p2p-enabled <bool>       Enable WebRTC P2P signaling (RELAY_P2P_ENABLED)
-  --p2p-connect-timeout-ms <n> P2P priority window before fallback (default 2500)
-  --ice-servers <list|json>  STUN/TURN servers for P2P (RELAY_ICE_SERVERS)
+  --p2p-enabled <bool>       Enable direct WebTransport coordination (RELAY_P2P_ENABLED)
+  --p2p-connect-timeout-ms <n> Direct priority window before fallback (default 2500)
+  --ice-servers <list|json>  STUN servers for host endpoint discovery (RELAY_ICE_SERVERS)
   --stun-port <number>       Built-in UDP STUN port, 0 disables (RELAY_STUN_PORT)
   --stun-bind <address>      Built-in STUN bind address (RELAY_STUN_BIND)
   --stun-host <host>         Public host advertised for built-in STUN (RELAY_STUN_HOST)
@@ -101,7 +101,7 @@ async function main(argv = process.argv.slice(2)) {
   process.stdout.write(`  state file  ${server.stateFile}\n`);
   const stunAddr = server.stunServer?.address();
   process.stdout.write(
-    `  p2p webrtc  ${server.p2pEnabled ? 'enabled (priority direct + relay fallback)' : 'disabled'}\n`,
+    `  p2p direct  ${server.p2pEnabled ? 'enabled (WebTransport QUIC + relay fallback)' : 'disabled'}\n`,
   );
   if (stunAddr) {
     process.stdout.write(`  stun server udp://${stunAddr.host}:${stunAddr.port}\n`);

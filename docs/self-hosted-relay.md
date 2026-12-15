@@ -95,21 +95,22 @@ A systemd unit is included: see `deploy/systemd/` in the package.
 | `RELAY_MAX_PENDING_HANDSHAKES` | `1024` | Maximum unauthenticated WebSocket handshakes |
 | `RELAY_MAX_BUFFERED_BYTES_PER_CLIENT` | `4194304` | Per-browser send queue limit; only slow clients are dropped |
 | `RELAY_HOST_RECONNECT_GRACE_MS` | `30000` | Grace period for reconnecting a host while preserving authorized browsers |
-| `RELAY_P2P_ENABLED` | `1` in `remote`, `0` in `local` | Assist browsers and hosts in establishing direct WebRTC P2P connections before falling back to relay |
-| `RELAY_P2P_CONNECT_TIMEOUT_MS` | `2500` | Priority hole-punching window before automatically falling back to relayed transport |
-| `RELAY_ICE_SERVERS` | Built-in multi-region STUN pool | Custom STUN/TURN servers (comma-separated URLs or JSON array; empty disables public STUN) |
+| `RELAY_P2P_ENABLED` | `1` in `remote`, `0` in `local` | Coordinate direct WebTransport (HTTP/3 QUIC) connections before falling back to relay |
+| `RELAY_P2P_CONNECT_TIMEOUT_MS` | `2500` | Priority direct-connect window before automatically falling back to relayed transport |
+| `RELAY_ICE_SERVERS` | Built-in multi-region STUN pool | Custom STUN servers for host external address discovery (comma-separated URLs or JSON array; empty disables public STUN) |
 | `RELAY_STUN_PORT` | `0` *(disabled)* | Optional built-in UDP STUN server port (e.g. `3478`); advertised automatically when exposed |
 | `RELAY_STUN_BIND` | *(follows `RELAY_BIND`)* | Bind address for the built-in UDP STUN server |
 | `RELAY_STUN_HOST` | *(derived from `RELAY_PUBLIC_URL`)* | Public hostname/IP advertised for the built-in STUN server |
 
-## Direct P2P hole punching & relay fallback
+## Direct WebTransport (HTTP/3 QUIC) & relay fallback
 
-In `remote` mode the relay acts primarily as an authentication, signaling and fallback server:
+In `remote` mode the relay acts primarily as an authentication, coordination and fallback server (without WebRTC):
 
-1. Browsers authenticate over `/ws/client` and immediately race Trickle ICE (LAN host, IPv6, STUN UDP and ICE-TCP candidates) directly to the workstation via WebRTC DataChannel.
-2. When hole punching succeeds (typically within 200–600 ms), terminal I/O, file transfers, font streaming and RTT probes flow directly peer-to-peer with DTLS encryption — zero data bytes traverse the relay.
-3. When both ends sit behind strict symmetric NATs or UDP is blocked, the connection automatically falls back to the existing HTTPS/WSS relay after `RELAY_P2P_CONNECT_TIMEOUT_MS` (or immediately on ICE failure) and periodically retries direct upgrades in the background.
-4. To avoid third-party STUN servers, expose a UDP port (e.g. `-p 3478:3478/udp -e RELAY_STUN_PORT=3478`) to enable the relay's built-in RFC 5389 STUN server.
+1. The workstation runs a dual-stack HTTP/3 WebTransport listener with an auto-rotated 10-day self-signed ECDSA certificate and advertises its certificate SHA-256 hash and reachable endpoints (LAN, Tailscale/VPN, global IPv6, NAT-PMP, STUN, and optional `HERDR_REMOTE_DIRECT_URL`).
+2. Browsers authenticate over `/ws/client` and immediately race `WebTransport` with `serverCertificateHashes` across those endpoints — unaffected by WebRTC-blocking browser extensions and independent of the browser's NAT type.
+3. When direct QUIC succeeds (typically within 10–150 ms), terminal I/O, file transfers, font streaming and RTT probes flow directly peer-to-peer with TLS 1.3 encryption — zero data bytes traverse the relay.
+4. When the workstation sits behind a port-restricted/symmetric IPv4 NAT with no IPv6/VPN/port mapping (or UDP is blocked), the connection automatically falls back to the existing HTTPS/WSS relay after `RELAY_P2P_CONNECT_TIMEOUT_MS` and periodically retries direct upgrades in the background. On Linux/macOS/Windows hosts with IPv6 or port forwarding, set `HERDR_REMOTE_DIRECT_PORT` (e.g. `48787`) and allow that UDP port in your firewall for reliable direct access.
+5. To avoid third-party STUN servers, expose a UDP port (e.g. `-p 3478:3478/udp -e RELAY_STUN_PORT=3478`) to enable the relay's built-in RFC 5389 STUN server.
 
 ## Reverse proxy
 

@@ -56,7 +56,7 @@ herdr-remote
 - **还原工作站终端体验**：自动沿用工作站终端的配色、字体与字号，支持字体动态流式分发与预测回显；界面内置 Maple Mono NF CN，任何设备上中日文都严格占两格。
 - **Windows Shell 支持**：按键栏自动识别 CMD、PowerShell 和 Git Bash，支持在 Herdr 中快速新建提权终端标签页。
 - **移动端图片与文件直传**：手机上的照片、截图或任意文件（不超过 3 MB）可直接保存到工作站，并将文件路径自动填入当前智能体的输入框。
-- **P2P 优先打洞直连与自动中转兜底**：远程连接由服务端辅助信令（可选内置 STUN）优先建立 WebRTC DataChannel 直连（并行支持局域网、IPv6、UDP STUN 与 ICE-TCP），实在打洞不通自动回落至 WSS 中转，并在 WebUI 实时显示当前为打洞直连还是中转链路。
+- **WebTransport (HTTP/3 QUIC) 优先直连与自动中转兜底**：无需 WebRTC（不受防 WebRTC 泄漏扩展影响），服务端下发宿主机自签短期证书哈希与可达地址，浏览器并行竞速直连局域网、Tailscale/组网、公网 IPv6、NAT-PMP 与 STUN 端点，遇严格 NAT 或防火墙时自动回落至 WSS 中转，并在 WebUI 实时显示当前链路状态与回落原因。
 - **灵活连接模式**：支持本机访问、局域网 / Tailscale、官方公共 Relay 或自建私有 Relay。
 - **多工作站管理**：单浏览器统一管理多台工作站实例，提供 Relay 运维管理面板。
 - **跨平台支持**：支持 Linux、macOS 与 Windows 10/11，提供中英双语 TUI 与后台守护服务。

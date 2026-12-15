@@ -44,10 +44,11 @@
     "start": "node bin/herdr-remote.js"
   },
   "dependencies": {
+    "@fails-components/webtransport": "^1.6.13",
+    "@fails-components/webtransport-transport-http3-quiche": "^1.6.13",
     "harfbuzzjs": "^1.6.2",
     "herdr-remote-relay": "^0.3.9",
     "ink": "^7.1.1",
-    "node-datachannel": "^0.33.7",
     "node-pty": "^1.1.0",
     "qrcode": "^1.5.4",
     "react": "^19.2.0",

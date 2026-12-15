@@ -12,7 +12,8 @@ import type {
   HostShellProfile,
 } from '../protocol/messages.js';
 import type {
-  P2pCandidateType,
+  P2pDirectEndpoint,
+  P2pEndpointScope,
   P2pIpVersion,
   P2pProtocol,
   TransportMode,
@@ -53,8 +54,12 @@ export interface RelayHost {
   fsBrowse: boolean;
   /** The host can focus its Herdr panes and send them keys on a window's behalf. */
   paneActions: boolean;
-  /** The host supports direct WebRTC DataChannel peer-to-peer sessions. */
-  p2pWebrtc: boolean;
+  /** The host supports direct WebTransport (HTTP/3 QUIC) sessions. */
+  p2pWebtransport: boolean;
+  /** Current SHA-256 base64 hash of the host's self-signed WebTransport cert. */
+  p2pCertHash?: string;
+  /** Direct HTTPS/QUIC endpoints advertised by the host connector. */
+  p2pEndpoints?: P2pDirectEndpoint[];
   arch: string;
   connectedAt: string;
   connectedAtMs: number;
@@ -95,12 +100,13 @@ export interface RelayClient {
   /** Stable per browser profile, supplied by the browser itself. */
   browserClientId: string | null;
   handoffCapable: boolean;
-  p2pWebrtc: boolean;
+  p2pWebtransport: boolean;
   transportMode: TransportMode;
-  p2pCandidateType?: P2pCandidateType;
+  p2pEndpointScope?: P2pEndpointScope;
   p2pProtocol?: P2pProtocol;
   p2pIpVersion?: P2pIpVersion;
-  p2pSignalWindow?: AttemptWindow;
+  p2pFallbackReason?: string;
+  p2pRetryWindow?: AttemptWindow;
   session: ClientSession | null;
   role: ClientRole;
   controllerId: null;

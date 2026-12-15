@@ -1,7 +1,7 @@
 // Bodies of the relay's HTTP API: GET /api/info, /api/status and
 // /api/admin/status, and POST /api/pair/start. Browser-safe: types only.
 
-import type { P2pCandidateType, P2pIpVersion, P2pProtocol, TransportMode } from './p2p.js';
+import type { P2pEndpointScope, P2pIpVersion, P2pProtocol, TransportMode } from './p2p.js';
 
 export interface RelayInfoResponse {
   ok: boolean;
@@ -48,11 +48,12 @@ export interface ConnectedClientInfo {
   lastPingAt?: string | null;
   bytesReceived?: number;
   bytesSent?: number;
-  /** Active data path for this window: direct WebRTC P2P, relayed, connecting, or local. */
+  /** Active data path for this window: direct WebTransport, relayed, connecting, or local. */
   transportMode?: TransportMode;
-  p2pCandidateType?: P2pCandidateType;
+  p2pEndpointScope?: P2pEndpointScope;
   p2pProtocol?: P2pProtocol;
   p2pIpVersion?: P2pIpVersion;
+  p2pFallbackReason?: string;
 }
 
 /**
