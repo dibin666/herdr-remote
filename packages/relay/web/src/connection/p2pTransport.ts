@@ -23,7 +23,11 @@ import {
   sanitizeP2pStatePayload,
 } from '@protocol/p2p';
 import { P2pRetryController } from './p2pRetry';
-import { WebRtcPeerSession, getRtcPeerConnectionCtor } from './webrtcDial';
+import {
+  WebRtcPeerSession,
+  getRtcPeerConnectionCtor,
+  getWebRtcUnavailableReason,
+} from './webrtcDial';
 import { detailsEqual, mergeDirectDetails } from './webrtcStats';
 
 /** Cap early remote signals queued while waiting out `startDelayMs`. */
@@ -99,7 +103,7 @@ export class P2pTransport {
     const fatal = reason ? isP2pFatalFallbackReason(reason) : undefined;
     this.retry.setFatalBlocked(Boolean(fatal));
     this.updateState(mode, reason ? { fallbackReason: reason, fatal } : {});
-    if (mode === 'relay' && reason === 'webrtc_unsupported') {
+    if (mode === 'relay' && (reason === 'webrtc_unsupported' || reason === 'webrtc_blocked')) {
       this.callbacks.sendRelayReport({ mode: 'relay', fallbackReason: reason, fatal: true });
     }
   }
@@ -243,7 +247,7 @@ export class P2pTransport {
       this.supported = false;
       this.retry.setFatalBlocked(true);
       const details: P2pTransportDetails = {
-        fallbackReason: 'webrtc_unsupported',
+        fallbackReason: getWebRtcUnavailableReason(),
         fatal: true,
         ...(bootstrap.hostNatType ? { hostNatType: bootstrap.hostNatType } : {}),
       };
@@ -310,7 +314,7 @@ export class P2pTransport {
     const ctor = getRtcPeerConnectionCtor();
     if (!ctor) {
       this.supported = false;
-      this.failAttempt('webrtc_unsupported');
+      this.failAttempt(getWebRtcUnavailableReason());
       return;
     }
 

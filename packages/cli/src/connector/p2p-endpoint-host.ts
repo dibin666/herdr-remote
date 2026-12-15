@@ -14,6 +14,8 @@ import {
   type P2pProbeCandidate,
   type P2pProbeResultEntry,
   type P2pUpnpMapped,
+  getIpFamily,
+  normalizeHostLiteral,
 } from 'herdr-remote-relay/protocol';
 import { type HostInterfaces, collectHostInterfaces } from './nat/interface-filter.js';
 import { PortMapper, type PortMapperOptions, type PortMapping } from './nat/port-mapper.js';
@@ -36,6 +38,8 @@ import { resolveDirectPortRange } from './p2p-loader.js';
 
 const INTERFACE_RESCAN_INTERVAL_MS = 60_000;
 const DISCOVERY_BACKOFF_DELAYS_MS = [5_000, 15_000, 30_000, 60_000] as const;
+const DEFAULT_STUN_PORT = 3478;
+const MAX_IPV6_PROBE_TARGETS = 8;
 
 export interface HostP2pContext {
   readonly natType: P2pNatType;
@@ -88,6 +92,46 @@ function extractStunUrls(servers: readonly IceServerConfig[]): string[] {
     }
   }
   return out;
+}
+
+// Build ordered, host-deduplicated STUN targets eligible for IPv6 probing
+// (excluding IPv4 literals so relay configs behind proxies fall back cleanly).
+function collectIpv6StunTargets(
+  config: HostReadyP2pConfig,
+  probed: readonly ProbedStunServer[],
+): Array<{ host: string; port: number }> {
+  const targets: Array<{ host: string; port: number }> = [];
+  const seenHosts = new Set<string>();
+  const addTarget = (rawHost: string | undefined, rawPort?: number) => {
+    if (!rawHost || targets.length >= MAX_IPV6_PROBE_TARGETS) return;
+    const host = normalizeHostLiteral(rawHost);
+    if (!host || getIpFamily(host) === 'ipv4') return;
+    const key = host.toLowerCase();
+    if (seenHosts.has(key)) return;
+    const port =
+      rawPort !== undefined && Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65_535
+        ? rawPort
+        : DEFAULT_STUN_PORT;
+    seenHosts.add(key);
+    targets.push({ host, port });
+  };
+  const addUrl = (rawUrl: string) => {
+    const match = /^stun:(?:\[([^\]]+)\]|([^:?/]+))(?::(\d+))?/i.exec(rawUrl.trim());
+    if (!match) return;
+    const port = match[3] ? Number.parseInt(match[3], 10) : DEFAULT_STUN_PORT;
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) return;
+    addTarget(match[1] || match[2], port);
+  };
+
+  addTarget(config.stunHost, config.stunPort);
+  addTarget(config.stunAltHost, config.stunAltPort ?? config.stunPort);
+  for (const server of probed) addTarget(server.host, server.port);
+  for (const url of config.companionStunServers) addUrl(url);
+  for (const url of extractStunUrls(config.iceServers)) addUrl(url);
+  if (targets.length === 0) {
+    for (const url of DEFAULT_COMPANION_STUN_SERVERS) addUrl(url);
+  }
+  return targets;
 }
 
 export class DirectEndpointHost {
@@ -341,12 +385,19 @@ export class DirectEndpointHost {
     }
 
     if (interfaces.ipv6.length > 0) {
-      const v6Host = config.stunHost || primaryServer?.host || 'stun.cloudflare.com';
-      const v6Port = config.stunPort || primaryServer?.port || 3478;
       const probeV6 = this.options.probeIpv6 ?? probeIpv6Reachability;
-      const v6Result = await probeV6(v6Host, v6Port, { allowLoopbackForTest: this.allowLoopback });
-      if (gen !== this.generation) return;
-      this.ipv6Status = v6Result.status;
+      let ipv6Status: P2pIpv6Status = 'none';
+      for (const target of collectIpv6StunTargets(config, probed)) {
+        const v6Result = await probeV6(target.host, target.port, {
+          allowLoopbackForTest: this.allowLoopback,
+        });
+        if (gen !== this.generation) return;
+        if (v6Result.status !== 'none') {
+          ipv6Status = v6Result.status;
+          break;
+        }
+      }
+      this.ipv6Status = ipv6Status;
     } else {
       this.ipv6Status = 'none';
     }

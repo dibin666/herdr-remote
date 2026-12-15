@@ -531,12 +531,56 @@ describe('Enhanced WebRTC P2P in HerdrClientAdapter', () => {
     expect(sentRelayJson(wsA).filter((m) => m.type === 'p2p_retry')).toHaveLength(1);
     adapterA.disconnect();
 
-    // Case B: ICE gathering finishes with 0 local candidates -> webrtc_blocked (fatal: true).
+    // Case B: ICE gathering finishes with 0 local candidates AND remote finishes
+    // with 0 tcp-passive candidates -> fast-fails webrtc_blocked (fatal: true).
     const adapterB = new HerdrClientAdapter(baseConfig('dev-5b', 'tok-5b'));
     const wsB = openAndReady(adapterB, makeBootstrap({ attemptId: 'att_zero_cand' }));
     await flushMicrotasks();
 
     latestRtc().simulateIceCandidate(null);
+    // Must stay negotiating while waiting for remote answer + possible tcp-passive candidates.
+    expect(adapterB.getTransportMode()).toBe('negotiating');
+    expect(
+      sentRelayJson(wsB).some(
+        (m) =>
+          m.type === 'p2p_signal' && (m.signal as { kind?: string }).kind === 'end_of_candidates',
+      ),
+    ).toBe(true);
+
+    wsB.simulateMessage(
+      JSON.stringify({
+        type: 'p2p_signal',
+        sessionId: 'p2p_sess_12345678',
+        attemptId: 'att_zero_cand',
+        signal: {
+          kind: 'answer',
+          sdp: 'v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n',
+        },
+      }),
+    );
+    wsB.simulateMessage(
+      JSON.stringify({
+        type: 'p2p_signal',
+        sessionId: 'p2p_sess_12345678',
+        attemptId: 'att_zero_cand',
+        signal: {
+          kind: 'candidate',
+          candidate: 'candidate:1 1 udp 2122260223 192.168.1.10 50000 typ host',
+          sdpMid: '0',
+          sdpMLineIndex: 0,
+        },
+      }),
+    );
+    wsB.simulateMessage(
+      JSON.stringify({
+        type: 'p2p_signal',
+        sessionId: 'p2p_sess_12345678',
+        attemptId: 'att_zero_cand',
+        signal: { kind: 'end_of_candidates' },
+      }),
+    );
+    await flushMicrotasks();
+
     expect(adapterB.getTransportMode()).toBe('relay');
     expect(adapterB.getTransportDetails()).toMatchObject({
       fallbackReason: 'webrtc_blocked',
@@ -544,11 +588,116 @@ describe('Enhanced WebRTC P2P in HerdrClientAdapter', () => {
     });
     expect(
       sentRelayJson(wsB).some(
-        (m) =>
-          m.type === 'p2p_signal' && (m.signal as { kind?: string }).kind === 'end_of_candidates',
+        (m) => m.type === 'p2p_report' && m.fallbackReason === 'webrtc_blocked' && m.fatal === true,
       ),
     ).toBe(true);
     adapterB.disconnect();
+  });
+
+  it('connects direct via ICE-TCP passive when browser emits 0 local candidates before remote answer arrives', async () => {
+    const adapter = new HerdrClientAdapter(baseConfig('dev-5c', 'tok-5c'));
+    const bootstrap = makeBootstrap({ attemptId: 'att_ice_tcp' });
+    const ws = openAndReady(adapter, bootstrap);
+    await flushMicrotasks();
+
+    const pc = latestRtc();
+    // Under disable_non_proxied_udp, Chromium emits 0 JS candidates and fires null early.
+    pc.simulateIceCandidate(null);
+    expect(adapter.getTransportMode()).toBe('negotiating');
+    expect(pc.closed).toBe(false);
+
+    // Remote answer + host ICE-TCP passive candidate + remote end_of_candidates arrive later.
+    ws.simulateMessage(
+      JSON.stringify({
+        type: 'p2p_signal',
+        sessionId: bootstrap.sessionId,
+        attemptId: bootstrap.attemptId,
+        signal: {
+          kind: 'answer',
+          sdp: 'v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n',
+        },
+      }),
+    );
+    ws.simulateMessage(
+      JSON.stringify({
+        type: 'p2p_signal',
+        sessionId: bootstrap.sessionId,
+        attemptId: bootstrap.attemptId,
+        signal: {
+          kind: 'candidate',
+          candidate:
+            'candidate:tcp1 1 tcp 1772093439 192.168.1.10 42049 typ host tcptype passive generation 0',
+          sdpMid: '0',
+          sdpMLineIndex: 0,
+        },
+      }),
+    );
+    ws.simulateMessage(
+      JSON.stringify({
+        type: 'p2p_signal',
+        sessionId: bootstrap.sessionId,
+        attemptId: bootstrap.attemptId,
+        signal: { kind: 'end_of_candidates' },
+      }),
+    );
+    await flushMicrotasks();
+
+    // Must remain negotiating so Chrome's internal 0.0.0.0:9 / :::9 TCP active port can dial.
+    expect(adapter.getTransportMode()).toBe('negotiating');
+    expect(pc.closed).toBe(false);
+
+    pc.setStats([
+      {
+        id: 'pair-tcp',
+        type: 'candidate-pair',
+        state: 'succeeded',
+        nominated: true,
+        localCandidateId: 'loc-tcp',
+        remoteCandidateId: 'rem-tcp',
+        currentRoundTripTime: 0.016,
+      },
+      {
+        id: 'loc-tcp',
+        type: 'local-candidate',
+        protocol: 'tcp',
+        candidateType: 'prflx',
+        address: '192.168.1.7',
+      },
+      {
+        id: 'rem-tcp',
+        type: 'remote-candidate',
+        protocol: 'tcp',
+        candidateType: 'host',
+        address: '192.168.1.10',
+      },
+    ]);
+    pc.simulateIceConnectionState('connected');
+    pc.dataChannel?.simulateOpen();
+    pc.dataChannel?.simulateMessage(
+      encodeP2pJson({
+        type: 'p2p_ready',
+        sessionId: bootstrap.sessionId,
+        attemptId: bootstrap.attemptId,
+      }),
+    );
+    ws.simulateMessage(
+      JSON.stringify({
+        type: 'p2p_cutover',
+        sessionId: bootstrap.sessionId,
+        attemptId: bootstrap.attemptId,
+      }),
+    );
+    await flushMicrotasks();
+
+    expect(adapter.getTransportMode()).toBe('direct');
+    expect(adapter.getTransportDetails()).toMatchObject({
+      protocol: 'tcp',
+      scope: 'tcp',
+      ipFamily: 'ipv4',
+      candidateType: 'prflx',
+      rttMs: 16,
+    });
+    adapter.disconnect();
   });
 
   it('schedules exponential backoff retry on non-fatal ice_failed / timeout and handles p2p_state updates', async () => {
@@ -675,6 +824,62 @@ describe('Enhanced WebRTC P2P in HerdrClientAdapter', () => {
       ),
     ).toBe(true);
     adapter.disconnect();
+  });
+
+  it('reports webrtc_blocked when a privacy extension overwrites RTCPeerConnection with undefined', () => {
+    Object.defineProperty(globalThis, 'RTCPeerConnection', {
+      value: undefined,
+      writable: true,
+      configurable: true,
+    });
+    const adapter = new HerdrClientAdapter(baseConfig('dev-7b', 'tok-7b'));
+    const ws = openAndReady(adapter, undefined, 'remote');
+
+    const hello = sentRelayJson(ws).find((m) => m.type === 'hello');
+    expect(hello?.capabilities).not.toContain('p2p_webrtc');
+    expect(adapter.getTransportMode()).toBe('relay');
+    expect(adapter.getTransportDetails()).toMatchObject({
+      fallbackReason: 'webrtc_blocked',
+      fatal: true,
+    });
+    expect(
+      sentRelayJson(ws).some(
+        (m) =>
+          m.type === 'p2p_report' &&
+          m.mode === 'relay' &&
+          m.fallbackReason === 'webrtc_blocked' &&
+          m.fatal === true,
+      ),
+    ).toBe(true);
+    adapter.disconnect();
+
+    // Also covers webkitRTCPeerConnection overwritten when RTCPeerConnection is absent.
+    delete (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection;
+    Object.defineProperty(globalThis, 'webkitRTCPeerConnection', {
+      value: undefined,
+      writable: true,
+      configurable: true,
+    });
+    try {
+      const adapterWebkit = new HerdrClientAdapter(baseConfig('dev-7c', 'tok-7c'));
+      const wsWebkit = openAndReady(adapterWebkit, makeBootstrap({ attemptId: 'att_wk' }));
+      expect(adapterWebkit.getTransportDetails()).toMatchObject({
+        fallbackReason: 'webrtc_blocked',
+        fatal: true,
+      });
+      expect(
+        sentRelayJson(wsWebkit).some(
+          (m) =>
+            m.type === 'p2p_report' &&
+            m.mode === 'relay' &&
+            m.fallbackReason === 'webrtc_blocked' &&
+            m.fatal === true,
+        ),
+      ).toBe(true);
+      adapterWebkit.disconnect();
+    } finally {
+      delete (globalThis as { webkitRTCPeerConnection?: unknown }).webkitRTCPeerConnection;
+    }
   });
 
   it('resets P2P state on host_reconnecting so session_restarted re-emits identical relay details', () => {

@@ -15,6 +15,7 @@ import {
 } from '@protocol/messages';
 import { P2pTransport } from './p2pTransport';
 import { RelaySocket } from './relaySocket';
+import { getWebRtcUnavailableReason } from './webrtcDial';
 
 export class HerdrClientAdapter extends RelaySocket {
   private currentRole: ClientRole = 'viewer';
@@ -275,7 +276,7 @@ export class HerdrClientAdapter extends RelaySocket {
       msg.p2p && !msg.p2p.enabled
         ? 'p2p_disabled'
         : msg.relayMode === 'remote' && !P2pTransport.isBrowserSupported()
-          ? 'webrtc_unsupported'
+          ? getWebRtcUnavailableReason()
           : undefined;
     this.p2p.setStaticMode('relay', reason);
   }

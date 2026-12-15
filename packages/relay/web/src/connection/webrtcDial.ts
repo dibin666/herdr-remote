@@ -24,12 +24,29 @@ const MAX_OUTGOING_QUEUE_BYTES = 16 * 1024 * 1024;
 const MAX_PENDING_REMOTE_CANDIDATES = 256;
 /** Grace window before a transient ICE `disconnected` state triggers fallback. */
 const DISCONNECT_GRACE_MS = 3_000;
+const REMOTE_TCP_PASSIVE_RE = /\btcptype\s+passive\b/i;
 
 export type BrowserRtcPeerConnectionCtor = typeof RTCPeerConnection;
 
 export function getRtcPeerConnectionCtor(): BrowserRtcPeerConnectionCtor | null {
   const ctor = (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection;
   return typeof ctor === 'function' ? (ctor as BrowserRtcPeerConnectionCtor) : null;
+}
+
+/**
+ * Distinguish a browser without WebRTC (`webrtc_unsupported`) from a privacy
+ * extension that overwrote `RTCPeerConnection` with a non-function value
+ * (`webrtc_blocked`).
+ */
+export function getWebRtcUnavailableReason(): 'webrtc_blocked' | 'webrtc_unsupported' {
+  const target = globalThis as {
+    RTCPeerConnection?: unknown;
+    webkitRTCPeerConnection?: unknown;
+  };
+  const blocked =
+    ('RTCPeerConnection' in target && typeof target.RTCPeerConnection !== 'function') ||
+    ('webkitRTCPeerConnection' in target && typeof target.webkitRTCPeerConnection !== 'function');
+  return blocked ? 'webrtc_blocked' : 'webrtc_unsupported';
 }
 
 export interface WebRtcPeerCallbacks {
@@ -55,6 +72,8 @@ export class WebRtcPeerSession {
   private endOfCandidatesSent = false;
   private remoteDescriptionSet = false;
   private pendingRemoteCandidates: RTCIceCandidateInit[] = [];
+  private remoteTcpPassiveCandidates = 0;
+  private remoteEndOfCandidates = false;
   private remoteEndOfCandidatesPending = false;
   private queuedChunks: Uint8Array[] = [];
   private queueHead = 0;
@@ -139,10 +158,12 @@ export class WebRtcPeerSession {
     if (this.closed || !pc) return;
 
     if (signal.kind === 'answer') {
+      if (REMOTE_TCP_PASSIVE_RE.test(signal.sdp)) this.remoteTcpPassiveCandidates += 1;
       if (!this.remoteDescriptionSet) void this.applyRemoteAnswer(pc, signal.sdp);
       return;
     }
     if (signal.kind === 'candidate') {
+      if (REMOTE_TCP_PASSIVE_RE.test(signal.candidate)) this.remoteTcpPassiveCandidates += 1;
       const init: RTCIceCandidateInit = {
         candidate: signal.candidate,
         ...(signal.sdpMid !== undefined ? { sdpMid: signal.sdpMid } : {}),
@@ -162,7 +183,9 @@ export class WebRtcPeerSession {
         this.remoteEndOfCandidatesPending = true;
         return;
       }
+      this.remoteEndOfCandidates = true;
       void this.addRemoteCandidateSafe(pc, null);
+      this.maybeFailZeroCandidates();
     }
   }
 
@@ -283,11 +306,25 @@ export class WebRtcPeerSession {
     if (this.endOfCandidatesSent || this.closed) return;
     this.endOfCandidatesSent = true;
     this.callbacks.onLocalSignal({ kind: 'end_of_candidates' });
+    this.maybeFailZeroCandidates();
+  }
+
+  /**
+   * Under `disable_non_proxied_udp`, Chromium emits 0 JS ICE candidates yet
+   * still keeps internal `0.0.0.0:9` / `:::9` active ICE-TCP ports that can
+   * dial the host's `tcptype passive` candidates once signaling arrives. Only
+   * fast-fail `webrtc_blocked` after both sides finish gathering with no
+   * remote TCP-passive candidate to dial.
+   */
+  private maybeFailZeroCandidates(): void {
+    if (!this.endOfCandidatesSent || !this.remoteEndOfCandidates || this.closed) return;
     const connected =
       this.wasOpen ||
       this.pc?.iceConnectionState === 'connected' ||
       this.pc?.iceConnectionState === 'completed';
-    if (this.rawLocalCandidates === 0 && !connected) this.fail('webrtc_blocked');
+    if (this.rawLocalCandidates === 0 && this.remoteTcpPassiveCandidates === 0 && !connected) {
+      this.fail('webrtc_blocked');
+    }
   }
 
   private handlePeerStateChange(pc: RTCPeerConnection): void {
@@ -329,6 +366,9 @@ export class WebRtcPeerSession {
       if (this.remoteEndOfCandidatesPending) {
         this.remoteEndOfCandidatesPending = false;
         await this.addRemoteCandidateSafe(pc, null);
+        if (this.closed || this.pc !== pc) return;
+        this.remoteEndOfCandidates = true;
+        this.maybeFailZeroCandidates();
       }
     } catch {
       if (!this.closed && this.pc === pc) this.fail('ice_failed');

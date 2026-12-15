@@ -718,3 +718,209 @@ test('DirectEndpointHost and P2pPeers handle discovery and weriftLoader rejectio
   assert.equal(report.fallbackReason, 'host_unavailable');
   assert.equal(unhandled.length, 0);
 });
+
+test('DirectEndpointHost skips IPv4 literal stunHost for IPv6 reachability and falls back across eligible STUN hosts', async (t) => {
+  const ipv6Interfaces = {
+    lan: [{ address: '192.168.1.10', interfaceName: 'eth0', family: 'IPv4', scope: 'lan' }],
+    vpn: [],
+    ipv6: [{ address: '2001:db8::1', interfaceName: 'eth0', family: 'IPv6', scope: 'ipv6' }],
+    publicIpv4: [],
+  };
+  const natResult = {
+    natType: 'address_restricted',
+    mappedIp: '198.51.100.77',
+    mappedPort: 44_000,
+    samples: [],
+    filtering: 'address_restricted',
+    mapping: 'endpoint_independent',
+  };
+
+  // Case 1: IPv4 literal stunHost (e.g. behind Cloudflare proxy) is skipped;
+  // IPv4-only companion returning 'none' falls through to the next eligible companion host.
+  const v6Calls1 = [];
+  const published1 = [];
+  const host1 = new DirectEndpointHost({
+    enabled: true,
+    portMapper: null,
+    collectInterfaces: () => ipv6Interfaces,
+    getRawInterfaces: () => ({}),
+    probeStun: async () => [
+      {
+        url: 'stun:161.118.255.179:3478',
+        host: '161.118.255.179',
+        ip: '161.118.255.179',
+        port: 3478,
+        rttMs: 15,
+        mappedAddress: { ip: '198.51.100.77', port: 44_000 },
+      },
+      {
+        url: 'stun:stun.miwifi.com:3478',
+        host: 'stun.miwifi.com',
+        ip: '120.92.1.1',
+        port: 3478,
+        rttMs: 25,
+        mappedAddress: { ip: '198.51.100.77', port: 44_000 },
+      },
+    ],
+    classifyNat: async () => natResult,
+    probeIpv6: async (host, port) => {
+      v6Calls1.push({ host, port });
+      if (host === 'stun.cloudflare.com') return { status: 'open' };
+      return { status: 'none' };
+    },
+    rescanIntervalMs: 60_000,
+    onPublishStatus: (status) => published1.push(status),
+    log: () => {},
+  });
+  t.onTestFinished(() => host1.stop());
+
+  await host1.onRelayReady({
+    enabled: true,
+    stunHost: '161.118.255.179',
+    stunPort: 3478,
+    stunAltPort: 3479,
+    iceServers: [{ urls: 'stun:161.118.255.179:3478' }],
+    companionStunServers: [
+      'stun:stun.miwifi.com:3478',
+      'stun:stun.cloudflare.com:3478',
+      'stun:stun.l.google.com:19302',
+    ],
+  });
+
+  assert.deepEqual(v6Calls1, [
+    { host: 'stun.miwifi.com', port: 3478 },
+    { host: 'stun.cloudflare.com', port: 3478 },
+  ]);
+  assert.equal(published1[published1.length - 1]?.ipv6Status, 'open');
+
+  // Case 2: Hostname stunHost is tried first; if it returns 'none', skip its alt port
+  // and fall back to companion STUN.
+  const v6Calls2 = [];
+  const published2 = [];
+  const host2 = new DirectEndpointHost({
+    enabled: true,
+    portMapper: null,
+    collectInterfaces: () => ipv6Interfaces,
+    getRawInterfaces: () => ({}),
+    probeStun: async () => [
+      {
+        url: 'stun:relay.example.com:3478',
+        host: 'relay.example.com',
+        ip: '203.0.113.10',
+        port: 3478,
+        rttMs: 10,
+        mappedAddress: { ip: '198.51.100.77', port: 44_000 },
+      },
+      {
+        url: 'stun:relay.example.com:3479',
+        host: 'relay.example.com',
+        ip: '203.0.113.10',
+        port: 3479,
+        rttMs: 11,
+        mappedAddress: { ip: '198.51.100.77', port: 44_000 },
+      },
+    ],
+    classifyNat: async () => natResult,
+    probeIpv6: async (host, port) => {
+      v6Calls2.push({ host, port });
+      if (host === 'stun.l.google.com') return { status: 'firewalled' };
+      return { status: 'none' };
+    },
+    rescanIntervalMs: 60_000,
+    onPublishStatus: (status) => published2.push(status),
+    log: () => {},
+  });
+  t.onTestFinished(() => host2.stop());
+
+  await host2.onRelayReady({
+    enabled: true,
+    stunHost: 'relay.example.com',
+    stunPort: 3478,
+    stunAltPort: 3479,
+    iceServers: [],
+    companionStunServers: ['stun:stun.l.google.com:19302'],
+  });
+
+  assert.deepEqual(v6Calls2, [
+    { host: 'relay.example.com', port: 3478 },
+    { host: 'stun.l.google.com', port: 19_302 },
+  ]);
+  assert.equal(published2[published2.length - 1]?.ipv6Status, 'firewalled');
+
+  // Case 3: IPv6 literal stunHost (bracketed) is normalized and tried first.
+  const v6Calls3 = [];
+  const published3 = [];
+  const host3 = new DirectEndpointHost({
+    enabled: true,
+    portMapper: null,
+    collectInterfaces: () => ipv6Interfaces,
+    getRawInterfaces: () => ({}),
+    probeStun: async () => [],
+    classifyNat: async () => natResult,
+    probeIpv6: async (host, port) => {
+      v6Calls3.push({ host, port });
+      return { status: 'open' };
+    },
+    backoffDelaysMs: [60_000],
+    rescanIntervalMs: 60_000,
+    onPublishStatus: (status) => published3.push(status),
+    log: () => {},
+  });
+  t.onTestFinished(() => host3.stop());
+
+  await host3.onRelayReady({
+    enabled: true,
+    stunHost: '[2001:db8::9]',
+    stunPort: 3478,
+    iceServers: [],
+    companionStunServers: ['stun:stun.cloudflare.com:3478'],
+  });
+
+  assert.deepEqual(v6Calls3, [{ host: '2001:db8::9', port: 3478 }]);
+  assert.equal(published3[published3.length - 1]?.ipv6Status, 'open');
+
+  // Case 4: IPv4 literal stunHost with no companion/ICE STUN servers falls back to default pool.
+  const v6Calls4 = [];
+  const published4 = [];
+  const host4 = new DirectEndpointHost({
+    enabled: true,
+    portMapper: null,
+    collectInterfaces: () => ipv6Interfaces,
+    getRawInterfaces: () => ({}),
+    probeStun: async () => [
+      {
+        url: 'stun:161.118.255.179:3478',
+        host: '161.118.255.179',
+        ip: '161.118.255.179',
+        port: 3478,
+        rttMs: 12,
+        mappedAddress: { ip: '198.51.100.77', port: 44_000 },
+      },
+    ],
+    classifyNat: async () => natResult,
+    probeIpv6: async (host, port) => {
+      v6Calls4.push({ host, port });
+      if (host === 'stun.cloudflare.com') return { status: 'firewalled' };
+      return { status: 'none' };
+    },
+    rescanIntervalMs: 60_000,
+    onPublishStatus: (status) => published4.push(status),
+    log: () => {},
+  });
+  t.onTestFinished(() => host4.stop());
+
+  await host4.onRelayReady({
+    enabled: true,
+    stunHost: '161.118.255.179',
+    stunPort: 3478,
+    iceServers: [],
+    companionStunServers: [],
+  });
+
+  assert.equal(
+    v6Calls4.some((c) => c.host === '161.118.255.179'),
+    false,
+  );
+  assert.ok(v6Calls4.some((c) => c.host === 'stun.cloudflare.com' && c.port === 3478));
+  assert.equal(published4[published4.length - 1]?.ipv6Status, 'firewalled');
+});
