@@ -3,11 +3,18 @@
 // possible. What the messages mean is the subclass's business.
 
 import type { ClientJsonMessage, ClientPingMessage, ServerJsonMessage } from '@protocol/messages';
-import { WS_CLIENT_PATH } from '@protocol/messages';
-import type { ConnectionConfig, ConnectionState } from './types';
+import type {
+  ConnectionConfig,
+  ConnectionState,
+  P2pTransportDetails,
+  TransportMode,
+} from './types';
 import { AdapterEvents } from './adapterEvents';
 import { encodeStringToBytes } from '@/shared/keys/keyEncoder';
-import { InputQueue } from './inputQueue';
+import { type BinarySendSink, InputQueue } from './inputQueue';
+import { readChannelBytes } from './p2pStats';
+import { P2pTransport } from './p2pTransport';
+import { RELAY_ONLY_CLIENT_TYPES, resolveWsUrl } from './wsUrl';
 
 /** How long a ping may go unanswered before the socket is written off. */
 const PROBE_TIMEOUT_MS = 3000;
@@ -36,7 +43,8 @@ export abstract class RelaySocket extends AdapterEvents {
   protected authFailureDetail: string | null = null;
   protected authFailureCode: string | null = null;
   protected temporaryFailureCode: string | null = null;
-  private input = new InputQueue(() => this.ws);
+  protected readonly p2p: P2pTransport;
+  private input: InputQueue;
 
   protected terminalCols = 80;
   protected terminalRows = 24;
@@ -44,6 +52,27 @@ export abstract class RelaySocket extends AdapterEvents {
   constructor(config: ConnectionConfig) {
     super();
     this.config = { ...config };
+    this.p2p = new P2pTransport({
+      sendRelaySignal: (sessionId, signal) =>
+        this.sendRelayOnlyJson({ type: 'p2p_signal', sessionId, signal }),
+      sendRelayTransport: (mode, meta) =>
+        this.sendRelayOnlyJson({ type: 'p2p_transport', mode, ...meta }),
+      onBeforeCutover: () => this.flushInput(),
+      onBinaryData: (data) => {
+        this.lastInboundAt = Date.now();
+        this.emit('binaryData', data);
+      },
+      onServerJson: (msg) => {
+        this.lastInboundAt = Date.now();
+        if (msg.type === 'pong') this.handlePong();
+        else this.handleServerMessage(msg);
+      },
+      onStateChange: (mode, details) => {
+        this.emit('transportChange', mode, details);
+        if (mode === 'direct') this.sendPing();
+      },
+    });
+    this.input = new InputQueue(() => this.activeBinarySink());
   }
 
   /** The first message on a fresh socket. */
@@ -62,6 +91,18 @@ export abstract class RelaySocket extends AdapterEvents {
 
   public getState(): ConnectionState {
     return this.state;
+  }
+
+  public getTransportMode(): TransportMode {
+    return this.p2p.getMode();
+  }
+
+  public getTransportDetails(): P2pTransportDetails {
+    return this.p2p.getDetails();
+  }
+
+  public retryP2p(): void {
+    this.p2p.retryNow();
   }
 
   protected setState(newState: ConnectionState, detail?: string, code?: string): void {
@@ -103,26 +144,19 @@ export abstract class RelaySocket extends AdapterEvents {
       this.connectStartedAt = Date.now();
       socket.binaryType = 'arraybuffer';
 
-      // Every handler is bound to the socket that registered it. A socket the
-      // adapter has already moved on from must never mutate adapter state: its
-      // close arrives after the replacement is connected, and acting on it used
-      // to drop `this.ws` and schedule a *second* live connection — the browser
-      // ended up holding both a controller and a viewer session at once.
+      // Bind handlers to this socket instance so delayed events from a replaced
+      // socket can never mutate adapter state or spawn a duplicate session.
       socket.onopen = () => {
-        if (this.isStaleSocket(socket)) return;
-        this.handleOpen();
+        if (!this.isStaleSocket(socket)) this.handleOpen();
       };
       socket.onmessage = (event) => {
-        if (this.isStaleSocket(socket)) return;
-        void this.handleMessage(event);
+        if (!this.isStaleSocket(socket)) void this.handleMessage(event);
       };
       socket.onerror = (event) => {
-        if (this.isStaleSocket(socket)) return;
-        this.handleError(event);
+        if (!this.isStaleSocket(socket)) this.handleError(event);
       };
       socket.onclose = (event) => {
-        if (this.isStaleSocket(socket)) return;
-        this.handleClose(event);
+        if (!this.isStaleSocket(socket)) this.handleClose(event);
       };
     } catch (err) {
       this.setState(
@@ -134,22 +168,14 @@ export abstract class RelaySocket extends AdapterEvents {
     }
   }
 
-  /**
-   * True when `socket` is no longer the adapter's live socket. Late events from
-   * a superseded or manually closed socket land here and are dropped.
-   */
   private isStaleSocket(socket: WebSocket): boolean {
     return this.ws !== socket;
   }
 
-  /**
-   * Drop the current socket without going through `handleClose`. Handlers are
-   * cleared first so the pending close event cannot reach the adapter at all,
-   * and `this.ws` is cleared before `close()` so any handler that did survive
-   * would still see itself as stale.
-   */
+  /** Drop the current socket silently so late close events never reach the adapter. */
   private teardownSocket(code = 1000, reason = 'Client closed the connection'): void {
     this.input.clear();
+    this.p2p.stop();
     const socket = this.ws;
     if (!socket) return;
     this.ws = null;
@@ -174,13 +200,7 @@ export abstract class RelaySocket extends AdapterEvents {
     this.setState('disconnected');
   }
 
-  /**
-   * Swap credentials and rebuild the connection as one step.
-   *
-   * Pairing used to do this as `disconnect()` plus a delayed `connect()`, which
-   * left a window where the old socket's close could race the new socket into
-   * existence. Callers get an atomic replacement instead.
-   */
+  /** Atomically swap credentials and rebuild the connection without close/connect races. */
   public reconnectWith(partialConfig: Partial<ConnectionConfig>): void {
     this.updateConfig(partialConfig);
     this.clearTimers();
@@ -194,14 +214,8 @@ export abstract class RelaySocket extends AdapterEvents {
   }
 
   /**
-   * The page has come back: visible again, restored from the back/forward
-   * cache, or back online. A phone that slept may be sitting out a long
-   * reconnect backoff, or holding a socket the OS killed without a close
-   * event; either way the user is looking at a dead terminal. Recover now.
-   *
-   * A live-looking socket is not dropped on suspicion. It is probed first,
-   * because a false drop is expensive: the relay starts a fresh Herdr client
-   * for the new socket, and this window loses the workspace and tab it had.
+   * Recover when the page wakes or comes back online. Live-looking sockets are
+   * probed rather than blindly dropped so a healthy PTY keeps its tab state.
    */
   public wake(_reason: string): void {
     if (
@@ -234,6 +248,8 @@ export abstract class RelaySocket extends AdapterEvents {
       now - this.lastInboundAt > this.pingIntervalMs() + 2000
     ) {
       this.probeLiveness();
+    } else if (socket.readyState === WebSocket.OPEN && this.p2p.canRetry()) {
+      this.p2p.retryNow();
     }
   }
 
@@ -245,12 +261,22 @@ export abstract class RelaySocket extends AdapterEvents {
   private probeLiveness(): void {
     const socket = this.ws;
     if (!socket || socket.readyState !== WebSocket.OPEN || this.probeTimer) return;
+    const probedDirect = this.p2p.isDirect();
     const sentAt = Date.now();
     this.sendPing();
     this.probeTimer = setTimeout(() => {
       this.probeTimer = null;
       if (this.ws !== socket) return;
-      if (this.lastInboundAt < sentAt) this.dropStaleSocket('connection_stale');
+      if (this.lastInboundAt < sentAt) {
+        if (probedDirect && this.p2p.isDirect()) {
+          // Direct DataChannel went silent; fall back to the still-open relay
+          // socket and probe it before declaring the whole session dead.
+          this.p2p.handleSilentDrop();
+          this.probeLiveness();
+          return;
+        }
+        this.dropStaleSocket('connection_stale');
+      }
     }, PROBE_TIMEOUT_MS);
   }
 
@@ -272,7 +298,6 @@ export abstract class RelaySocket extends AdapterEvents {
   private async handleMessage(event: MessageEvent): Promise<void> {
     this.lastInboundAt = Date.now();
     if (typeof event.data === 'string') {
-      // JSON Control message
       try {
         const msg = JSON.parse(event.data) as ServerJsonMessage;
         if (msg.type === 'pong') this.handlePong();
@@ -280,18 +305,14 @@ export abstract class RelaySocket extends AdapterEvents {
       } catch (e) {
         console.warn('Received unparseable text frame from server:', e);
       }
-    } else if (event.data instanceof ArrayBuffer) {
-      // Binary frame (raw ANSI stream)
-      this.emit('binaryData', new Uint8Array(event.data));
-    } else if (typeof Blob !== 'undefined' && event.data instanceof Blob) {
-      // Binary Blob fallback
-      try {
-        const buf = await event.data.arrayBuffer();
-        this.emit('binaryData', new Uint8Array(buf));
-      } catch (e) {
-        console.error('Failed to convert Blob to ArrayBuffer:', e);
-      }
+      return;
     }
+    if (event.data instanceof ArrayBuffer) {
+      this.emit('binaryData', new Uint8Array(event.data));
+      return;
+    }
+    const bytes = await readChannelBytes(event.data);
+    if (bytes) this.emit('binaryData', bytes);
   }
 
   private handlePong(): void {
@@ -309,6 +330,7 @@ export abstract class RelaySocket extends AdapterEvents {
 
   private handleClose(event: CloseEvent): void {
     this.clearTimers();
+    this.p2p.stop();
     this.ws = null;
 
     if (this.authFailureDetail) {
@@ -417,10 +439,38 @@ export abstract class RelaySocket extends AdapterEvents {
     this.sendJson(msg);
   }
 
+  private sendRelayOnlyJson(msg: ClientJsonMessage): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(msg));
+    }
+  }
+
+  private activeBinarySink(): BinarySendSink | null {
+    if (this.p2p.isDirect()) {
+      return {
+        bufferedAmount: this.p2p.getBufferedAmount(),
+        send: (bytes) => {
+          if (!this.p2p.sendBinary(bytes) && this.ws?.readyState === WebSocket.OPEN) {
+            this.ws.send(bytes);
+          }
+        },
+      };
+    }
+    const socket = this.ws;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return null;
+    return {
+      bufferedAmount: socket.bufferedAmount ?? 0,
+      send: (bytes) => {
+        if (this.ws === socket && socket.readyState === WebSocket.OPEN) socket.send(bytes);
+      },
+    };
+  }
+
   public sendJson(msg: ClientJsonMessage): void {
     // Flush queued input before control messages so resize/control frames do
     // not interleave ahead of earlier keystrokes.
     this.flushInput();
+    if (!RELAY_ONLY_CLIENT_TYPES.has(msg.type) && this.p2p.sendJson(msg)) return;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(msg));
     }
@@ -435,6 +485,8 @@ export abstract class RelaySocket extends AdapterEvents {
   }
 
   public sendBinary(data: Uint8Array | ArrayBuffer): void {
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    if (this.p2p.sendBinary(bytes)) return;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(data);
     }
@@ -444,29 +496,4 @@ export abstract class RelaySocket extends AdapterEvents {
     const bytes = encodeStringToBytes(text);
     this.sendInput(bytes);
   }
-}
-
-function resolveWsUrl(configuredUrl: string): string {
-  if (/^wss?:\/\//i.test(configuredUrl)) {
-    return configuredUrl;
-  }
-  if (/^https?:\/\//i.test(configuredUrl)) {
-    // Older settings accepted an HTTP origin in the WebSocket field. Keep
-    // those credentials usable while upgrading the transport to ws/wss.
-    const url = new URL(configuredUrl);
-    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-    if (!url.pathname || url.pathname === '/') url.pathname = WS_CLIENT_PATH;
-    return url.toString();
-  }
-
-  // Relative path or same-origin fallback
-  if (typeof window !== 'undefined' && window.location) {
-    const isHttps = window.location.protocol === 'https:';
-    const wsProtocol = isHttps ? 'wss:' : 'ws:';
-    const host = window.location.host;
-    const path = configuredUrl.startsWith('/') ? configuredUrl : `/${configuredUrl}`;
-    return `${wsProtocol}//${host}${path}`;
-  }
-
-  return `ws://127.0.0.1:8787/ws/client`;
 }

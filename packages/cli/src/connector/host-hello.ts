@@ -12,6 +12,7 @@ export interface HostHelloIdentity {
   version: string;
   terminalPalette: unknown;
   terminalFont: unknown;
+  p2pAvailable?: boolean;
 }
 
 /** Built afresh for each connection, so a reconnect reports the config as it is now. */
@@ -41,6 +42,7 @@ export function hostHello(identity: HostHelloIdentity) {
       CAPABILITY.pasteStream,
       CAPABILITY.fsBrowse,
       CAPABILITY.paneActions,
+      ...(identity.p2pAvailable ? [CAPABILITY.p2pWebrtc] : []),
       ...(process.platform === 'win32' ? [CAPABILITY.adminTabs] : []),
     ],
   };

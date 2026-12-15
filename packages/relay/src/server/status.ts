@@ -35,6 +35,10 @@ export function statusSnapshot(
     bytesReceived: client.bytesReceived,
     bytesSent: client.bytesSent,
     ip: client.ip,
+    transportMode: client.transportMode,
+    ...(client.p2pCandidateType ? { p2pCandidateType: client.p2pCandidateType } : {}),
+    ...(client.p2pProtocol ? { p2pProtocol: client.p2pProtocol } : {}),
+    ...(client.p2pIpVersion ? { p2pIpVersion: client.p2pIpVersion } : {}),
   }));
   // The roster is read once and used twice: the operator response carries it
   // whole, and every response carries the per-host tally derived from it. A
@@ -115,6 +119,8 @@ export function statusSnapshot(
       adminConfigured: Boolean(relay.adminToken),
       adminStatusPath: '/api/admin/status',
       dashboardPath: '/admin',
+      p2pEnabled: relay.p2pEnabled,
+      stunPort: relay.stunServer?.address()?.port ?? 0,
     },
   };
 }

@@ -7,6 +7,7 @@
 import type * as Clipboard from './clipboard.js';
 import type * as Fs from './files.js';
 import type { ClientRole, PaneActionKind, StreamAddressed } from './messages.js';
+import type * as P2p from './p2p.js';
 
 export interface RelayHostReadyMessage {
   type: 'host_ready';
@@ -15,6 +16,8 @@ export interface RelayHostReadyMessage {
   clientCount: number;
   /** What this relay does for hosts; older relays leave it out. */
   capabilities?: string[];
+  /** Default ICE servers configured on this relay for P2P hole punching. */
+  iceServers?: P2p.IceServerConfig[];
 }
 
 /** How many browsers watch; the host stops its telemetry at zero. */
@@ -30,6 +33,12 @@ export interface RelaySessionStartMessage extends StreamAddressed {
   role: ClientRole;
   /** Present when the host negotiated v2 frames and an index was free. */
   streamIndex?: number;
+  /** When true, buffer initial PTY output while WebRTC P2P races to connect. */
+  p2pPending?: boolean;
+  /** Unique token binding P2P signaling and DataChannel hello for this session. */
+  p2pSessionId?: string;
+  /** ICE servers to use for this session's PeerConnection. */
+  iceServers?: P2p.IceServerConfig[];
 }
 
 export interface RelaySessionStopMessage extends StreamAddressed {
@@ -129,4 +138,6 @@ export type RelayToHostMessage =
   | Fs.RelayFsRenameRequestMessage
   | Fs.RelayFsDeleteRequestMessage
   | Clipboard.RelayClipboardReadReplyMessage
+  | P2p.RelayP2pSignalMessage
+  | P2p.RelayP2pTransportMessage
   | RelayErrorMessage;

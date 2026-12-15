@@ -110,6 +110,8 @@ const info: Handler = (relay, _req, res) => {
     adminStatusPath: '/api/admin/status',
     publicUrl,
     remoteAdminUrl: relay.relayMode === 'remote' ? `${publicUrl}/admin` : null,
+    p2pEnabled: relay.p2pEnabled,
+    stunPort: relay.stunServer?.address()?.port ?? 0,
   });
 };
 

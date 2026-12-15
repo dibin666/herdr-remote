@@ -77,6 +77,8 @@ test('relay info identifies local and operator-facing deployments without creden
     adminStatusPath: '/api/admin/status',
     publicUrl: 'http://127.0.0.1:0',
     remoteAdminUrl: null,
+    p2pEnabled: false,
+    stunPort: 0,
   });
 });
 

@@ -8,6 +8,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  DEFAULT_ICE_SERVERS,
+  type IceServerConfig,
+  P2P_CONNECT_TIMEOUT_MS,
+  parseIceServers,
+  sanitizeIceServers,
+} from './protocol/p2p.js';
 
 const PACKAGE_ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -28,6 +35,14 @@ export interface RelayConfig {
     allowedOrigins: string[];
     trustProxy: boolean;
     hostReconnectGraceMs: number;
+    /** Null means automatic: enabled in remote mode, off in local mode. */
+    p2pEnabled: boolean | null;
+    p2pConnectTimeoutMs: number;
+    iceServers: IceServerConfig[];
+    /** Built-in UDP STUN server port; 0 disables it. */
+    stunPort: number;
+    stunBind: string;
+    stunHost: string;
     /** Development only: simulated round-trip latency. */
     devLatencyMs?: number;
   };
@@ -86,6 +101,12 @@ const DEFAULTS: RelayConfig = {
     allowedOrigins: [],
     trustProxy: false,
     hostReconnectGraceMs: 30 * 1000,
+    p2pEnabled: null,
+    p2pConnectTimeoutMs: P2P_CONNECT_TIMEOUT_MS,
+    iceServers: [...DEFAULT_ICE_SERVERS],
+    stunPort: 0,
+    stunBind: '',
+    stunHost: '',
   },
   auth: {
     pairingTtlMs: 10 * 60 * 1000,
@@ -233,6 +254,19 @@ function applyEnvironment(config: RelayConfigDraft, env: NodeJS.ProcessEnv): voi
   if (env.RELAY_TRUST_PROXY !== undefined) {
     config.relay.trustProxy = parseBoolean(env.RELAY_TRUST_PROXY, config.relay.trustProxy);
   }
+  if (env.RELAY_P2P_ENABLED !== undefined) {
+    config.relay.p2pEnabled = parseBoolean(env.RELAY_P2P_ENABLED, config.relay.p2pEnabled);
+  }
+  if (env.RELAY_P2P_CONNECT_TIMEOUT_MS) {
+    config.relay.p2pConnectTimeoutMs = env.RELAY_P2P_CONNECT_TIMEOUT_MS;
+  }
+  if (env.RELAY_ICE_SERVERS !== undefined) {
+    const parsed = parseIceServers(env.RELAY_ICE_SERVERS);
+    if (parsed !== null) config.relay.iceServers = parsed;
+  }
+  if (env.RELAY_STUN_PORT !== undefined) config.relay.stunPort = env.RELAY_STUN_PORT;
+  if (env.RELAY_STUN_BIND !== undefined) config.relay.stunBind = env.RELAY_STUN_BIND;
+  if (env.RELAY_STUN_HOST !== undefined) config.relay.stunHost = env.RELAY_STUN_HOST;
   if (env.RELAY_PASSWORD) config.auth.password = env.RELAY_PASSWORD;
   if (env.RELAY_ADMIN_TOKEN) config.auth.adminToken = env.RELAY_ADMIN_TOKEN;
   if (env.RELAY_AUTH_STATE_FILE) config.auth.stateFile = env.RELAY_AUTH_STATE_FILE;
@@ -266,6 +300,17 @@ function applyOptions(config: RelayConfigDraft, options: RelayOptions): void {
     config.relay.maxBufferedBytesPerClient = options['max-buffered-bytes'];
   if (options['host-reconnect-grace-ms'])
     config.relay.hostReconnectGraceMs = options['host-reconnect-grace-ms'];
+  if (options['p2p-enabled'] !== undefined)
+    config.relay.p2pEnabled = parseBoolean(options['p2p-enabled'], config.relay.p2pEnabled);
+  if (options['p2p-connect-timeout-ms'])
+    config.relay.p2pConnectTimeoutMs = options['p2p-connect-timeout-ms'];
+  if (options['ice-servers'] !== undefined) {
+    const parsed = parseIceServers(options['ice-servers']);
+    if (parsed !== null) config.relay.iceServers = parsed;
+  }
+  if (options['stun-port'] !== undefined) config.relay.stunPort = options['stun-port'];
+  if (options['stun-bind'] !== undefined) config.relay.stunBind = options['stun-bind'];
+  if (options['stun-host'] !== undefined) config.relay.stunHost = options['stun-host'];
 }
 
 function validate(config: RelayConfigDraft): RelayConfig {
@@ -303,6 +348,22 @@ function validate(config: RelayConfigDraft): RelayConfig {
     1000,
     24 * 60 * 60 * 1000,
   );
+  config.relay.p2pEnabled =
+    config.relay.p2pEnabled === null || config.relay.p2pEnabled === undefined
+      ? null
+      : parseBoolean(config.relay.p2pEnabled, null);
+  config.relay.p2pConnectTimeoutMs = parseInteger(
+    config.relay.p2pConnectTimeoutMs,
+    DEFAULTS.relay.p2pConnectTimeoutMs,
+    500,
+    15_000,
+  );
+  config.relay.iceServers = Array.isArray(config.relay.iceServers)
+    ? sanitizeIceServers(config.relay.iceServers)
+    : [...DEFAULT_ICE_SERVERS];
+  config.relay.stunPort = parseInteger(config.relay.stunPort, DEFAULTS.relay.stunPort, 0, 65535);
+  config.relay.stunBind = typeof config.relay.stunBind === 'string' ? config.relay.stunBind : '';
+  config.relay.stunHost = typeof config.relay.stunHost === 'string' ? config.relay.stunHost : '';
   config.auth.pairingTtlMs = parseInteger(
     config.auth.pairingTtlMs,
     DEFAULTS.auth.pairingTtlMs,

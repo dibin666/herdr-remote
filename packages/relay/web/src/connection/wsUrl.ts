@@ -1,0 +1,36 @@
+// Resolve configured relay URLs to WebSocket endpoints and classify relay-only messages.
+
+import { WS_CLIENT_PATH } from '@protocol/messages';
+
+/** Messages that always travel on the relay WebSocket (auth, signaling, control). */
+export const RELAY_ONLY_CLIENT_TYPES = new Set([
+  'hello',
+  'p2p_signal',
+  'p2p_transport',
+  'claim_control',
+  'release_control',
+]);
+
+export function resolveWsUrl(configuredUrl: string): string {
+  if (/^wss?:\/\//i.test(configuredUrl)) {
+    return configuredUrl;
+  }
+  if (/^https?:\/\//i.test(configuredUrl)) {
+    // Older settings accepted an HTTP origin in the WebSocket field. Keep
+    // those credentials usable while upgrading the transport to ws/wss.
+    const url = new URL(configuredUrl);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    if (!url.pathname || url.pathname === '/') url.pathname = WS_CLIENT_PATH;
+    return url.toString();
+  }
+
+  if (typeof window !== 'undefined' && window.location) {
+    const isHttps = window.location.protocol === 'https:';
+    const wsProtocol = isHttps ? 'wss:' : 'ws:';
+    const host = window.location.host;
+    const path = configuredUrl.startsWith('/') ? configuredUrl : `/${configuredUrl}`;
+    return `${wsProtocol}//${host}${path}`;
+  }
+
+  return `ws://127.0.0.1:8787/ws/client`;
+}

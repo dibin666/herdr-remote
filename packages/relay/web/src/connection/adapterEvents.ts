@@ -18,7 +18,7 @@ import type {
   ServerFsPreviewResponseMessage,
 } from '@protocol/files';
 import type { HostTerminalFont } from '@protocol/terminal';
-import type { ConnectionState } from './types';
+import type { ConnectionState, P2pTransportDetails, TransportMode } from './types';
 
 export type AdapterEventMap = {
   /**
@@ -69,6 +69,8 @@ export type AdapterEventMap = {
   error: (error: { code: string | number; message: string }) => void;
   binaryData: (data: Uint8Array) => void;
   rttUpdate: (rttMs: number) => void;
+  /** Active data path changed (local, negotiating P2P, direct P2P, or relay fallback). */
+  transportChange: (mode: TransportMode, details: P2pTransportDetails) => void;
   pasteFileReady: (path: string, requestId?: string) => void;
   /** The workstation asks for one slice of an upload this window announced. */
   pasteFileChunkRequest: (requestId: string, index: number) => void;
@@ -121,6 +123,7 @@ export class AdapterEvents {
     error: new Set(),
     binaryData: new Set(),
     rttUpdate: new Set(),
+    transportChange: new Set(),
     pasteFileReady: new Set(),
     pasteFileChunkRequest: new Set(),
     openLink: new Set(),

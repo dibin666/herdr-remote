@@ -9,7 +9,12 @@ import type { HostTerminalPalette } from '@protocol/terminal';
 import type { Language, Translate } from '@/shared/i18n';
 import type { HerdrClientAdapter } from '@/connection/clientAdapter';
 import type { KeyModifiers } from '@/shared/keys/keyEncoder';
-import type { ConnectionConfig, ConnectionState } from '@/connection/types';
+import type {
+  ConnectionConfig,
+  ConnectionState,
+  P2pTransportDetails,
+  TransportMode,
+} from '@/connection/types';
 import type { AgentProfileId } from '@/features/agents/agentKeymaps';
 import type { ShellProfile } from '@/features/keyboard/shellProfile';
 import type { ImageUploadProgress, PreparedImagePaste } from '@/features/paste/imagePaste';
@@ -79,6 +84,10 @@ export interface ConnectionContextValue {
   sharedWindowCount: number;
   /** Incremented when a profile/session needs the xterm buffer reset. */
   terminalResetVersion: number;
+  transportMode: TransportMode;
+  transportDetails: P2pTransportDetails;
+  p2pSupported: boolean;
+  retryP2p: () => void;
   rttMs: number | null;
   /**
    * What the workstation's agents are doing, or null before it has said.

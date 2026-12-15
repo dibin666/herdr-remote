@@ -11,8 +11,15 @@ import type {
   ServerUpdateStatusMessage,
   HostShellProfile,
 } from '../protocol/messages.js';
+import type {
+  P2pCandidateType,
+  P2pIpVersion,
+  P2pProtocol,
+  TransportMode,
+} from '../protocol/p2p.js';
 import type { HostTerminalFont, HostTerminalPalette } from '../protocol/terminal.js';
 import type { RelayConfig } from '../relay-config.js';
+import type { StunServer } from './stun-server.js';
 
 /** A WebSocket plus the liveness flag the heartbeat keeps on it. */
 export type RelaySocket = WebSocket & { isAlive?: boolean };
@@ -25,6 +32,8 @@ interface ClientSession {
   cols: number;
   rows: number;
   ready: boolean;
+  /** Nonce binding P2P signaling and DataChannel hello for this session. */
+  p2pSessionId?: string;
 }
 
 /** A connected workstation. */
@@ -44,6 +53,8 @@ export interface RelayHost {
   fsBrowse: boolean;
   /** The host can focus its Herdr panes and send them keys on a window's behalf. */
   paneActions: boolean;
+  /** The host supports direct WebRTC DataChannel peer-to-peer sessions. */
+  p2pWebrtc: boolean;
   arch: string;
   connectedAt: string;
   connectedAtMs: number;
@@ -84,6 +95,12 @@ export interface RelayClient {
   /** Stable per browser profile, supplied by the browser itself. */
   browserClientId: string | null;
   handoffCapable: boolean;
+  p2pWebrtc: boolean;
+  transportMode: TransportMode;
+  p2pCandidateType?: P2pCandidateType;
+  p2pProtocol?: P2pProtocol;
+  p2pIpVersion?: P2pIpVersion;
+  p2pSignalWindow?: AttemptWindow;
   session: ClientSession | null;
   role: ClientRole;
   controllerId: null;
@@ -141,6 +158,8 @@ export interface SendQueue {
 export interface RelayContext {
   config: RelayConfig;
   relayMode: 'local' | 'remote';
+  p2pEnabled: boolean;
+  stunServer: StunServer | null;
   hosts: Map<string, RelayHost>;
   clients: Map<string, RelayClient>;
   /** Stream id → client id. */

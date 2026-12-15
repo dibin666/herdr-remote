@@ -258,6 +258,7 @@ export const TerminalProvider: React.FC<{ children: ReactNode }> = ({ children }
       });
     },
     rttUpdate: (rttMs) => dispatch({ type: 'rtt', rttMs }),
+    transportChange: (mode, details) => dispatch({ type: 'transport', mode, details }),
     peerCount: (count) => dispatch({ type: 'peerCount', count }),
     sessionReady: () => {
       dispatch({ type: 'sessionReady' });
@@ -328,18 +329,15 @@ export const TerminalProvider: React.FC<{ children: ReactNode }> = ({ children }
     adapterRef.current?.disconnect();
   }, []);
 
+  const retryP2p = useCallback(() => {
+    adapterRef.current?.retryP2p();
+  }, []);
+
   const claimControl = useCallback((force: boolean = false) => {
     adapterRef.current?.claimControl(force);
   }, []);
 
-  /**
-   * Kept for clients and tests built against the lease, and deliberately inert.
-   *
-   * Input is not a lease any more: every paired window may type, and demoting
-   * this one locally would have the UI refuse keystrokes the relay would have
-   * accepted. The message is still sent, because a relay may still be listening
-   * for it, and the role is left to whatever the relay says it is.
-   */
+  /** Kept inert for protocol-1 callers; every paired window now has full input. */
   const releaseControl = useCallback(() => {
     adapterRef.current?.releaseControl();
   }, []);
@@ -402,6 +400,7 @@ export const TerminalProvider: React.FC<{ children: ReactNode }> = ({ children }
       adapter,
       connect,
       disconnect,
+      retryP2p,
       claimControl,
       releaseControl,
       herdrLaunch,
@@ -416,6 +415,7 @@ export const TerminalProvider: React.FC<{ children: ReactNode }> = ({ children }
       adapter,
       connect,
       disconnect,
+      retryP2p,
       claimControl,
       releaseControl,
       herdrLaunch,

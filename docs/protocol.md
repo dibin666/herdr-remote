@@ -928,3 +928,44 @@ toasted once per page. It is not a release, so it cannot be ignored. The
 status endpoints list each host's `version`, falling back to the `current` of
 its last `update_status`, and `latestVersion` when that status found a newer
 release; the operator board shows both.
+
+## Direct WebRTC P2P (`p2p_webrtc`)
+
+When the relay runs in `remote` mode (or with `RELAY_P2P_ENABLED=1`) and both
+the host connector and browser advertise `"p2p_webrtc"` in their `capabilities`,
+the relay acts as a signaling and fallback server:
+
+1. **Bootstrap**: `ready` (and `session_restarted`) carries `relayMode` and a
+   `p2p` block (`{ enabled, sessionId, iceServers, connectTimeoutMs }`). The
+   matching `session_start` sent to the host carries `p2pPending: true`,
+   `p2pSessionId`, and `iceServers`, instructing the host to briefly hold early
+   PTY output so zero data bytes traverse the relay when hole punching succeeds.
+2. **Trickle ICE signaling**: The browser creates the `"herdr-v1"` ordered
+   reliable DataChannel and SDP offer, exchanging `{ type: "p2p_signal",
+   sessionId, signal }` (`offer`, `answer`, `candidate`) over the authenticated
+   relay WebSockets. The host enables dual-stack IPv4/IPv6, STUN (`srflx`),
+   LAN host candidates, and ICE-TCP (`enableIceTcp: true`).
+3. **Priority activation & ordered cutover**: Once the DataChannel opens, the
+   browser sends `{ type: "p2p_hello", sessionId }` inside the channel.
+   - If the host is still in `p2p_pending`, it replies `{ type: "p2p_ready",
+     sessionId }` on the DataChannel and flushes buffered PTY output directly.
+   - If the stream already fell back to relayed WebSocket traffic (after
+     `connectTimeoutMs` or a transient failure), the host buffers new output and
+     sends `{ type: "p2p_cutover", sessionId }` on the TCP-ordered relay
+     WebSocket; after the browser sees the marker (guaranteeing all prior
+     relayed bytes are delivered) and sends `{ type: "p2p_cutover_ack",
+     sessionId }` on the DataChannel, the host switches cleanly to direct
+     delivery with zero reordered or duplicated ANSI bytes.
+4. **Chunked framing**: Messages on `"herdr-v1"` use a 1-byte header
+   (`0x80` = final chunk, `0x40` = UTF-8 JSON, `0x00` = binary PTY payload)
+   split into 16 KiB chunks (`P2P_MAX_CHUNK_BYTES = 16384`), staying safely
+   below every browser's SCTP `maxMessageSize`.
+5. **Fallback & recovery**: If ICE fails, times out, or a live DataChannel
+   closes/stalls, both ends fall back to the already-open relay WebSocket
+   without interrupting the PTY session, reporting `{ type: "p2p_transport",
+   mode: "direct" | "relay", ... }` so `/api/status` and `/api/admin/status`
+   reflect the active transport. The browser retries direct upgrades in the
+   background with exponential backoff and on wake/online events.
+6. **Built-in STUN**: Setting `RELAY_STUN_PORT` (e.g. `3478`) starts a stateless
+   RFC 5389 UDP STUN Binding Server (IPv4 + IPv6) inside `herdr-remote-relay`
+   and prepends it ahead of `RELAY_ICE_SERVERS`.

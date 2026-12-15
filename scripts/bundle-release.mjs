@@ -164,9 +164,9 @@ async function bundleCli(out) {
     outdir: path.join(out, 'dist'),
     splitting: true,
     chunkNames: 'chunks/[hash]',
-    // node-pty is native and stays an installed dependency. Ink loads the
-    // React devtools only under DEV=true, and they are not installed.
-    external: ['node-pty', 'react-devtools-core'],
+    // node-pty and node-datachannel carry native binaries and stay installed
+    // dependencies. Ink loads React devtools only under DEV=true.
+    external: ['node-pty', 'node-datachannel', 'react-devtools-core'],
   });
   // font-subset.ts looks for the wasm beside the bundle before asking harfbuzzjs.
   copy(
@@ -195,6 +195,7 @@ async function bundleCli(out) {
     dependencies: {
       'herdr-remote-relay': source.version,
       'node-pty': source.dependencies['node-pty'],
+      'node-datachannel': source.dependencies['node-datachannel'],
     },
     bundleDependencies: ['herdr-remote-relay'],
     scripts: { postinstall: 'node dist/postinstall.js' },

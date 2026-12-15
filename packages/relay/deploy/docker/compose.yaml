@@ -8,6 +8,8 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:8787:8787"
+      # Optional: expose UDP 3478 + set RELAY_STUN_PORT=3478 to enable built-in STUN.
+      # - "3478:3478/udp"
     environment:
       RELAY_BIND: 0.0.0.0
       RELAY_PORT: "8787"
@@ -16,6 +18,7 @@ services:
       RELAY_PASSWORD: change-me
       RELAY_TRUST_PROXY: "1"
       RELAY_AUTH_STATE_FILE: /data/relay-auth.json
+      # RELAY_STUN_PORT: "3478"
     volumes:
       - relay-state:/data
 

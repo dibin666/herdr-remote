@@ -30,6 +30,12 @@ Options:
   --max-pending-handshakes <n> Max unauthenticated WebSockets (default 1024)
   --max-buffered-bytes <n>   Max queued bytes per browser (default 4194304)
   --host-reconnect-grace-ms <n> Grace period for host handoff (default 30000)
+  --p2p-enabled <bool>       Enable WebRTC P2P signaling (RELAY_P2P_ENABLED)
+  --p2p-connect-timeout-ms <n> P2P priority window before fallback (default 2500)
+  --ice-servers <list|json>  STUN/TURN servers for P2P (RELAY_ICE_SERVERS)
+  --stun-port <number>       Built-in UDP STUN port, 0 disables (RELAY_STUN_PORT)
+  --stun-bind <address>      Built-in STUN bind address (RELAY_STUN_BIND)
+  --stun-host <host>         Public host advertised for built-in STUN (RELAY_STUN_HOST)
   --config <file>            JSON config file (HERDR_RELAY_CONFIG)
   -h, --help                 Show help
   -v, --version              Show version
@@ -93,6 +99,13 @@ async function main(argv = process.argv.slice(2)) {
     `  admin       ${config.auth.adminToken ? 'set (/admin)' : 'not configured'}\n`,
   );
   process.stdout.write(`  state file  ${server.stateFile}\n`);
+  const stunAddr = server.stunServer?.address();
+  process.stdout.write(
+    `  p2p webrtc  ${server.p2pEnabled ? 'enabled (priority direct + relay fallback)' : 'disabled'}\n`,
+  );
+  if (stunAddr) {
+    process.stdout.write(`  stun server udp://${stunAddr.host}:${stunAddr.port}\n`);
+  }
   if (configFile) process.stdout.write(`  config file ${configFile}\n`);
   if (!webUiBuilt()) {
     process.stdout.write('  web ui      NOT BUILT (run "npm run build" in this package)\n');

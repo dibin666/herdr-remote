@@ -5,6 +5,7 @@ import { cn } from '@/shared/lib/cn';
 import { TONE } from '@/shared/ui';
 import { AgentInbox } from '@/features/agents/AgentInbox';
 import { HostSwitcher } from '@/features/pairing/HostSwitcher';
+import { TransportBadge } from '@/features/status/TransportBadge';
 import { UpdateChip } from '@/features/status/UpdateNotice';
 
 interface MobileStatusBarProps {
@@ -58,15 +59,18 @@ export const MobileStatusBar: React.FC<MobileStatusBarProps> = ({
         </span>
       )}
       {connected ? (
-        <span
-          className="flex shrink-0 items-center gap-1 px-1 text-tui-muted"
-          title={t('header.latencyTitle')}
-        >
-          <span className="text-tui-faint">RTT</span>
-          <span className={cn(rttMs === null ? 'text-tui-faint' : 'text-tui-text')}>
-            {rttMs === null ? '—' : `${rttMs}ms`}
+        <>
+          <TransportBadge compact className="shrink-0 px-1" />
+          <span
+            className="flex shrink-0 items-center gap-1 px-1 text-tui-muted"
+            title={t('header.latencyTitle')}
+          >
+            <span className="text-tui-faint">RTT</span>
+            <span className={cn(rttMs === null ? 'text-tui-faint' : 'text-tui-text')}>
+              {rttMs === null ? '—' : `${rttMs}ms`}
+            </span>
           </span>
-        </span>
+        </>
       ) : (
         /* The phone has no banner row, so a dropped session is said here, in
            words, with the way back under the same thumb — not left to the

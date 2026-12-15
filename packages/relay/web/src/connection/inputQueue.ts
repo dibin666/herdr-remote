@@ -4,11 +4,16 @@
 
 import { isWheelOnlyInput } from '@/shared/keys/scrollInput';
 
+export interface BinarySendSink {
+  bufferedAmount: number;
+  send(data: Uint8Array): void;
+}
+
 export class InputQueue {
   private segments: Uint8Array[] = [];
   private flushScheduled = false;
 
-  constructor(private readonly getSocket: () => WebSocket | null) {}
+  constructor(private readonly getSink: () => BinarySendSink | null) {}
 
   push(data: Uint8Array | ArrayBuffer): void {
     const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
@@ -29,9 +34,9 @@ export class InputQueue {
     let segments = this.segments;
     this.segments = [];
 
-    const socket = this.getSocket();
+    const sink = this.getSink();
     // Drop wheel reports when under backpressure (>256KB queued), keeping keystrokes intact.
-    if (socket && (socket.bufferedAmount ?? 0) > 256 * 1024) {
+    if (sink && (sink.bufferedAmount ?? 0) > 256 * 1024) {
       segments = segments.filter((seg) => !isWheelOnlyInput(seg));
     }
 
@@ -53,9 +58,7 @@ export class InputQueue {
       }
     }
 
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      socket.send(merged);
-    }
+    sink?.send(merged);
   }
 
   /** Forget queued input, as its socket goes away. */

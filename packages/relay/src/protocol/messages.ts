@@ -8,6 +8,7 @@
 
 import type * as Clipboard from './clipboard.js';
 import type * as Fs from './files.js';
+import type * as P2p from './p2p.js';
 import type * as Status from './status.js';
 import type { HostTerminalFont, HostTerminalPalette } from './terminal.js';
 
@@ -44,6 +45,8 @@ export const CAPABILITY = {
   fsBrowse: 'fs_browse',
   /** The host can focus one of its Herdr panes and send keys to it. */
   paneActions: 'pane_actions',
+  /** Direct WebRTC DataChannel peer-to-peer transport with relay signaling. */
+  p2pWebrtc: 'p2p_webrtc',
 } as const;
 
 export type ClientRole = 'controller' | 'viewer';
@@ -92,19 +95,16 @@ export interface ClientPasteFileMessage {
 }
 
 /**
- * Announce a chunked upload: `size` decoded bytes the workstation then pulls
- * as `PASTE_CHUNK_BYTES` slices, a few ahead, through `paste_file_chunk_request`.
+ * Announce a chunked upload (`PASTE_CHUNK_BYTES` slices pulled via `paste_file_chunk_request`).
  */
 export interface ClientPasteFileBeginMessage {
   type: 'paste_file_begin';
   requestId: string;
   mime: string;
-  /** The file's own name; only read when `mime` is `PASTE_FILE_MIME`. */
   name?: string;
   size: number;
 }
 
-/** One slice of an upload, sent only after the workstation asked for it. */
 export interface ClientPasteFileChunkMessage {
   type: 'paste_file_chunk';
   requestId: string;
@@ -112,32 +112,19 @@ export interface ClientPasteFileChunkMessage {
   dataBase64: string;
 }
 
-/**
- * Start Herdr on the workstation this window is paired to. Carries nothing:
- * the relay routes it to the window's own host, and the host decides where and
- * as whom Herdr runs.
- */
+/** Start Herdr on the paired workstation. */
 export interface ClientHerdrStartMessage {
   type: 'herdr_start';
 }
 
-/**
- * Open an elevated PowerShell as a new tab of the workstation's Herdr. Carries
- * nothing: the host decides what runs, through its own pre-authorized broker.
- */
+/** Open an elevated PowerShell tab in the workstation's Herdr via its broker. */
 export interface ClientAdminTabOpenMessage {
   type: 'admin_tab_open';
 }
 
-/** What a window may ask the host to do to one pane of its own Herdr. */
 export type PaneActionKind = 'focus' | 'approve' | 'reject' | 'interrupt';
 
-/**
- * Act on one pane of the workstation's Herdr: jump to it, or jump and press
- * the canned key for it. The pane ids a window sends came from that host's
- * own `agent_status` report, and `focus` moves every client attached to that
- * Herdr — there is no per-window focus.
- */
+/** Act on one pane of the workstation's Herdr (`focus` moves every client). */
 export interface ClientPaneActionMessage {
   type: 'pane_action';
   paneId: string;
@@ -185,7 +172,9 @@ export type ClientJsonMessage =
   | Fs.ClientFsDownloadChunkRequestMessage
   | Fs.ClientFsPreviewRequestMessage
   | Fs.ClientFsRenameRequestMessage
-  | Fs.ClientFsDeleteRequestMessage;
+  | Fs.ClientFsDeleteRequestMessage
+  | P2p.ClientP2pSignalMessage
+  | P2p.ClientP2pTransportMessage;
 
 // ---------------------------------------------------------------------------
 // Relay → browser
@@ -214,11 +203,12 @@ export interface ServerReadyMessage {
   clientCount?: number;
   /** The workstation's herdr-remote release; null when it is too old to say. */
   hostVersion?: string | null;
-  /**
-   * The keys that put the workstation's Herdr into prefix mode, lowercase,
-   * like `ctrl+b`. Left out when the host is too old to say.
-   */
+  /** Prefix keys from the workstation's Herdr config, e.g. `ctrl+b`. */
   herdrPrefixKeys?: string[];
+  /** Whether this relay runs locally on the workstation or on a remote host. */
+  relayMode?: 'local' | 'remote';
+  /** WebRTC P2P bootstrap parameters when host, relay and browser all support P2P. */
+  p2p?: P2p.P2pBootstrapConfig;
 }
 
 export interface ServerPairedMessage {
@@ -272,6 +262,8 @@ export interface ServerSessionRestartedMessage {
   hostVersion?: string | null;
   /** As in `ready`: the host may have come back with another Herdr config. */
   herdrPrefixKeys?: string[];
+  relayMode?: 'local' | 'remote';
+  p2p?: P2p.P2pBootstrapConfig;
 }
 
 export interface ServerExitMessage {
@@ -365,7 +357,9 @@ export type ServerJsonMessage =
   | Clipboard.ServerClipboardWriteMessage
   | Clipboard.ServerClipboardReadMessage
   | Status.ServerAgentStatusMessage
-  | Status.ServerUpdateStatusMessage;
+  | Status.ServerUpdateStatusMessage
+  | P2p.ServerP2pSignalMessage
+  | P2p.ServerP2pCutoverMessage;
 
 // ---------------------------------------------------------------------------
 // Host connector → relay
@@ -497,4 +491,6 @@ export type HostMessage =
   | Fs.HostFsMutationDoneMessage
   | Clipboard.HostClipboardWriteMessage
   | Clipboard.HostClipboardReadMessage
+  | P2p.HostP2pSignalMessage
+  | P2p.HostP2pCutoverMessage
   | HostErrorMessage;

@@ -2,6 +2,7 @@ import type React from 'react';
 import { useRef, useState } from 'react';
 import { useSettings, useConnection, useToasts, useTerminalIO } from '@/context/TerminalContext';
 import { ControlModeSwitch } from '@/features/status/ControlModeSwitch';
+import { describeTransport, TransportBadge } from '@/features/status/TransportBadge';
 import { describeConnection } from '@/connection/connectionStatus';
 import { UploadFileInputs } from '@/features/keyboard/UploadControls';
 import { cn } from '@/shared/lib/cn';
@@ -41,14 +42,31 @@ export const MobileControlSheet: React.FC<MobileControlSheetProps> = ({
   onOpenFiles,
 }) => {
   const { settings, updateSettings, language, setLanguage, t } = useSettings();
-  const { connectionState, stateDetail, rttMs, hostId, assignedClientId, isController, connect } =
-    useConnection();
+  const {
+    connectionState,
+    stateDetail,
+    rttMs,
+    hostId,
+    assignedClientId,
+    isController,
+    transportMode,
+    transportDetails,
+    p2pSupported,
+    retryP2p,
+    connect,
+  } = useConnection();
   const { warnViewerMode } = useTerminalIO();
   const { addToast } = useToasts();
 
   const { copied, copy } = useCopyFeedback();
   const copiedClientId = copied !== null;
   const status = describeConnection(connectionState, t);
+  const transportInfo = describeTransport(
+    transportMode,
+    transportDetails,
+    t,
+    transportMode === 'relay' && p2pSupported,
+  );
   const [detailsOpen, setDetailsOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const anyFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -146,6 +164,7 @@ export const MobileControlSheet: React.FC<MobileControlSheetProps> = ({
         <div className="flex items-center gap-1.5 px-1 py-0.5 text-tui-sm">
           <StatusDot level={status.level} />
           <span className="truncate uppercase text-tui-text">{status.label}</span>
+          <TransportBadge className="shrink-0" />
           {connectionState === 'connected' && rttMs !== null && (
             <span className="text-tui-muted">{rttMs}ms</span>
           )}
@@ -211,6 +230,23 @@ export const MobileControlSheet: React.FC<MobileControlSheetProps> = ({
         </button>
         {detailsOpen && (
           <div className="space-y-1 border-l border-tui-border-dim pb-1 pl-2">
+            <div className={detailRowClass}>
+              {detailWords(
+                t('transport.label'),
+                transportInfo.meta
+                  ? `${transportInfo.label} (${transportInfo.meta})`
+                  : transportInfo.label,
+              )}
+              {connectionState === 'connected' && transportMode === 'relay' && p2pSupported ? (
+                <button
+                  type="button"
+                  onClick={retryP2p}
+                  className="tui-focusable shrink-0 text-tui-accent hover:underline"
+                >
+                  {t('transport.retryAction')}
+                </button>
+              ) : null}
+            </div>
             {/* Only the row that copies is a button; the host is just text. */}
             {hostId ? (
               <div className={detailRowClass}>{detailWords(t('common.host'), hostId)}</div>
