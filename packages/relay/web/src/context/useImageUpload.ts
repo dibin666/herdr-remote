@@ -14,7 +14,6 @@ import { useCallback } from 'react';
 import type { Translate } from '@/shared/i18n';
 import type { HerdrClientAdapter } from '@/connection/clientAdapter';
 import type { ConnectionState } from '@/connection/types';
-import { decodeBase64 } from '@/features/hostFont/hostFont';
 import {
   compressAndPrepareImage,
   IDLE_IMAGE_UPLOAD_PROGRESS,
@@ -74,8 +73,11 @@ export function useImageUpload({
       quiet: boolean,
       suffix: string,
     ): Promise<boolean> => {
+      // Check property presence without invoking lazy dataBase64/bytes getters.
       const isPrepared =
-        'dataBase64' in input && typeof (input as PreparedImagePaste).dataBase64 === 'string';
+        !(input instanceof Blob) &&
+        typeof (input as PreparedImagePaste).mime === 'string' &&
+        'bytes' in input;
 
       try {
         let prepared: PreparedImagePaste;
@@ -129,11 +131,11 @@ export function useImageUpload({
         }
 
         if (streamSupportedRef.current) {
-          // The host pulls slices, so the payload leaves memory as bytes.
+          // The host pulls slices, so raw bytes cross without a Base64 round trip.
           return await streamAndAwaitHost(
             taskId,
             prepared.mime,
-            decodeBase64(prepared.dataBase64),
+            prepared.bytes,
             undefined,
             quiet,
             suffix,

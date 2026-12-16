@@ -67,11 +67,13 @@ describe('imagePaste pipeline - unit tests', () => {
     const originalCreateImageBitmap = global.createImageBitmap;
     const originalGetContext = HTMLCanvasElement.prototype.getContext;
     const originalToDataURL = HTMLCanvasElement.prototype.toDataURL;
+    const originalToBlob = HTMLCanvasElement.prototype.toBlob;
 
     afterEach(() => {
       global.createImageBitmap = originalCreateImageBitmap;
       HTMLCanvasElement.prototype.getContext = originalGetContext;
       HTMLCanvasElement.prototype.toDataURL = originalToDataURL;
+      HTMLCanvasElement.prototype.toBlob = originalToBlob;
     });
 
     it('compresses a 4000x3000 image down to long edge 1568 and <= 3 MB payload', async () => {
@@ -176,6 +178,75 @@ describe('imagePaste pipeline - unit tests', () => {
       const textBlob = new Blob(['not an image'], { type: 'text/plain' });
       const res = await compressAndPrepareImage(textBlob);
       expect(res).toBeNull();
+    });
+
+    it('uses canvas.toBlob to return raw Uint8Array bytes directly with lazy base64/dataUrl', async () => {
+      global.createImageBitmap = vi.fn().mockResolvedValue({
+        width: 1200,
+        height: 900,
+        close: vi.fn(),
+      } as unknown as ImageBitmap);
+      HTMLCanvasElement.prototype.getContext = vi.fn().mockReturnValue({ drawImage: vi.fn() });
+      const toDataURLSpy = vi.fn();
+      HTMLCanvasElement.prototype.toDataURL = toDataURLSpy;
+
+      const rawBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 1, 2, 3, 4]);
+      HTMLCanvasElement.prototype.toBlob = vi.fn((cb, mime) => {
+        cb(new Blob([rawBytes], { type: mime ?? 'image/webp' }));
+      });
+      const btoaSpy = vi.spyOn(globalThis, 'btoa');
+
+      const result = await compressAndPrepareImage(new Blob(['src'], { type: 'image/png' }));
+      expect(result).not.toBeNull();
+      expect(result?.mime).toBe('image/webp');
+      expect(Array.from(result?.bytes ?? [])).toEqual(Array.from(rawBytes));
+      expect(result?.byteLength).toBe(rawBytes.byteLength);
+      // Primary toBlob path neither calls toDataURL nor encodes Base64 eagerly.
+      expect(toDataURLSpy).not.toHaveBeenCalled();
+      expect(btoaSpy).not.toHaveBeenCalled();
+
+      // Accessing dataUrl/dataBase64 computes and caches Base64 lazily.
+      expect(result?.dataUrl).toBe('data:image/webp;base64,UklGRgECAwQ=');
+      expect(result?.dataBase64).toBe('UklGRgECAwQ=');
+      expect(btoaSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('falls back to image/jpeg and steps down quality on the canvas.toBlob path', async () => {
+      global.createImageBitmap = vi.fn().mockResolvedValue({
+        width: 1000,
+        height: 800,
+        close: vi.fn(),
+      } as unknown as ImageBitmap);
+      HTMLCanvasElement.prototype.getContext = vi.fn().mockReturnValue({ drawImage: vi.fn() });
+
+      const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
+      const calls: Array<{ mime?: string; quality?: number }> = [];
+      HTMLCanvasElement.prototype.toBlob = vi.fn((cb, mime, quality) => {
+        calls.push({ mime, quality });
+        if (mime === 'image/webp') {
+          // Pretend WebP unsupported: browser falls back to image/png.
+          cb(new Blob([new Uint8Array([0x89, 0x50])], { type: 'image/png' }));
+          return;
+        }
+        // First JPEG quality is oversized; second quality fits.
+        if (quality === 0.85) {
+          const big = new Blob(['x'], { type: 'image/jpeg' });
+          Object.defineProperty(big, 'size', { value: PASTE_MAX_BYTES + 10 });
+          cb(big);
+          return;
+        }
+        cb(new Blob([jpegBytes], { type: 'image/jpeg' }));
+      });
+
+      const result = await compressAndPrepareImage(new Blob(['src'], { type: 'image/png' }));
+      expect(result).not.toBeNull();
+      expect(result?.mime).toBe('image/jpeg');
+      expect(Array.from(result?.bytes ?? [])).toEqual(Array.from(jpegBytes));
+      expect(calls.map((c) => [c.mime, c.quality])).toEqual([
+        ['image/webp', 0.85],
+        ['image/jpeg', 0.85],
+        ['image/jpeg', 0.7],
+      ]);
     });
   });
 });
@@ -437,6 +508,7 @@ describe('TerminalView image paste integration (End-to-End)', () => {
     localStorage.clear();
     sessionStorage.clear();
     xtermInstances.length = 0;
+    webSocketInstances.length = 0;
     vi.restoreAllMocks();
 
     saveSettings({ language: 'zh' });
@@ -685,5 +757,267 @@ describe('TerminalView image paste integration (End-to-End)', () => {
       .map((s) => (typeof s === 'string' ? JSON.parse(s) : null))
       .filter((msg) => msg?.type === 'paste_file');
     expect(pasteFileMessages.length).toBe(0);
+  });
+
+  it('streams raw image bytes without Base64 decode round-trip when host supports paste streams', async () => {
+    const originalCreateImageBitmap = global.createImageBitmap;
+    const originalGetContext = HTMLCanvasElement.prototype.getContext;
+    const originalToBlob = HTMLCanvasElement.prototype.toBlob;
+    const originalToDataURL = HTMLCanvasElement.prototype.toDataURL;
+
+    try {
+      const rawBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x0a, 0x0b, 0x0c, 0x0d]);
+      global.createImageBitmap = vi.fn().mockResolvedValue({
+        width: 800,
+        height: 600,
+        close: vi.fn(),
+      } as unknown as ImageBitmap);
+      HTMLCanvasElement.prototype.getContext = vi.fn().mockReturnValue({ drawImage: vi.fn() });
+      const toDataURLSpy = vi.fn();
+      HTMLCanvasElement.prototype.toDataURL = toDataURLSpy;
+      HTMLCanvasElement.prototype.toBlob = vi.fn((cb, mime) => {
+        cb(new Blob([rawBytes], { type: mime ?? 'image/webp' }));
+      });
+      const atobSpy = vi.spyOn(globalThis, 'atob');
+
+      let capturedCtx: any = null;
+      const CaptureContext = () => {
+        capturedCtx = useTerminal();
+        return null;
+      };
+
+      render(
+        <TerminalProvider>
+          <CaptureContext />
+          <TerminalView isActive={true} />
+        </TerminalProvider>,
+      );
+
+      await waitFor(() => expect(xtermInstances.length).toBe(1));
+      const term = xtermInstances[0];
+      term.paste = vi.fn();
+      const lastWs = webSocketInstances[webSocketInstances.length - 1];
+
+      act(() => {
+        lastWs.simulateOpen();
+        capturedCtx?.adapter?.emit('ready', { role: 'controller', pasteStreamSupported: true });
+        capturedCtx?.adapter?.emit('sessionReady', {});
+        capturedCtx?.adapter?.emit('controlGranted');
+      });
+      await waitFor(() => expect(capturedCtx?.isController).toBe(true));
+
+      const imageFile = new File(['src'], 'shot.png', { type: 'image/png' });
+      let uploadPromise: Promise<boolean> = Promise.resolve(false);
+      act(() => {
+        uploadPromise = capturedCtx.uploadImage(imageFile);
+      });
+
+      await waitFor(() => {
+        const begins = lastWs.sent
+          .map((s) => (typeof s === 'string' ? JSON.parse(s) : null))
+          .filter((m) => m?.type === 'paste_file_begin');
+        expect(begins.length).toBe(1);
+        expect(begins[0].mime).toBe('image/webp');
+        expect(begins[0].size).toBe(rawBytes.byteLength);
+      });
+
+      // Neither toDataURL nor atob (decodeBase64) was called on the streaming path.
+      expect(toDataURLSpy).not.toHaveBeenCalled();
+      expect(atobSpy).not.toHaveBeenCalled();
+
+      const begin = lastWs.sent
+        .map((s) => (typeof s === 'string' ? JSON.parse(s) : null))
+        .find((m) => m?.type === 'paste_file_begin');
+
+      await act(async () => {
+        capturedCtx.adapter.emit('pasteFileChunkRequest', begin.requestId, 0);
+      });
+
+      await waitFor(() => {
+        const chunks = lastWs.sent
+          .map((s) => (typeof s === 'string' ? JSON.parse(s) : null))
+          .filter((m) => m?.type === 'paste_file_chunk');
+        expect(chunks.length).toBe(1);
+        expect(chunks[0].dataBase64).toBe('UklGRgoLDA0=');
+      });
+      expect(atobSpy).not.toHaveBeenCalled();
+
+      await act(async () => {
+        capturedCtx.adapter.emit('pasteFileReady', '/tmp/pasted/streamed.webp', begin.requestId);
+      });
+      await uploadPromise;
+      expect(term.paste).toHaveBeenCalledWith('/tmp/pasted/streamed.webp');
+    } finally {
+      global.createImageBitmap = originalCreateImageBitmap;
+      HTMLCanvasElement.prototype.getContext = originalGetContext;
+      HTMLCanvasElement.prototype.toBlob = originalToBlob;
+      HTMLCanvasElement.prototype.toDataURL = originalToDataURL;
+    }
+  });
+
+  it('streams a PasteFallbackModal prepared image using raw bytes while preserving dataUrl preview', async () => {
+    const originalCreateImageBitmap = global.createImageBitmap;
+    const originalGetContext = HTMLCanvasElement.prototype.getContext;
+    const originalToBlob = HTMLCanvasElement.prototype.toBlob;
+
+    try {
+      const rawBytes = new Uint8Array([1, 2, 3, 4]);
+      global.createImageBitmap = vi.fn().mockResolvedValue({
+        width: 400,
+        height: 300,
+        close: vi.fn(),
+      } as unknown as ImageBitmap);
+      HTMLCanvasElement.prototype.getContext = vi.fn().mockReturnValue({ drawImage: vi.fn() });
+      HTMLCanvasElement.prototype.toBlob = vi.fn((cb, mime) => {
+        cb(new Blob([rawBytes], { type: mime ?? 'image/webp' }));
+      });
+      const atobSpy = vi.spyOn(globalThis, 'atob');
+
+      let capturedCtx: any = null;
+      const CaptureContext = () => {
+        capturedCtx = useTerminal();
+        return null;
+      };
+
+      const Wrapper = () => {
+        const ctx = useTerminal();
+        return (
+          <PasteFallbackModal
+            isOpen={true}
+            onClose={vi.fn()}
+            onSend={vi.fn()}
+            onSendImage={(img) => {
+              void ctx.uploadImage(img);
+            }}
+          />
+        );
+      };
+
+      render(
+        <TerminalProvider>
+          <CaptureContext />
+          <TerminalView isActive={true} />
+          <Wrapper />
+        </TerminalProvider>,
+      );
+
+      await waitFor(() => expect(webSocketInstances.length).toBeGreaterThan(0));
+      const lastWs = webSocketInstances[webSocketInstances.length - 1];
+      act(() => {
+        lastWs.simulateOpen();
+        capturedCtx?.adapter?.emit('ready', { role: 'controller', pasteStreamSupported: true });
+        capturedCtx?.adapter?.emit('sessionReady', {});
+        capturedCtx?.adapter?.emit('controlGranted');
+      });
+      await waitFor(() => expect(capturedCtx?.isController).toBe(true));
+
+      const fileInput = screen.getByTestId('paste-fallback-file-input');
+      await act(async () => {
+        fireEvent.change(fileInput, {
+          target: { files: [new File(['src'], 'preview.png', { type: 'image/png' })] },
+        });
+      });
+
+      const previewImg = await screen.findByTestId('pasted-image-preview');
+      expect(previewImg.getAttribute('src')).toBe('data:image/webp;base64,AQIDBA==');
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '发送' }));
+      });
+
+      await waitFor(() => {
+        const begins = lastWs.sent
+          .map((s) => (typeof s === 'string' ? JSON.parse(s) : null))
+          .filter((m) => m?.type === 'paste_file_begin');
+        expect(begins.length).toBe(1);
+        expect(begins[0].size).toBe(4);
+      });
+      const begin = lastWs.sent
+        .map((s) => (typeof s === 'string' ? JSON.parse(s) : null))
+        .find((m) => m?.type === 'paste_file_begin');
+      await act(async () => {
+        capturedCtx.adapter.emit('pasteFileChunkRequest', begin.requestId, 0);
+      });
+      await waitFor(() => {
+        const chunks = lastWs.sent
+          .map((s) => (typeof s === 'string' ? JSON.parse(s) : null))
+          .filter((m) => m?.type === 'paste_file_chunk');
+        expect(chunks.length).toBe(1);
+        expect(chunks[0].dataBase64).toBe('AQIDBA==');
+      });
+      await act(async () => {
+        capturedCtx.adapter.emit('pasteFileReady', '/tmp/pasted/from-modal.webp', begin.requestId);
+      });
+      expect(atobSpy).not.toHaveBeenCalled();
+    } finally {
+      global.createImageBitmap = originalCreateImageBitmap;
+      HTMLCanvasElement.prototype.getContext = originalGetContext;
+      HTMLCanvasElement.prototype.toBlob = originalToBlob;
+    }
+  });
+
+  it('computes base64 lazily for legacy one-shot paste_file when pasteStreamSupported is false', async () => {
+    const originalCreateImageBitmap = global.createImageBitmap;
+    const originalGetContext = HTMLCanvasElement.prototype.getContext;
+    const originalToBlob = HTMLCanvasElement.prototype.toBlob;
+
+    try {
+      const rawBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 1, 2, 3, 4]);
+      global.createImageBitmap = vi.fn().mockResolvedValue({
+        width: 500,
+        height: 400,
+        close: vi.fn(),
+      } as unknown as ImageBitmap);
+      HTMLCanvasElement.prototype.getContext = vi.fn().mockReturnValue({ drawImage: vi.fn() });
+      HTMLCanvasElement.prototype.toBlob = vi.fn((cb, mime) => {
+        cb(new Blob([rawBytes], { type: mime ?? 'image/webp' }));
+      });
+
+      let capturedCtx: any = null;
+      const CaptureContext = () => {
+        capturedCtx = useTerminal();
+        return null;
+      };
+
+      render(
+        <TerminalProvider>
+          <CaptureContext />
+          <TerminalView isActive={true} />
+        </TerminalProvider>,
+      );
+
+      await waitFor(() => expect(xtermInstances.length).toBe(1));
+      const lastWs = webSocketInstances[webSocketInstances.length - 1];
+      act(() => {
+        lastWs.simulateOpen();
+        capturedCtx?.adapter?.emit('sessionReady', {});
+        capturedCtx?.adapter?.emit('controlGranted');
+      });
+      await waitFor(() => expect(capturedCtx?.isController).toBe(true));
+
+      const imageFile = new File(['src'], 'legacy.png', { type: 'image/png' });
+      let uploadPromise: Promise<boolean> = Promise.resolve(false);
+      act(() => {
+        uploadPromise = capturedCtx.uploadImage(imageFile);
+      });
+
+      await waitFor(() => {
+        const pastes = lastWs.sent
+          .map((s) => (typeof s === 'string' ? JSON.parse(s) : null))
+          .filter((m) => m?.type === 'paste_file');
+        expect(pastes.length).toBe(1);
+        expect(pastes[0].mime).toBe('image/webp');
+        expect(pastes[0].dataBase64).toBe('UklGRgECAwQ=');
+      });
+
+      await act(async () => {
+        capturedCtx.adapter.emit('pasteFileReady', '/tmp/pasted/legacy.webp');
+      });
+      await uploadPromise;
+    } finally {
+      global.createImageBitmap = originalCreateImageBitmap;
+      HTMLCanvasElement.prototype.getContext = originalGetContext;
+      HTMLCanvasElement.prototype.toBlob = originalToBlob;
+    }
   });
 });

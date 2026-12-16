@@ -34,16 +34,20 @@
  */
 
 import { PASTE_MAX_BYTES } from '@protocol/paste';
+import { decodeBase64 } from '@/features/hostFont/hostFont';
 
 export const MAX_LONG_EDGE = 1568;
 export const QUALITY_STEPS = [0.85, 0.7, 0.55, 0.4];
 
 export interface PreparedImagePaste {
   mime: string;
-  dataBase64: string;
-  /** CSP-compliant `data:` URL suitable for immediate thumbnail rendering in <img src>. */
-  dataUrl: string;
-  /** Decoded raw binary byte length. Guaranteed to be <= PASTE_MAX_BYTES. */
+  /** Raw compressed image bytes. Guaranteed to be <= PASTE_MAX_BYTES. */
+  readonly bytes: Uint8Array;
+  /** Base64 payload, computed lazily when legacy one-shot paste or preview needs it. */
+  readonly dataBase64: string;
+  /** CSP-compliant `data:` URL suitable for thumbnail rendering in <img src>, computed lazily. */
+  readonly dataUrl: string;
+  /** Raw binary byte length. Guaranteed to be <= PASTE_MAX_BYTES. */
   byteLength: number;
   width: number;
   height: number;
@@ -214,15 +218,178 @@ async function decodeImageSource(blob: Blob): Promise<DecodedSource> {
   });
 }
 
+function canvasToBlob(
+  canvas: HTMLCanvasElement,
+  mime: string,
+  quality: number,
+): Promise<Blob | null> {
+  if (typeof canvas.toBlob !== 'function') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      canvas.toBlob((blob) => resolve(blob), mime, quality);
+    } catch {
+      // Environments without working canvas.toBlob fall back to toDataURL.
+      resolve(null);
+    }
+  });
+}
+
+async function blobToBytes(blob: Blob): Promise<Uint8Array> {
+  if (typeof blob.arrayBuffer === 'function') {
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+  return new Promise<Uint8Array>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(new Uint8Array(reader.result as ArrayBuffer));
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to read image blob'));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+function createPreparedFromBytes(
+  mime: string,
+  bytes: Uint8Array,
+  width: number,
+  height: number,
+): PreparedImagePaste {
+  let cachedBase64: string | undefined;
+  let cachedDataUrl: string | undefined;
+  return {
+    mime,
+    bytes,
+    byteLength: bytes.byteLength,
+    width,
+    height,
+    get dataBase64(): string {
+      cachedBase64 ??= encodeBase64(bytes);
+      return cachedBase64;
+    },
+    get dataUrl(): string {
+      cachedDataUrl ??= `data:${mime};base64,${this.dataBase64}`;
+      return cachedDataUrl;
+    },
+  };
+}
+
+function createPreparedFromDataUrl(
+  mime: string,
+  dataBase64: string,
+  dataUrl: string,
+  byteLength: number,
+  width: number,
+  height: number,
+): PreparedImagePaste {
+  let cachedBytes: Uint8Array | undefined;
+  return {
+    mime,
+    dataBase64,
+    dataUrl,
+    byteLength,
+    width,
+    height,
+    get bytes(): Uint8Array {
+      cachedBytes ??= decodeBase64(dataBase64);
+      return cachedBytes;
+    },
+  };
+}
+
+async function exportCanvasViaBlob(
+  canvas: HTMLCanvasElement,
+  targetWidth: number,
+  targetHeight: number,
+  maxBytes: number,
+): Promise<{ supported: boolean; result: PreparedImagePaste | null }> {
+  const firstBlob = await canvasToBlob(canvas, 'image/webp', QUALITY_STEPS[0]);
+  if (!firstBlob) return { supported: false, result: null };
+
+  const webpSupported = firstBlob.type === 'image/webp';
+  const preferredMime = webpSupported ? 'image/webp' : 'image/jpeg';
+
+  for (let i = 0; i < QUALITY_STEPS.length; i++) {
+    const candidate =
+      i === 0 && webpSupported
+        ? firstBlob
+        : await canvasToBlob(canvas, preferredMime, QUALITY_STEPS[i]);
+    if (!candidate || candidate.size === 0) continue;
+    if (candidate.size <= maxBytes) {
+      const bytes = await blobToBytes(candidate);
+      return {
+        supported: true,
+        result: createPreparedFromBytes(preferredMime, bytes, targetWidth, targetHeight),
+      };
+    }
+  }
+  return { supported: true, result: null };
+}
+
+function exportCanvasViaDataUrl(
+  canvas: HTMLCanvasElement,
+  targetWidth: number,
+  targetHeight: number,
+  maxBytes: number,
+): PreparedImagePaste | null {
+  // Detect WebP export capability. Modern Chrome, Firefox, Safari 14+, Edge support WebP.
+  // When unsupported, toDataURL falls back to 'image/png'.
+  let preferredMime = 'image/webp';
+  let firstWebpUrl: string | null = null;
+  try {
+    const probeUrl = canvas.toDataURL('image/webp', QUALITY_STEPS[0]);
+    if (probeUrl?.startsWith('data:image/webp')) {
+      firstWebpUrl = probeUrl;
+    } else {
+      preferredMime = 'image/jpeg';
+    }
+  } catch {
+    preferredMime = 'image/jpeg';
+  }
+
+  for (let i = 0; i < QUALITY_STEPS.length; i++) {
+    let dataUrl: string;
+    if (i === 0 && firstWebpUrl !== null) {
+      dataUrl = firstWebpUrl;
+    } else {
+      try {
+        dataUrl = canvas.toDataURL(preferredMime, QUALITY_STEPS[i]);
+      } catch {
+        continue;
+      }
+    }
+
+    if (!dataUrl?.startsWith('data:')) {
+      continue;
+    }
+
+    const commaIdx = dataUrl.indexOf(',');
+    const dataBase64 = commaIdx !== -1 ? dataUrl.slice(commaIdx + 1) : '';
+    const byteLength = getBase64ByteLength(dataBase64);
+
+    if (byteLength <= maxBytes) {
+      return createPreparedFromDataUrl(
+        preferredMime,
+        dataBase64,
+        dataUrl,
+        byteLength,
+        targetWidth,
+        targetHeight,
+      );
+    }
+  }
+
+  // Even at the lowest quality threshold, the compressed image exceeds 3 MB limit.
+  return null;
+}
+
 /**
  * Compresses and scales an image Blob down to <= 1568px long edge and <= 3 MB payload.
  *
  * Export preference:
- *   - Attempts `image/webp` first with quality 0.85.
- *   - If the browser environment cannot export WebP (indicated by canvas returning a fallback
- *     data URL like image/png), falls back to `image/jpeg`.
- *   - If the output exceeds 3 MB, steps down through [0.85, 0.7, 0.55, 0.4].
- *   - If even at 0.4 the payload exceeds 3 MB, returns `null` so the UI can reject safely.
+ *   - Encodes directly to binary via `canvas.toBlob` so streaming uploads avoid
+ *     Base64 encode/decode round trips, falling back to `toDataURL` when unavailable.
+ *   - Attempts `image/webp` first with quality 0.85, falling back to `image/jpeg`
+ *     when the browser cannot export WebP.
+ *   - Steps down through [0.85, 0.7, 0.55, 0.4] if the output exceeds `maxBytes`,
+ *     returning `null` if even 0.4 is too large.
  */
 export async function compressAndPrepareImage(
   blob: Blob,
@@ -262,48 +429,11 @@ export async function compressAndPrepareImage(
 
     ctx.drawImage(decoded.source, 0, 0, targetWidth, targetHeight);
 
-    // Detect WebP export capability. Modern Chrome, Firefox, Safari 14+, Edge support WebP.
-    // When unsupported, toDataURL falls back to 'image/png'.
-    let preferredMime = 'image/webp';
-    try {
-      const probeUrl = canvas.toDataURL('image/webp', 0.85);
-      if (!probeUrl.startsWith('data:image/webp')) {
-        preferredMime = 'image/jpeg';
-      }
-    } catch {
-      preferredMime = 'image/jpeg';
+    const viaBlob = await exportCanvasViaBlob(canvas, targetWidth, targetHeight, maxBytes);
+    if (viaBlob.supported) {
+      return viaBlob.result;
     }
-
-    for (const quality of QUALITY_STEPS) {
-      let dataUrl: string;
-      try {
-        dataUrl = canvas.toDataURL(preferredMime, quality);
-      } catch {
-        continue;
-      }
-
-      if (!dataUrl?.startsWith('data:')) {
-        continue;
-      }
-
-      const commaIdx = dataUrl.indexOf(',');
-      const dataBase64 = commaIdx !== -1 ? dataUrl.slice(commaIdx + 1) : '';
-      const byteLength = getBase64ByteLength(dataBase64);
-
-      if (byteLength <= maxBytes) {
-        return {
-          mime: preferredMime,
-          dataBase64,
-          dataUrl,
-          byteLength,
-          width: targetWidth,
-          height: targetHeight,
-        };
-      }
-    }
-
-    // Even at the lowest quality threshold, the compressed image exceeds 3 MB limit.
-    return null;
+    return exportCanvasViaDataUrl(canvas, targetWidth, targetHeight, maxBytes);
   } finally {
     decoded.cleanup?.();
   }

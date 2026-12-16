@@ -1,7 +1,6 @@
 // The relay's HTTP side: the JSON API under /api, /healthz, and the built web
 // app for everything else.
 
-import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { URL } from 'node:url';
@@ -25,24 +24,12 @@ import {
 } from './requests.js';
 import { detachDeviceSessions } from './sessions.js';
 import { isOpen } from './sockets.js';
+import { serveStatic } from './static-files.js';
 import { statusSnapshot } from './status.js';
 import type { RelayContext } from './types.js';
 import { VERSION } from './version.js';
 
 export const PUBLIC_DIR = path.join(PACKAGE_ROOT, 'web', 'dist');
-
-const FONT_CACHE_SECONDS = 7 * 24 * 60 * 60;
-
-const MIME_TYPES: Record<string, string> = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.ico': 'image/x-icon',
-  '.woff2': 'font/woff2',
-};
 
 type Handler = (relay: RelayContext, req: IncomingMessage, res: ServerResponse, url: URL) => void;
 
@@ -342,44 +329,5 @@ export function handleHttp(relay: RelayContext, req: IncomingMessage, res: Serve
     sendError(res, 404, 'not_found', 'API route not found');
     return;
   }
-  serveStatic(relay.publicDir, pathname, res);
-}
-
-function serveStatic(publicDir: string, requestPath: string, res: ServerResponse): void {
-  const relative =
-    requestPath === '/' || requestPath === '/admin'
-      ? 'index.html'
-      : requestPath.replace(/^\/+/, '');
-  const candidate = path.resolve(publicDir, relative);
-  if (
-    !candidate.startsWith(`${publicDir}${path.sep}`) &&
-    candidate !== path.join(publicDir, 'index.html')
-  ) {
-    sendError(res, 403, 'forbidden', 'path is not allowed');
-    return;
-  }
-  fs.readFile(candidate, (error, data) => {
-    if (error && !path.extname(relative)) {
-      fs.readFile(path.join(publicDir, 'index.html'), (fallbackError, fallbackData) => {
-        if (fallbackError) {
-          sendError(res, 503, 'web_not_built', 'frontend has not been built');
-          return;
-        }
-        setResponseHeaders(res, 'text/html; charset=utf-8');
-        res.end(fallbackData);
-      });
-      return;
-    }
-    if (error) {
-      sendError(res, 404, 'not_found', 'file not found');
-      return;
-    }
-    const extension = path.extname(candidate).toLowerCase();
-    setResponseHeaders(res, MIME_TYPES[extension] || 'application/octet-stream');
-    // The bundled fonts run to megabytes and only change with a release; a
-    // week is short enough that a font upgrade still arrives.
-    if (relative.startsWith('fonts/'))
-      res.setHeader('Cache-Control', `public, max-age=${FONT_CACHE_SECONDS}`);
-    res.end(data);
-  });
+  serveStatic(relay, pathname, req, res, { setResponseHeaders, sendError });
 }

@@ -12,13 +12,12 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import {
   FS_DOWNLOAD_CHUNK_BYTES,
   FS_DOWNLOAD_MAX_BYTES,
-  FS_LIST_MAX_ENTRIES,
   FS_PREVIEW_MAX_BYTES,
-  type FsListEntry,
   isFsEntryName,
   type RelayFsRequestMessage,
   sanitizePasteFileName,
@@ -26,7 +25,8 @@ import {
 import { ensureDir } from 'herdr-remote-relay/state';
 import { requestHerdr } from '../herdr-api.js';
 import { stateDir } from '../paths.js';
-import { buildZipArchive, type ZipEntry } from '../zip-archive.js';
+import { writeZipArchiveToFile } from '../zip-archive.js';
+import { collectZipEntries, readDirectoryListing } from './host-files-io.js';
 
 /** A staged transfer a window stopped pulling is dropped after this long. */
 const TRANSFER_TTL_MS = 10 * 60 * 1000;
@@ -70,6 +70,8 @@ export class HostFiles {
 
   private readonly listings = new Map<string, Listing>();
   private readonly transfers = new Map<string, Transfer>();
+  /** Incremented by stopAll so in-flight async list/stage calls discard stale work. */
+  private generation = 0;
 
   constructor(options: HostFilesOptions, send: (payload: unknown) => void) {
     this.socketPath = options.socketPath;
@@ -146,6 +148,7 @@ export class HostFiles {
    */
   async list(streamId: string | null, requestId: string, dir?: unknown): Promise<void> {
     this.sweep();
+    const gen = this.generation;
     let target: string;
     if (dir === undefined) {
       target = await this.currentDirectory();
@@ -166,44 +169,22 @@ export class HostFiles {
         return;
       }
     }
-    let dirents: fs.Dirent[];
+    let result: Awaited<ReturnType<typeof readDirectoryListing>>;
     try {
-      dirents = fs.readdirSync(target, { withFileTypes: true });
+      result = await readDirectoryListing(target);
     } catch (error) {
+      if (this.generation !== gen) return;
       this.fail(streamId, requestId, 'fs_list_failed', (error as Error).message);
       return;
     }
-    const listing: Listing = { dir: target, entries: new Map() };
-    const entries: FsListEntry[] = [];
-    for (const dirent of dirents) {
-      if (entries.length >= FS_LIST_MAX_ENTRIES) break;
-      if (!isFsEntryName(dirent.name)) continue;
-      const kind = dirent.isDirectory() ? 'dir' : dirent.isFile() ? 'file' : null;
-      // Links stay out: nothing a name points at outside this directory is listed.
-      if (!kind) continue;
-      let stat: fs.Stats;
-      try {
-        stat = fs.statSync(path.join(target, dirent.name));
-      } catch {
-        // Vanished or unreadable between readdir and stat: not an entry to show.
-        continue;
-      }
-      listing.entries.set(dirent.name, kind);
-      entries.push({
-        name: dirent.name,
-        kind,
-        size: kind === 'file' ? stat.size : 0,
-        mtimeMs: Math.floor(stat.mtimeMs),
-      });
-    }
-    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    this.listings.set(streamId ?? '', listing);
+    if (this.generation !== gen) return;
+    this.listings.set(streamId ?? '', { dir: target, entries: result.kinds });
     this.send({
       type: 'fs_list_response',
       clientId: streamId,
       requestId,
       cwd: target,
-      entries,
+      entries: result.entries,
     });
   }
 
@@ -305,6 +286,7 @@ export class HostFiles {
   /** `fs_download_request`: stage the picked names, then say it is ready. */
   async download(streamId: string | null, requestId: string, names: unknown): Promise<void> {
     this.sweep();
+    const gen = this.generation;
     const listing = this.listings.get(streamId ?? '');
     const picked = Array.isArray(names) ? [...new Set(names.filter(isFsEntryName))] : [];
     if (!listing || picked.length === 0) {
@@ -320,8 +302,16 @@ export class HostFiles {
     try {
       const transfer =
         picked.length === 1 && listing.entries.get(picked[0]) === 'file'
-          ? this.stageFile(listing.dir, picked[0])
-          : this.stageZip(listing, picked);
+          ? await this.stageFile(listing.dir, picked[0])
+          : await this.stageZip(listing, picked);
+      if (this.generation !== gen) {
+        if (transfer.temporary) {
+          await fsp.rm(transfer.filePath, { force: true }).catch(() => {
+            // Leftover zip is swept on next connector startup.
+          });
+        }
+        return;
+      }
       const key = `${streamId} ${requestId}`;
       this.transfers.set(key, transfer);
       this.send({
@@ -333,6 +323,7 @@ export class HostFiles {
         totalChunks: transfer.totalChunks,
       });
     } catch (error) {
+      if (this.generation !== gen) return;
       const code =
         (error as NodeJS.ErrnoException).code === 'fs_too_large'
           ? 'fs_too_large'
@@ -344,9 +335,9 @@ export class HostFiles {
   }
 
   /** One file stays itself: read straight from the directory it was listed in. */
-  private stageFile(dir: string, name: string): Transfer {
+  private async stageFile(dir: string, name: string): Promise<Transfer> {
     const filePath = path.join(dir, name);
-    const stat = fs.statSync(filePath);
+    const stat = await fsp.stat(filePath);
     if (!stat.isFile())
       throw Object.assign(new Error(`not a file: ${name}`), { code: 'fs_not_found' });
     if (stat.size > FS_DOWNLOAD_MAX_BYTES) {
@@ -366,64 +357,25 @@ export class HostFiles {
   }
 
   /** Anything beyond one file — several names, or a directory — becomes a zip. */
-  private stageZip(listing: Listing, names: string[]): Transfer {
-    const entries: ZipEntry[] = [];
-    let gathered = 0;
-    const addDir = (rel: string, abs: string) => {
-      for (const dirent of fs.readdirSync(abs, { withFileTypes: true })) {
-        const childRel = `${rel}/${dirent.name}`;
-        const childAbs = path.join(abs, dirent.name);
-        if (dirent.isDirectory()) {
-          entries.push({ name: `${childRel}/`, data: Buffer.alloc(0), mtimeMs: Date.now() });
-          addDir(childRel, childAbs);
-        } else if (dirent.isFile()) {
-          addFile(childRel, childAbs);
-        }
-        // Links are skipped like in the listing: a name may not point outside.
-      }
-    };
-    const addFile = (rel: string, abs: string) => {
-      let stat: fs.Stats;
-      let data: Buffer;
-      try {
-        stat = fs.statSync(abs);
-        if (!stat.isFile()) throw new Error('not a file');
-        data = fs.readFileSync(abs);
-      } catch {
-        throw Object.assign(new Error(`unreadable file: ${rel}`), { code: 'fs_not_found' });
-      }
-      gathered += stat.size;
-      if (gathered > ZIP_INPUT_MAX_BYTES) {
-        throw Object.assign(new Error(`selection exceeds ${ZIP_INPUT_MAX_BYTES} bytes`), {
-          code: 'fs_too_large',
-        });
-      }
-      entries.push({ name: rel, data, mtimeMs: stat.mtimeMs });
-    };
-    for (const name of names) {
-      const abs = path.join(listing.dir, name);
-      if (listing.entries.get(name) === 'dir') {
-        entries.push({ name: `${name}/`, data: Buffer.alloc(0), mtimeMs: Date.now() });
-        addDir(name, abs);
-      } else {
-        addFile(name, abs);
-      }
-    }
-    const archive = buildZipArchive(entries);
-    if (archive.length > FS_DOWNLOAD_MAX_BYTES) {
-      throw Object.assign(new Error(`archive exceeds ${FS_DOWNLOAD_MAX_BYTES} bytes`), {
-        code: 'fs_too_large',
-      });
-    }
+  private async stageZip(listing: Listing, names: string[]): Promise<Transfer> {
+    const entries = await collectZipEntries(
+      listing.dir,
+      listing.entries,
+      names,
+      ZIP_INPUT_MAX_BYTES,
+    );
     ensureDir(this.downloadsDir);
     const filePath = path.join(this.downloadsDir, `${crypto.randomUUID()}.zip`);
-    fs.writeFileSync(filePath, archive, { mode: 0o600 });
+    const { size } = await writeZipArchiveToFile(entries, filePath, {
+      maxInputBytes: ZIP_INPUT_MAX_BYTES,
+      maxOutputBytes: FS_DOWNLOAD_MAX_BYTES,
+    });
     const base = sanitizePasteFileName(path.basename(listing.dir)) || 'files';
     return {
       filePath,
       name: `${base}.zip`,
-      size: archive.length,
-      totalChunks: Math.max(1, Math.ceil(archive.length / FS_DOWNLOAD_CHUNK_BYTES)),
+      size,
+      totalChunks: Math.max(1, Math.ceil(size / FS_DOWNLOAD_CHUNK_BYTES)),
       fd: null,
       temporary: true,
       touchedAtMs: Date.now(),
@@ -479,6 +431,7 @@ export class HostFiles {
 
   /** Every staged transfer and listing, gone: connector stopping or relay lost. */
   stopAll(): void {
+    this.generation += 1;
     for (const key of [...this.transfers.keys()]) this.closeTransfer(key);
     this.listings.clear();
   }

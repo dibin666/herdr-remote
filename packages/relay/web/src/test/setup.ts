@@ -37,6 +37,15 @@ class ResizeObserverMock {
 }
 global.ResizeObserver = ResizeObserverMock as unknown as typeof ResizeObserver;
 
+// jsdom's unimplemented canvas.toBlob logs an error and never invokes its
+// callback; returning null lets callers take their fallback unless a test
+// explicitly stubs toBlob.
+if (typeof HTMLCanvasElement !== 'undefined') {
+  HTMLCanvasElement.prototype.toBlob = function toBlob(callback) {
+    callback(null);
+  };
+}
+
 /**
  * jsdom ships neither PointerEvent nor pointer capture, so the app would always
  * fall back to its touch path under test. Both are polyfilled to keep the

@@ -176,6 +176,7 @@ describe('KeyToolbar Image Upload & Progress Integration', () => {
     const fakeFile = new File(['fake-png-bytes'], 'chart.png', { type: 'image/png' });
     vi.spyOn(imagePasteModule, 'compressAndPrepareImage').mockResolvedValue({
       mime: 'image/webp',
+      bytes: new TextEncoder().encode('hello'),
       dataBase64: 'aGVsbG8=',
       dataUrl: 'data:image/webp;base64,aGVsbG8=',
       byteLength: 5,
@@ -206,6 +207,7 @@ describe('KeyToolbar Image Upload & Progress Integration', () => {
     const fakeFile = new File(['fake-png-bytes'], 'duplicate.png', { type: 'image/png' });
     const compressSpy = vi.spyOn(imagePasteModule, 'compressAndPrepareImage').mockResolvedValue({
       mime: 'image/webp',
+      bytes: new TextEncoder().encode('chart'),
       dataBase64: 'Y2hhcnQ=',
       dataUrl: 'data:image/webp;base64,Y2hhcnQ=',
       byteLength: 5,
@@ -275,6 +277,7 @@ describe('KeyToolbar Image Upload & Progress Integration', () => {
     await act(async () => {
       resolveCompress({
         mime: 'image/webp',
+        bytes: new TextEncoder().encode('progress'),
         dataBase64: 'cHJvZ3Jlc3M=',
         dataUrl: 'data:image/webp;base64,cHJvZ3Jlc3M=',
         byteLength: 8,
@@ -293,6 +296,7 @@ describe('KeyToolbar Image Upload & Progress Integration', () => {
   it('paste_file_ready transitions progress to 100% completed, pastes path into terminal, and resets to idle', async () => {
     vi.spyOn(imagePasteModule, 'compressAndPrepareImage').mockResolvedValue({
       mime: 'image/webp',
+      bytes: new TextEncoder().encode('finished'),
       dataBase64: 'ZmluaXNoZWQ=',
       dataUrl: 'data:image/webp;base64,ZmluaXNoZWQ=',
       byteLength: 8,
@@ -342,6 +346,7 @@ describe('KeyToolbar Image Upload & Progress Integration', () => {
   it('relay error event during upload resets progressbar and displays toast error', async () => {
     vi.spyOn(imagePasteModule, 'compressAndPrepareImage').mockResolvedValue({
       mime: 'image/webp',
+      bytes: new TextEncoder().encode('error'),
       dataBase64: 'ZXJyb3I=',
       dataUrl: 'data:image/webp;base64,ZXJyb3I=',
       byteLength: 5,

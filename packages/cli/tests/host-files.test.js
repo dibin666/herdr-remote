@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { HostFiles } from '../src/connector/host-files.js';
-import { FS_DOWNLOAD_CHUNK_BYTES } from 'herdr-remote-relay/protocol';
+import { FS_DOWNLOAD_CHUNK_BYTES, FS_DOWNLOAD_MAX_BYTES } from 'herdr-remote-relay/protocol';
 import { tempDir } from './helpers.js';
 
 function makeFiles(directory, overrides = {}) {
@@ -30,6 +30,7 @@ function unzip(archive) {
     const signature = archive.readUInt32LE(offset);
     if (signature !== 0x04034b50) break;
     const method = archive.readUInt16LE(offset + 8);
+    const crc = archive.readUInt32LE(offset + 14);
     const compressed = archive.readUInt32LE(offset + 18);
     const nameLength = archive.readUInt16LE(offset + 26);
     const extraLength = archive.readUInt16LE(offset + 28);
@@ -38,11 +39,29 @@ function unzip(archive) {
     const payload = archive.subarray(start, start + compressed);
     const data = method === 8 ? zlib.inflateRawSync(payload) : method === 0 ? payload : null;
     assert.ok(data !== null, `unknown zip method ${method}`);
+    assert.equal(zlib.crc32(data) >>> 0, crc, `CRC-32 matches for ${name}`);
     entries.set(name, data);
     offset = start + compressed;
   }
   assert.equal(archive.readUInt32LE(offset), 0x02014b50, 'central directory follows entries');
   return entries;
+}
+
+/** Local header compression method per entry name (0 = STORE, 8 = DEFLATE). */
+function zipMethods(archive) {
+  const methods = new Map();
+  let offset = 0;
+  for (;;) {
+    if (archive.readUInt32LE(offset) !== 0x04034b50) break;
+    const method = archive.readUInt16LE(offset + 8);
+    const compressed = archive.readUInt32LE(offset + 18);
+    const nameLength = archive.readUInt16LE(offset + 26);
+    const extraLength = archive.readUInt16LE(offset + 28);
+    const name = archive.toString('utf8', offset + 30, offset + 30 + nameLength);
+    methods.set(name, method);
+    offset = offset + 30 + nameLength + extraLength + compressed;
+  }
+  return methods;
 }
 
 test('list answers the pane directory entries with file and dir kinds', async (t) => {
@@ -331,5 +350,116 @@ test('mutations before any listing fail instead of touching a path', async (t) =
   assert.deepEqual(
     sent.map((m) => m.code),
     ['fs_not_found', 'fs_not_found', 'fs_not_found'],
+  );
+});
+
+test('directory zip skips symlinks and applies STORE to .png/.zip and DEFLATE to text', async (t) => {
+  const directory = tempDir(t, 'host-files-zip-methods-');
+  const outside = tempDir(t, 'host-files-outside-');
+  fs.writeFileSync(path.join(outside, 'secret.txt'), 'must not be archived');
+  const bundle = path.join(directory, 'bundle');
+  fs.mkdirSync(bundle, { recursive: true });
+  const repetitive = Buffer.alloc(8_192, 0x43);
+  fs.writeFileSync(path.join(bundle, 'photo.png'), repetitive);
+  fs.writeFileSync(path.join(bundle, 'inner.zip'), repetitive);
+  fs.writeFileSync(path.join(bundle, 'notes.txt'), repetitive);
+  fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(bundle, 'file-link.txt'));
+  fs.symlinkSync(outside, path.join(bundle, 'dir-link'));
+
+  const { files, sent } = makeFiles(directory);
+  await files.list('stream-1', 'list-1');
+  await files.download('stream-1', 'dl-1', ['bundle']);
+
+  const ready = sent.find((m) => m.type === 'fs_download_ready');
+  assert.ok(ready, 'download ready sent');
+  const parts = [];
+  for (let i = 0; i < ready.totalChunks; i++) {
+    files.sendChunk('stream-1', 'dl-1', i);
+  }
+  for (const msg of sent.filter((m) => m.type === 'fs_download_chunk')) {
+    parts.push(Buffer.from(msg.dataBase64, 'base64'));
+  }
+  const archive = Buffer.concat(parts);
+  const entries = unzip(archive);
+  const methods = zipMethods(archive);
+
+  assert.equal(entries.has('bundle/file-link.txt'), false, 'file symlinks skipped');
+  assert.equal(entries.has('bundle/dir-link/'), false, 'dir symlinks skipped');
+  assert.equal(entries.has('bundle/dir-link/secret.txt'), false, 'symlink target skipped');
+  assert.equal(methods.get('bundle/photo.png'), 0, '.png stored raw');
+  assert.equal(methods.get('bundle/inner.zip'), 0, '.zip stored raw');
+  assert.equal(methods.get('bundle/notes.txt'), 8, '.txt deflated');
+  assert.deepEqual(entries.get('bundle/photo.png'), repetitive);
+  assert.deepEqual(entries.get('bundle/notes.txt'), repetitive);
+});
+
+test('downloads exceeding 128 MiB fail with fs_too_large for both single file and zip', async (t) => {
+  const directory = tempDir(t, 'host-files-oversized-');
+  const hugeSingle = path.join(directory, 'huge.bin');
+  fs.writeFileSync(hugeSingle, '');
+  fs.truncateSync(hugeSingle, FS_DOWNLOAD_MAX_BYTES + 1);
+
+  const half = Math.floor(FS_DOWNLOAD_MAX_BYTES / 2) + 1024;
+  const partA = path.join(directory, 'part-a.bin');
+  const partB = path.join(directory, 'part-b.bin');
+  fs.writeFileSync(partA, '');
+  fs.truncateSync(partA, half);
+  fs.writeFileSync(partB, '');
+  fs.truncateSync(partB, half);
+
+  const { files, sent } = makeFiles(directory);
+  await files.list('stream-1', 'list-1');
+
+  await files.download('stream-1', 'dl-single', ['huge.bin']);
+  const singleErr = sent.find((m) => m.requestId === 'dl-single');
+  assert.equal(singleErr.type, 'error');
+  assert.equal(singleErr.code, 'fs_too_large');
+
+  await files.download('stream-1', 'dl-zip', ['part-a.bin', 'part-b.bin']);
+  const zipErr = sent.find((m) => m.requestId === 'dl-zip');
+  assert.equal(zipErr.type, 'error');
+  assert.equal(zipErr.code, 'fs_too_large');
+  assert.equal(
+    fs.existsSync(path.join(directory, 'downloads'))
+      ? fs.readdirSync(path.join(directory, 'downloads')).length
+      : 0,
+    0,
+    'no temp zip left behind after fs_too_large',
+  );
+});
+
+test('concurrent async list calls across streams resolve independently with sorted entries', async (t) => {
+  const directory = tempDir(t, 'host-files-concurrent-');
+  const dirA = path.join(directory, 'a');
+  const dirB = path.join(directory, 'b');
+  fs.mkdirSync(dirA);
+  fs.mkdirSync(dirB);
+  for (let i = 0; i < 80; i++) {
+    fs.writeFileSync(path.join(dirA, `file-${String(i).padStart(3, '0')}.txt`), `a-${i}`);
+  }
+  fs.writeFileSync(path.join(dirB, 'only.txt'), 'b');
+
+  let call = 0;
+  const { files, sent } = makeFiles(directory, {
+    requestHerdr: async () => ({ pane: { foreground_cwd: call++ === 0 ? dirA : dirB } }),
+  });
+
+  await Promise.all([files.list('stream-a', 'req-a'), files.list('stream-b', 'req-b')]);
+
+  const resA = sent.find((m) => m.requestId === 'req-a');
+  const resB = sent.find((m) => m.requestId === 'req-b');
+  assert.equal(resA.type, 'fs_list_response');
+  assert.equal(resA.clientId, 'stream-a');
+  assert.equal(resA.cwd, dirA);
+  assert.equal(resA.entries.length, 80);
+  assert.equal(resA.entries[0].name, 'file-000.txt');
+  assert.equal(resA.entries[79].name, 'file-079.txt');
+
+  assert.equal(resB.type, 'fs_list_response');
+  assert.equal(resB.clientId, 'stream-b');
+  assert.equal(resB.cwd, dirB);
+  assert.deepEqual(
+    resB.entries.map((e) => e.name),
+    ['only.txt'],
   );
 });

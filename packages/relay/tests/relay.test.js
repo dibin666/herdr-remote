@@ -267,7 +267,8 @@ test('bundled fonts are cached while the page and API are not', async (t) => {
   assert.match(font.headers.get('cache-control') || '', /max-age=\d+/);
   const page = await fetch(`${base}/`);
   assert.equal(page.status, 200);
-  assert.equal(page.headers.get('cache-control'), 'no-store');
+  assert.equal(page.headers.get('cache-control'), 'no-cache');
+  assert.ok(page.headers.get('etag'), 'index.html carries an ETag for revalidation');
   const api = await fetch(`${base}/api/info`);
   assert.equal(api.headers.get('cache-control'), 'no-store');
 });
