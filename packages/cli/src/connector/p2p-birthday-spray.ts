@@ -20,7 +20,13 @@ const STUN_BINDING_REQUEST = 0x0001;
 const STUN_ATTR_USERNAME = 0x0006;
 const MIN_EPHEMERAL_PORT = 1_024;
 const MAX_PORT = 65_535;
-const DEFAULT_SPRAY_TOTAL_PORTS = 1_536;
+const DEFAULT_SPRAY_TOTAL_PORTS = 3_072;
+const DEFAULT_WAVE1_PORTS = 2_048;
+const DEFAULT_FALLBACK_FULL_TTL_PORTS = 256;
+const DEFAULT_SPRAY_TTL = 4;
+const NORMAL_UDP_TTL = 64;
+const WAVE2_DELAY_MS = 1_800;
+const WAVE3_DELAY_MS = 4_000;
 const PBA_PRIORITY_BUDGET = 128;
 const SUBRANGE_PRIORITY_BUDGET = 768;
 const STUN_PROBE_RETRY_DELAYS_MS = [350, 700] as const;
@@ -233,4 +239,100 @@ export async function createLoopbackBridgeSocket(
     }
   });
   return { socket: bridge, port: bridge.address().port };
+}
+
+function setSocketTtlSafe(socket: dgram.Socket, ttl: number): void {
+  try {
+    socket.setTTL(ttl);
+  } catch {
+    // Ignore unsupported TTL errors on virtual/test sockets.
+  }
+}
+
+export interface BirthdaySprayScheduleOptions {
+  socket: dgram.Socket;
+  clientIp: string;
+  ports: readonly number[];
+  sprayTtl?: number;
+  batchSize?: number;
+  intervalMs?: number;
+  fallbackFullTtlPorts?: number;
+  isAlive: () => boolean;
+}
+
+/**
+ * Spray NAT3 pinholes in paced waves using low TTL (`ttl=4` by default) so probes
+ * traverse home router + ONT + carrier CGNAT without hitting the remote peer's
+ * firewall/IPS, restoring `ttl=64` immediately after every batch.
+ */
+export function startBirthdaySpraySchedule(options: BirthdaySprayScheduleOptions): () => void {
+  const { socket, clientIp, ports, isAlive } = options;
+  const sprayTtl = Math.max(1, Math.min(255, Math.floor(options.sprayTtl ?? DEFAULT_SPRAY_TTL)));
+  const batchSize = Math.max(1, Math.floor(options.batchSize ?? 32));
+  const intervalMs = Math.max(5, Math.floor(options.intervalMs ?? 12));
+  const fallbackCount = Math.max(
+    0,
+    Math.floor(options.fallbackFullTtlPorts ?? DEFAULT_FALLBACK_FULL_TTL_PORTS),
+  );
+  const timers = new Set<NodeJS.Timeout>();
+  let stopped = false;
+
+  const schedule = (fn: () => void, delayMs: number) => {
+    if (stopped || !isAlive()) return;
+    const timer = setTimeout(() => {
+      timers.delete(timer);
+      if (!stopped && isAlive()) fn();
+    }, delayMs);
+    timer.unref?.();
+    timers.add(timer);
+  };
+
+  const sendSlice = (
+    slice: readonly number[],
+    ttl: number,
+    perBatch: number,
+    stepMs: number,
+    onDone?: () => void,
+  ) => {
+    let cursor = 0;
+    const tick = () => {
+      if (stopped || !isAlive()) return;
+      const end = Math.min(cursor + perBatch, slice.length);
+      if (ttl !== NORMAL_UDP_TTL) setSocketTtlSafe(socket, ttl);
+      for (let i = cursor; i < end; i += 1) {
+        try {
+          socket.send(PINHOLE_PROBE_PACKET, slice[i], clientIp);
+        } catch {
+          // Ignore individual send failures during speculative spraying.
+        }
+      }
+      if (ttl !== NORMAL_UDP_TTL) setSocketTtlSafe(socket, NORMAL_UDP_TTL);
+      cursor = end;
+      if (cursor < slice.length) schedule(tick, stepMs);
+      else onDone?.();
+    };
+    tick();
+  };
+
+  const wave1End = Math.min(ports.length, DEFAULT_WAVE1_PORTS);
+  const wave1 = ports.slice(0, wave1End);
+  const wave2 = ports.slice(wave1End);
+
+  sendSlice(wave1, sprayTtl, batchSize, intervalMs, () => {
+    if (wave2.length > 0) {
+      schedule(() => sendSlice(wave2, sprayTtl, batchSize, intervalMs), WAVE2_DELAY_MS);
+    }
+  });
+
+  if (sprayTtl !== NORMAL_UDP_TTL && fallbackCount > 0 && ports.length > 0) {
+    const wave3 = ports.slice(0, Math.min(fallbackCount, ports.length));
+    schedule(() => sendSlice(wave3, NORMAL_UDP_TTL, 8, 25), WAVE3_DELAY_MS);
+  }
+
+  return () => {
+    stopped = true;
+    for (const timer of timers) clearTimeout(timer);
+    timers.clear();
+    setSocketTtlSafe(socket, NORMAL_UDP_TTL);
+  };
 }

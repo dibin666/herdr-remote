@@ -18,13 +18,13 @@ import {
 import type { RTCPeerConnection as WeriftPc } from 'werift';
 import { closeSocketQuietly } from './nat/stun-transport.js';
 import {
-  PINHOLE_PROBE_PACKET,
   bindUdpSocket,
   createLoopbackBridgeSocket,
   discoverSocketExternalIpv4,
   generateBirthdaySprayPorts,
   parseStunUsername,
   randomIceToken,
+  startBirthdaySpraySchedule,
 } from './p2p-birthday-spray.js';
 import { P2pDataChannelBridge } from './p2p-datachannel.js';
 import type { HostP2pContext } from './p2p-endpoint-host.js';
@@ -32,17 +32,18 @@ import { extractHostWebRtcStats } from './p2p-ice-helpers.js';
 import type { WeriftModule } from './p2p-loader.js';
 import type { WebRtcHostCallbacks } from './p2p-webrtc.js';
 
-const DEFAULT_SPRAY_TOTAL_PORTS = 1_536;
-const DEFAULT_SPRAY_BATCH_SIZE = 16;
-const DEFAULT_SPRAY_INTERVAL_MS = 12;
+const DEFAULT_SPRAY_TOTAL_PORTS = 3_072;
+const DEFAULT_SPRAY_TTL = 4;
 const DISCONNECT_GRACE_MS = 3_000;
 const MAX_BUFFERED_PRE_BRIDGE_PACKETS = 64;
+const MAX_RX_DEBUG_SAMPLES = 4;
 
 export interface BirthdayHostSessionOptions {
   iceTimeoutMs?: number;
   sprayTotalPorts?: number;
   sprayBatchSize?: number;
   sprayIntervalMs?: number;
+  sprayTtl?: number;
   bindIp?: string;
   overrideHostEndpoint?: { ip: string; port?: number };
 }
@@ -79,7 +80,9 @@ export class BirthdayHostSession {
   private peerPasswords = new Map<string, string>();
   private winner: BirthdayWinner | null = null;
   private bufferedBeforeBridge: Buffer[] = [];
-  private sprayTimer: NodeJS.Timeout | null = null;
+  private stopSprayFn: (() => void) | null = null;
+  private rxPacketCount = 0;
+  private rxSamples: string[] = [];
   private iceTimeoutTimer: NodeJS.Timeout | null = null;
   private disconnectGraceTimer: NodeJS.Timeout | null = null;
 
@@ -239,6 +242,10 @@ export class BirthdayHostSession {
 
       sock.on('message', (msg, rinfo) => this.handleHostSocketMessage(msg, rinfo));
       this.hostReady = true;
+      const local = sock.address();
+      this.callbacks.log?.(
+        `Birthday punch host ready at ${mapped.ip}:${mapped.port} (local=${local.address}:${local.port}, ufrag=${this.hostUfrag})`,
+      );
       this.callbacks.onLocalSignal({
         kind: 'birthday_host_ready',
         hostIp: mapped.ip,
@@ -257,7 +264,7 @@ export class BirthdayHostSession {
   private startSpray(): void {
     const offers = this.offersMeta;
     const sock = this.sHost;
-    if (this.closed || this.winner || !offers || !sock || this.sprayTimer) return;
+    if (this.closed || this.winner || !offers || !sock || this.stopSprayFn) return;
 
     const ports = generateBirthdaySprayPorts({
       observedPorts: offers.observedPorts,
@@ -265,31 +272,19 @@ export class BirthdayHostSession {
     });
     if (ports.length === 0) return;
 
-    const batchSize = Math.max(1, this.options.sprayBatchSize ?? DEFAULT_SPRAY_BATCH_SIZE);
-    const intervalMs = Math.max(5, this.options.sprayIntervalMs ?? DEFAULT_SPRAY_INTERVAL_MS);
+    const sprayTtl = this.options.sprayTtl ?? DEFAULT_SPRAY_TTL;
     this.callbacks.log?.(
-      `Birthday punch spraying ${ports.length} NAT3 pinholes -> ${offers.clientIp} (${offers.peers.length} browser probes)`,
+      `Birthday punch spraying ${ports.length} NAT3 pinholes (ttl=${sprayTtl}) -> ${offers.clientIp} (observed=${offers.observedPorts?.join(',') || 'none'}, probes=${offers.peers.length})`,
     );
-
-    let cursor = 0;
-    const sendBatch = () => {
-      this.sprayTimer = null;
-      if (this.closed || this.winner || this.sHost !== sock) return;
-      const end = Math.min(cursor + batchSize, ports.length);
-      for (let i = cursor; i < end; i += 1) {
-        try {
-          sock.send(PINHOLE_PROBE_PACKET, ports[i], offers.clientIp);
-        } catch {
-          // Ignore individual send failures during speculative spraying.
-        }
-      }
-      cursor = end;
-      if (cursor < ports.length) {
-        this.sprayTimer = setTimeout(sendBatch, intervalMs);
-        this.sprayTimer.unref?.();
-      }
-    };
-    sendBatch();
+    this.stopSprayFn = startBirthdaySpraySchedule({
+      socket: sock,
+      clientIp: offers.clientIp,
+      ports,
+      sprayTtl,
+      batchSize: this.options.sprayBatchSize,
+      intervalMs: this.options.sprayIntervalMs,
+      isAlive: () => !this.closed && !this.winner && this.sHost === sock,
+    });
   }
 
   private handleHostSocketMessage(msg: Buffer, rinfo: dgram.RemoteInfo): void {
@@ -308,6 +303,14 @@ export class BirthdayHostSession {
       return;
     }
 
+    this.rxPacketCount += 1;
+    const uname = parseStunUsername(msg);
+    if (this.rxSamples.length < MAX_RX_DEBUG_SAMPLES) {
+      this.rxSamples.push(
+        `${rinfo.address}:${rinfo.port} len=${msg.length} stun=${uname ?? `0x${msg.subarray(0, 4).toString('hex')}`}`,
+      );
+    }
+
     if (!this.offersMeta) return;
     if (
       getIpFamily(rinfo.address) !== 'ipv4' ||
@@ -319,7 +322,6 @@ export class BirthdayHostSession {
       return;
     }
 
-    const uname = parseStunUsername(msg);
     const prefix = `${this.hostUfrag}:`;
     if (!uname?.startsWith(prefix)) return;
     const browserUfrag = uname.slice(prefix.length);
@@ -470,8 +472,8 @@ export class BirthdayHostSession {
   }
 
   private stopSpray(): void {
-    if (this.sprayTimer) clearTimeout(this.sprayTimer);
-    this.sprayTimer = null;
+    this.stopSprayFn?.();
+    this.stopSprayFn = null;
   }
 
   private clearTimers(): void {
@@ -484,6 +486,11 @@ export class BirthdayHostSession {
 
   private fail(reason: P2pFallbackReason): void {
     if (this.closed) return;
+    if (!this.winner) {
+      this.callbacks.log?.(
+        `Birthday punch failed (${reason}) without collision: rxPackets=${this.rxPacketCount}, samples=[${this.rxSamples.join('; ')}]`,
+      );
+    }
     this.close();
     this.callbacks.onFailure(reason);
   }

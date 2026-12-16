@@ -27,7 +27,8 @@ const CHROME_PROBE_COUNT = 96;
 const SAFARI_PROBE_COUNT = 32;
 const PROBE_CREATE_BATCH_SIZE = 16;
 const DIAL_BATCH_SIZE = 16;
-const DIAL_BATCH_INTERVAL_MS = 15;
+const DIAL_BATCH_INTERVAL_MS = 25;
+const DIAL_AFTER_OFFERS_DELAY_MS = 350;
 const STUN_DISCOVERY_MAX_MS = 900;
 const STUN_DISCOVERY_SETTLE_MS = 120;
 const DISCONNECT_GRACE_MS = 3_000;
@@ -76,21 +77,18 @@ function parseOfferMeta(sdp: string): ParsedOfferMeta | null {
 
 function closePcQuietly(pc: RTCPeerConnection, dc?: RTCDataChannel | null): void {
   if (dc) {
-    dc.onopen = null;
-    dc.onmessage = null;
-    dc.onbufferedamountlow = null;
-    dc.onclose = null;
-    dc.onerror = null;
+    dc.onopen = dc.onmessage = dc.onbufferedamountlow = dc.onclose = dc.onerror = null;
     try {
       dc.close();
     } catch {
       // DataChannel already closed.
     }
   }
-  pc.onicecandidate = null;
-  pc.onicegatheringstatechange = null;
-  pc.oniceconnectionstatechange = null;
-  pc.onconnectionstatechange = null;
+  pc.onicecandidate =
+    pc.onicegatheringstatechange =
+    pc.oniceconnectionstatechange =
+    pc.onconnectionstatechange =
+      null;
   try {
     pc.close();
   } catch {
@@ -106,6 +104,7 @@ export class BirthdayPeerSession {
   private probePc: RTCPeerConnection | null = null;
   private probes: BirthdayProbeEntry[] = [];
   private offerMeta: ParsedOfferMeta | null = null;
+  private offersSentAtMs = 0;
   private pendingHostReady: BirthdayHostReadySignal | null = null;
   private dialing = false;
   private winner: BirthdayProbeEntry | null = null;
@@ -158,6 +157,7 @@ export class BirthdayPeerSession {
         ufrag,
         pwd,
       }));
+      this.offersSentAtMs = Date.now();
       this.callbacks.onLocalSignal({
         kind: 'birthday_offers',
         clientIp: ipv4Info.clientIp,
@@ -414,6 +414,8 @@ export class BirthdayPeerSession {
     });
 
     let cursor = 0;
+    let failedCount = 0;
+    const totalProbes = this.probes.length;
     const dialBatch = () => {
       this.dialTimer = null;
       if (this.closed || this.winner) return;
@@ -421,7 +423,10 @@ export class BirthdayPeerSession {
       for (let i = cursor; i < end; i += 1) {
         const entry = this.probes[i];
         void entry.pc.setRemoteDescription({ type: 'answer', sdp: answerSdp }).catch(() => {
-          // Individual probe errors do not abort remaining birthday probes.
+          failedCount += 1;
+          if (!this.closed && !this.winner && failedCount >= totalProbes) {
+            this.fail('ice_failed');
+          }
         });
       }
       cursor = end;
@@ -429,7 +434,10 @@ export class BirthdayPeerSession {
         this.dialTimer = setTimeout(dialBatch, DIAL_BATCH_INTERVAL_MS);
       }
     };
-    dialBatch();
+    const elapsed = this.offersSentAtMs > 0 ? Date.now() - this.offersSentAtMs : 0;
+    const waitMs = Math.max(0, DIAL_AFTER_OFFERS_DELAY_MS - elapsed);
+    if (waitMs > 0) this.dialTimer = setTimeout(dialBatch, waitMs);
+    else dialBatch();
   }
 
   private promoteWinner(entry: BirthdayProbeEntry): void {
