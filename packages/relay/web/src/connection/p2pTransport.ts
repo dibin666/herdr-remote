@@ -6,6 +6,7 @@ import type { ClientJsonMessage, ServerJsonMessage } from '@protocol/messages';
 import {
   type ClientP2pReportMessage,
   type DecodedP2pFrame,
+  P2P_BIRTHDAY_ICE_TIMEOUT_MS,
   P2P_ICE_TIMEOUT_MS,
   type P2pBootstrapConfig,
   type P2pFallbackReason,
@@ -331,22 +332,19 @@ export class P2pTransport {
         );
       }, ms);
     };
-    armIceTimeout(P2P_ICE_TIMEOUT_MS);
+    const isBirthday = bootstrap.strategy === 'birthday_punch';
+    armIceTimeout(isBirthday ? P2P_BIRTHDAY_ICE_TIMEOUT_MS : P2P_ICE_TIMEOUT_MS);
 
-    const PeerCtor =
-      bootstrap.strategy === 'birthday_punch' ? BirthdayPeerSession : WebRtcPeerSession;
+    const PeerCtor = isBirthday ? BirthdayPeerSession : WebRtcPeerSession;
     const isActive = () => this.peer === peer && this.matchesAttempt(bootstrap);
     const peer: WebRtcPeerSession | BirthdayPeerSession = new PeerCtor(
       ctor,
       sanitizeIceServers(bootstrap.iceServers),
       {
-        onLocalSignal: (signal) => {
-          if (isActive())
-            this.callbacks.sendRelaySignal(bootstrap.sessionId, bootstrap.attemptId, signal);
-        },
-        onProgress: () => {
-          if (isActive() && this.mode !== 'direct') armIceTimeout(8_000);
-        },
+        onLocalSignal: (signal) =>
+          isActive() &&
+          this.callbacks.sendRelaySignal(bootstrap.sessionId, bootstrap.attemptId, signal),
+        onProgress: () => isActive() && this.mode !== 'direct' && armIceTimeout(8_000),
         onChannelOpen: () => {
           if (!isActive()) return;
           const ok = peer.sendFrame(
@@ -359,12 +357,8 @@ export class P2pTransport {
           );
           if (!ok) this.failAttempt('disconnected');
         },
-        onFrame: (frame) => {
-          if (isActive()) this.handleDirectFrame(frame, bootstrap);
-        },
-        onFailure: (reason) => {
-          if (this.peer === peer) this.failAttempt(reason);
-        },
+        onFrame: (frame) => isActive() && this.handleDirectFrame(frame, bootstrap),
+        onFailure: (reason) => this.peer === peer && this.failAttempt(reason),
       },
     );
 

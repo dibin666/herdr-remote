@@ -6,8 +6,8 @@ import type dgram from 'node:dgram';
 import {
   type BirthdayOffersSignal,
   type HostP2pSessionParams,
+  P2P_BIRTHDAY_ICE_TIMEOUT_MS,
   P2P_DC_LABEL,
-  P2P_ICE_TIMEOUT_MS,
   type P2pFallbackReason,
   type P2pSignalPayload,
   type P2pTransportDetails,
@@ -44,7 +44,6 @@ export interface BirthdayHostSessionOptions {
   sprayBatchSize?: number;
   sprayIntervalMs?: number;
   sprayTtl?: number;
-  sniperPauseMs?: number;
   bindIp?: string;
   overrideHostEndpoint?: { ip: string; port?: number };
 }
@@ -111,7 +110,7 @@ export class BirthdayHostSession {
   start(): void {
     if (this.closed || this.started) return;
     this.started = true;
-    this.armIceTimeout(this.options.iceTimeoutMs ?? P2P_ICE_TIMEOUT_MS);
+    this.armIceTimeout(this.options.iceTimeoutMs ?? P2P_BIRTHDAY_ICE_TIMEOUT_MS);
     void this.prepareHostSocket();
   }
 
@@ -249,14 +248,12 @@ export class BirthdayHostSession {
 
     const sprayTtl = this.options.sprayTtl ?? DEFAULT_SPRAY_TTL;
     this.callbacks.log?.(
-      `Birthday punch spraying ${plan.ports.length} NAT3 pinholes (sniper=${plan.sniperCount}, ttl=${sprayTtl}, stealth=${stealth}) -> ${offers.clientIp} (observed=${offers.observedPorts?.slice(0, 8).join(',') || 'none'}, probes=${offers.peers.length})`,
+      `Birthday punch spraying ${plan.ports.length} NAT3 pinholes (ttl=${sprayTtl}, stealth=${stealth}) -> ${offers.clientIp} (observed=${offers.observedPorts?.join(',') || 'none'}, probes=${offers.peers.length})`,
     );
     this.stopSprayFn = startBirthdaySpraySchedule({
       socket: sock,
       clientIp: offers.clientIp,
       ports: plan.ports,
-      sniperCount: plan.sniperCount,
-      sniperPauseMs: this.options.sniperPauseMs,
       sprayTtl,
       batchSize: plan.batchSize,
       intervalMs: plan.intervalMs,

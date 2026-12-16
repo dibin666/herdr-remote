@@ -21,6 +21,8 @@ export const P2P_FRAME_HEADER_BYTES = 5;
 export const P2P_CONNECT_TIMEOUT_MS = 2_500;
 /** Default ceiling for one background WebRTC ICE + DTLS negotiation attempt. */
 export const P2P_ICE_TIMEOUT_MS = 15_000;
+/** Extended ceiling for Birthday Paradox IPv4 multi-wave punching attempts. */
+export const P2P_BIRTHDAY_ICE_TIMEOUT_MS = 25_000;
 export const P2P_RETRY_INITIAL_MS = 5_000;
 export const P2P_RETRY_MAX_MS = 60_000;
 

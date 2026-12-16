@@ -19,7 +19,6 @@ import {
   type BirthdayProbeEntry,
   type ParsedOfferMeta,
   closePcQuietly,
-  collectPriorityObservedPorts,
   createBirthdayProbePool,
   discoverBrowserDirectIpv4,
 } from './webrtcBirthdayProbe';
@@ -30,7 +29,7 @@ import { extractWebRtcStats } from './webrtcStats';
 const CHROME_PROBE_COUNT = 72;
 const SAFARI_PROBE_COUNT = 32;
 const DIAL_WAVE_SIZE = 12;
-const DIAL_WAVE_DURATION_MS = 2_600;
+const DIAL_WAVE_DURATION_MS = 4_000;
 const DISCONNECT_GRACE_MS = 3_000;
 
 function defaultProbeCount(): number {
@@ -103,7 +102,6 @@ export class BirthdayPeerSession {
         createBirthdayProbePool({
           ctor: this.ctor,
           probeCount: this.probeCount,
-          sniperProbeCount: DIAL_WAVE_SIZE,
           isClosed: () => this.closed,
           onEntryOpen: (entry) => this.promoteWinner(entry),
         }),
@@ -126,15 +124,10 @@ export class BirthdayPeerSession {
         ufrag,
         pwd,
       }));
-      const observedPorts = collectPriorityObservedPorts(
-        pool.probes,
-        ipv4Info.observedPorts,
-        DIAL_WAVE_SIZE,
-      );
       this.callbacks.onLocalSignal({
         kind: 'birthday_offers',
         clientIp: ipv4Info.clientIp,
-        ...(observedPorts.length > 0 ? { observedPorts } : {}),
+        ...(ipv4Info.observedPorts.length > 0 ? { observedPorts: ipv4Info.observedPorts } : {}),
         fingerprint: pool.meta.fingerprint,
         setup: pool.meta.setup,
         mid: pool.meta.mid,

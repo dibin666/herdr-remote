@@ -1149,12 +1149,7 @@ describe('extractWebRtcStats', () => {
     const ws = openAndReady(adapter, makeBootstrap({ strategy: 'birthday_punch' }));
     await flushMicrotasks();
 
-    // First PC is the STUN discovery probe; second PC is Wave-0 probe #0.
-    // Feed Wave-0's local mDNS UDP host port (55374) and 2 srflx IPv4 candidates.
-    rtcInstances()[1]?.simulateIceCandidate({
-      candidate:
-        'candidate:9 1 udp 2113937151 aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.local 55374 typ host generation 0',
-    });
+    // First PC is the STUN discovery probe: feed 2 srflx IPv4 candidates from China Telecom IP.
     const probePc = rtcInstances()[0];
     probePc.simulateIceCandidate({
       candidate: 'candidate:1 1 udp 1677729535 198.51.100.7 41000 typ srflx raddr 0.0.0.0 rport 0',
@@ -1163,7 +1158,7 @@ describe('extractWebRtcStats', () => {
       candidate: 'candidate:2 1 udp 1677729535 198.51.100.7 59321 typ srflx raddr 0.0.0.0 rport 0',
     });
     probePc.simulateIceCandidate(null);
-    await vi.advanceTimersByTimeAsync(200);
+    await vi.advanceTimersByTimeAsync(250);
     await flushMicrotasks();
 
     const offerMsg = sentRelayJson(ws).find(
@@ -1178,7 +1173,7 @@ describe('extractWebRtcStats', () => {
       peers: Array<{ ufrag: string; pwd: string }>;
     };
     expect(offersSig.clientIp).toBe('198.51.100.7');
-    expect(offersSig.observedPorts).toEqual([55374, 41000, 59321]);
+    expect(offersSig.observedPorts).toEqual([41000, 59321]);
     expect(offersSig.peers.length).toBeGreaterThanOrEqual(32);
 
     // Host sends birthday_host_ready -> browser applies synthetic answer to probes.
