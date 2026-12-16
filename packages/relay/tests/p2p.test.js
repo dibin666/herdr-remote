@@ -301,11 +301,11 @@ test('NAT-aware strategy engine selects expected strategies, RTT/2 sync delays, 
     'symmetric_random',
   );
 
-  // Known symmetric_random browser with non-open host IPv6 goes straight to birthday_punch
-  // and stays on birthday_punch without wasting rounds on predict_browser_ports.
+  // Known symmetric_random browser with IPv4-only host (ipv6Status='none') goes straight
+  // to birthday_punch and stays on it.
   assert.equal(
     selectP2pStrategy({
-      hostProfile: { ready: true, natType: 'port_restricted', ipv6Status: 'firewalled' },
+      hostProfile: { ready: true, natType: 'port_restricted', ipv6Status: 'none' },
       browserNatType: 'symmetric_random',
       failureCount: 0,
       birthdayFailures: 0,
@@ -315,7 +315,7 @@ test('NAT-aware strategy engine selects expected strategies, RTT/2 sync delays, 
   );
   assert.equal(
     selectP2pStrategy({
-      hostProfile: { ready: true, natType: 'port_restricted', ipv6Status: 'firewalled' },
+      hostProfile: { ready: true, natType: 'port_restricted', ipv6Status: 'none' },
       browserNatType: 'symmetric_random',
       failureCount: 3,
       birthdayFailures: 2,
@@ -324,11 +324,12 @@ test('NAT-aware strategy engine selects expected strategies, RTT/2 sync delays, 
     'birthday_punch',
   );
 
-  // When host IPv6 IS open, try dual-stack first, escalate to birthday_punch for 2 attempts,
-  // then periodically re-probe dual-stack in case IPv6 becomes usable.
+  // Dual-stack host (even ipv6Status='firewalled' — simultaneous-open IPv6 works for 5G phones!)
+  // MUST try dual-stack first on attempt 0, then escalate to birthday_punch after failure,
+  // unless this peer previously succeeded directly via birthday_punch.
   assert.equal(
     selectP2pStrategy({
-      hostProfile: { ready: true, natType: 'port_restricted', ipv6Status: 'open' },
+      hostProfile: { ready: true, natType: 'port_restricted', ipv6Status: 'firewalled' },
       browserNatType: 'symmetric_random',
       failureCount: 0,
       birthdayFailures: 0,
@@ -338,7 +339,18 @@ test('NAT-aware strategy engine selects expected strategies, RTT/2 sync delays, 
   );
   assert.equal(
     selectP2pStrategy({
-      hostProfile: { ready: true, natType: 'port_restricted', ipv6Status: 'open' },
+      hostProfile: { ready: true, natType: 'port_restricted', ipv6Status: 'firewalled' },
+      browserNatType: 'symmetric_random',
+      lastDirectStrategy: 'birthday_punch',
+      failureCount: 0,
+      birthdayFailures: 0,
+      turnEnabled: false,
+    }),
+    'birthday_punch',
+  );
+  assert.equal(
+    selectP2pStrategy({
+      hostProfile: { ready: true, natType: 'port_restricted', ipv6Status: 'firewalled' },
       browserNatType: 'symmetric_random',
       failureCount: 1,
       birthdayFailures: 0,
@@ -348,7 +360,7 @@ test('NAT-aware strategy engine selects expected strategies, RTT/2 sync delays, 
   );
   assert.equal(
     selectP2pStrategy({
-      hostProfile: { ready: true, natType: 'port_restricted', ipv6Status: 'open' },
+      hostProfile: { ready: true, natType: 'port_restricted', ipv6Status: 'firewalled' },
       browserNatType: 'symmetric_random',
       failureCount: 2,
       birthdayFailures: 1,
@@ -358,7 +370,7 @@ test('NAT-aware strategy engine selects expected strategies, RTT/2 sync delays, 
   );
   assert.equal(
     selectP2pStrategy({
-      hostProfile: { ready: true, natType: 'port_restricted', ipv6Status: 'open' },
+      hostProfile: { ready: true, natType: 'port_restricted', ipv6Status: 'firewalled' },
       browserNatType: 'symmetric_random',
       failureCount: 3,
       birthdayFailures: 2,

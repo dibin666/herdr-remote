@@ -32,6 +32,7 @@ export interface P2pStartDelays {
 export interface StrategySelectionInput {
   hostProfile?: HostP2pStatusPayload | null;
   browserNatType?: P2pNatType;
+  lastDirectStrategy?: P2pStrategy;
   browserSuspectedSymmetric?: boolean;
   failureCount?: number;
   birthdayFailures?: number;
@@ -272,6 +273,7 @@ export function computeStartDelays(
 export function selectP2pStrategy({
   hostProfile,
   browserNatType,
+  lastDirectStrategy,
   browserSuspectedSymmetric = false,
   failureCount = 0,
   birthdayFailures = 0,
@@ -291,12 +293,16 @@ export function selectP2pStrategy({
       browserSuspectedSymmetric ||
       browserNatType === 'symmetric_sequential' ||
       browserNatType === 'symmetric_random';
-    const hostHasOpenIpv6 = hostProfile.ipv6Status === 'open';
-    // Known symmetric_random browsers cannot punch through via standard ICE or
-    // sequential port prediction over IPv4; go straight to birthday_punch when
-    // host IPv6 is unavailable, and keep using birthday_punch on retries instead
-    // of wasting cycles on predict_browser_ports.
-    if (browserNatType === 'symmetric_random' && !hostHasOpenIpv6) {
+    // Both 'open' and 'firewalled' mean the host has a routable global IPv6
+    // address that supports dual-stack ICE simultaneous-open (e.g. 5G phones
+    // with Symmetric NAT4 on IPv4 but direct IPv6). Only skip initial
+    // dual-stack probing when the host has no IPv6 at all ('none') or when
+    // this peer already succeeded via birthday_punch.
+    const hostHasIpv6 = hostProfile.ipv6Status !== 'none';
+    if (browserNatType === 'symmetric_random' && !hostHasIpv6) {
+      return 'birthday_punch';
+    }
+    if (lastDirectStrategy === 'birthday_punch' && birthdayFailures < 2) {
       return 'birthday_punch';
     }
     if (browserSymmetric && failureCount >= 1 && birthdayFailures % 3 !== 2) {
@@ -332,6 +338,7 @@ export function planP2pAttempt(
   const strategy = selectP2pStrategy({
     hostProfile: host.p2pStatus,
     browserNatType: observation.browserNatType,
+    lastDirectStrategy: observation.lastDirectStrategy,
     browserSuspectedSymmetric: observation.suspectedSymmetric,
     failureCount: observation.failureCount,
     birthdayFailures: observation.birthdayFailures,

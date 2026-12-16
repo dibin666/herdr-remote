@@ -1,7 +1,12 @@
 // Bounded in-memory cache of observed browser NAT traits (from passive srflx
 // candidate inspection) and per-client/subnet P2P failure telemetry.
 
-import type { P2pFallbackReason, P2pNatType, P2pStatePayload } from '../protocol/index.js';
+import type {
+  P2pFallbackReason,
+  P2pNatType,
+  P2pStatePayload,
+  P2pStrategy,
+} from '../protocol/index.js';
 import { normalizeIpAddress } from './ip-address.js';
 import type { RelayClient } from './types.js';
 
@@ -17,6 +22,7 @@ export interface ObservationKeys {
 
 interface ObservationRecord {
   browserNatType?: P2pNatType;
+  lastDirectStrategy?: P2pStrategy;
   suspectedSymmetric: boolean;
   failureCount: number;
   birthdayFailures: number;
@@ -193,6 +199,7 @@ export class P2pObservationStore {
         record.failureCount = 0;
         record.birthdayFailures = 0;
         record.lastCountedAttemptId = undefined;
+        if (report.strategy) record.lastDirectStrategy = report.strategy;
       } else if (
         report.mode === 'relay' &&
         (report.fallbackReason === 'ice_failed' || report.fallbackReason === 'timeout')
@@ -204,6 +211,9 @@ export class P2pObservationStore {
           record.failureCount += 1;
           if (report.strategy === 'birthday_punch') {
             record.birthdayFailures += 1;
+            if (record.birthdayFailures >= 2 && record.lastDirectStrategy === 'birthday_punch') {
+              record.lastDirectStrategy = undefined;
+            }
           } else {
             record.birthdayFailures = 0;
           }
@@ -248,6 +258,7 @@ export class P2pObservationStore {
     now = Date.now(),
   ): {
     browserNatType?: P2pNatType;
+    lastDirectStrategy?: P2pStrategy;
     suspectedSymmetric: boolean;
     failureCount: number;
     birthdayFailures: number;
@@ -266,6 +277,7 @@ export class P2pObservationStore {
     const bySubnet = read(keys.subnetKey);
     return {
       browserNatType: byClient?.browserNatType ?? bySubnet?.browserNatType,
+      lastDirectStrategy: byClient?.lastDirectStrategy ?? bySubnet?.lastDirectStrategy,
       suspectedSymmetric: Boolean(byClient?.suspectedSymmetric || bySubnet?.suspectedSymmetric),
       failureCount: byClient?.failureCount ?? bySubnet?.failureCount ?? 0,
       birthdayFailures: byClient?.birthdayFailures ?? bySubnet?.birthdayFailures ?? 0,
