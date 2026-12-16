@@ -259,6 +259,10 @@ export function useHostFiles(adapter: HerdrClientAdapter | null) {
       if (!waiting) return;
       pendingChunks.delete(key);
       clearTimeout(waiting.timer);
+      if ('data' in message) {
+        waiting.resolve(message.data);
+        return;
+      }
       try {
         waiting.resolve(decodeBase64(message.dataBase64));
       } catch {

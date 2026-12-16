@@ -2,7 +2,8 @@
 // reconnecting with backoff, and batching keystrokes into as few frames as
 // possible. What the messages mean is the subclass's business.
 
-import type { ClientJsonMessage, ClientPingMessage, ServerJsonMessage } from '@protocol/messages';
+import type { ClientJsonMessage, ServerJsonMessage } from '@protocol/messages';
+import type { P2pBinaryChunkMeta } from '@protocol/p2p';
 import type {
   ConnectionConfig,
   ConnectionState,
@@ -62,6 +63,10 @@ export abstract class RelaySocket extends AdapterEvents {
         this.lastInboundAt = Date.now();
         this.emit('binaryData', data);
       },
+      onBinaryChunk: (meta, data) => {
+        this.lastInboundAt = Date.now();
+        this.handleBinaryChunk(meta, data);
+      },
       onServerJson: (msg) => {
         this.lastInboundAt = Date.now();
         if (msg.type === 'pong') this.handlePong();
@@ -80,6 +85,9 @@ export abstract class RelaySocket extends AdapterEvents {
 
   /** Every JSON message from the relay except `pong`, which is answered here. */
   protected abstract handleServerMessage(msg: ServerJsonMessage): void;
+
+  /** Binary file/paste chunk frames arriving directly over WebRTC DataChannel (0x04). */
+  protected handleBinaryChunk(_meta: P2pBinaryChunkMeta, _data: Uint8Array): void {}
 
   public updateConfig(partialConfig: Partial<ConnectionConfig>): void {
     this.config = { ...this.config, ...partialConfig };
@@ -417,33 +425,20 @@ export abstract class RelaySocket extends AdapterEvents {
   }
 
   private clearTimers(): void {
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    if (this.pingTimer) {
-      clearInterval(this.pingTimer);
-      this.pingTimer = null;
-    }
-    if (this.probeTimer) {
-      clearTimeout(this.probeTimer);
-      this.probeTimer = null;
-    }
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    if (this.pingTimer) clearInterval(this.pingTimer);
+    if (this.probeTimer) clearTimeout(this.probeTimer);
+    this.reconnectTimer = this.pingTimer = this.probeTimer = null;
   }
 
   public sendPing(): void {
     this.pingTimestamp = performance.now();
     this.pingSentAt = Date.now();
-    const msg: ClientPingMessage = {
-      type: 'ping',
-    };
-    this.sendJson(msg);
+    this.sendJson({ type: 'ping' });
   }
 
   private sendRelayOnlyJson(msg: ClientJsonMessage): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(msg));
-    }
+    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
   }
 
   private activeBinarySink(): BinarySendSink | null {
@@ -467,14 +462,17 @@ export abstract class RelaySocket extends AdapterEvents {
     };
   }
 
+  protected sendBinaryChunk(meta: P2pBinaryChunkMeta, data: Uint8Array): boolean {
+    this.flushInput();
+    return this.p2p.sendBinaryChunk(meta, data);
+  }
+
   public sendJson(msg: ClientJsonMessage): void {
     // Flush queued input before control messages so resize/control frames do
     // not interleave ahead of earlier keystrokes.
     this.flushInput();
     if (!RELAY_ONLY_CLIENT_TYPES.has(msg.type) && this.p2p.sendJson(msg)) return;
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(msg));
-    }
+    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
   }
 
   public sendInput(data: Uint8Array | ArrayBuffer): void {
@@ -488,13 +486,10 @@ export abstract class RelaySocket extends AdapterEvents {
   public sendBinary(data: Uint8Array | ArrayBuffer): void {
     const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
     if (this.p2p.sendBinary(bytes)) return;
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(data);
-    }
+    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(data);
   }
 
   public sendText(text: string): void {
-    const bytes = encodeStringToBytes(text);
-    this.sendInput(bytes);
+    this.sendInput(encodeStringToBytes(text));
   }
 }

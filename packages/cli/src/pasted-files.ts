@@ -312,9 +312,25 @@ export class PasteUploads {
     const index = message.index as number;
     // A slice never asked for — duplicated, pushed uninvited — is not this file's.
     if (!upload.pending.has(index)) return;
+    this.writeChunk(streamId, upload, index, Buffer.from(message.dataBase64, 'base64'));
+  }
+
+  /** Direct binary slice (P2P 0x04 frame): skips Base64 decoding completely. */
+  chunkBytes(streamId: string | null, requestId: string, index: number, buf: Buffer): void {
+    this.sweep();
+    const upload = this.uploads.get(`${streamId} ${requestId}`);
+    if (!upload || !Number.isInteger(index) || !upload.pending.has(index)) return;
+    this.writeChunk(streamId, upload, index, buf);
+  }
+
+  private writeChunk(
+    streamId: string | null,
+    upload: ActiveUpload,
+    index: number,
+    buf: Buffer,
+  ): void {
     const fail = (code: string, text: string) =>
       this.abort(streamId, `${streamId} ${upload.requestId}`, upload, code, text);
-    const buf = Buffer.from(message.dataBase64, 'base64');
     if (buf.length !== pasteChunkSize(upload.size, upload.totalChunks, index)) {
       fail('paste_file_corrupt', `slice ${index} is ${buf.length} bytes`);
       return;

@@ -1,10 +1,15 @@
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CAPABILITY } from '@protocol/messages';
 import {
+  P2P_COMPRESS_THRESHOLD_BYTES,
   P2P_DC_BUFFERED_HIGH_BYTES,
   P2P_DC_BUFFERED_LOW_BYTES,
   P2P_DC_CHUNK_BYTES,
   P2P_DC_LABEL,
   P2P_ICE_TIMEOUT_MS,
+  P2P_MAX_MESSAGE_BYTES,
   P2P_RETRY_INITIAL_MS,
   type P2pBootstrapConfig,
   P2pFrameDecoder,
@@ -12,11 +17,15 @@ import {
   type TransportMode,
   chunkP2pFrame,
   encodeP2pBinary,
+  encodeP2pBinaryChunk,
+  encodeP2pCompressedBinary,
+  encodeP2pCompressedJson,
   encodeP2pJson,
   extractWebRtcStats,
 } from '@protocol/p2p';
 import { type MockRTCDataChannel, MockRTCPeerConnection, type MockWebSocket } from '@/test/setup';
 import { HerdrClientAdapter } from './clientAdapter';
+import { localP2pCapabilities } from './p2pCodec';
 
 function latestSocket(): MockWebSocket {
   const list = (globalThis as unknown as { __webSocketInstances: MockWebSocket[] })
@@ -304,6 +313,7 @@ describe('Enhanced WebRTC P2P in HerdrClientAdapter', () => {
       sessionId: bootstrap.sessionId,
       attemptId: bootstrap.attemptId,
       token: bootstrap.token,
+      capabilities: localP2pCapabilities(),
     });
 
     dc.simulateMessage(
@@ -969,6 +979,222 @@ describe('Enhanced WebRTC P2P in HerdrClientAdapter', () => {
     ).length;
     expect(ackCountAfter).toBe(1);
     expect(directReportsAfter).toBe(1);
+    adapter.disconnect();
+  });
+
+  it('negotiates p2p_compress + p2p_binary_chunks, compresses >= 1024B frames, and transfers 0x04 binary chunks', async () => {
+    const adapter = new HerdrClientAdapter(baseConfig('dev-comp', 'tok-comp'));
+    const receivedBinary: Uint8Array[] = [];
+    const receivedLists: unknown[] = [];
+    const receivedDownloadChunks: Array<{
+      requestId: string;
+      index: number;
+      data?: Uint8Array;
+      dataBase64?: string;
+    }> = [];
+    adapter.on('binaryData', (bytes) => receivedBinary.push(bytes));
+    adapter.on('fsListResponse', (msg) => receivedLists.push(msg));
+    adapter.on('fsDownloadChunk', (msg) => receivedDownloadChunks.push(msg));
+
+    const bootstrap = makeBootstrap({ sessionId: 'p2p_comp_1234', attemptId: 'att_comp' });
+    const ws = openAndReady(adapter, bootstrap);
+    await flushMicrotasks();
+
+    const dc = latestRtc().dataChannel!;
+    dc.simulateOpen();
+    const helloFrame = decodeChannelSent(dc)[0];
+    expect(helloFrame?.kind).toBe('json');
+    const hello = JSON.parse((helloFrame as { text: string }).text);
+    expect(hello.capabilities).toContain(CAPABILITY.p2pCompress);
+    expect(hello.capabilities).toContain(CAPABILITY.p2pBinaryChunks);
+
+    dc.simulateMessage(
+      encodeP2pJson({
+        type: 'p2p_ready',
+        sessionId: bootstrap.sessionId,
+        attemptId: bootstrap.attemptId,
+        capabilities: [CAPABILITY.p2pCompress, CAPABILITY.p2pBinaryChunks],
+      }),
+    );
+    ws.simulateMessage(
+      JSON.stringify({
+        type: 'p2p_cutover',
+        sessionId: bootstrap.sessionId,
+        attemptId: bootstrap.attemptId,
+      }),
+    );
+    await flushMicrotasks();
+    dc.sentChunks = [];
+
+    // 1. Outbound: small (< 1024B) stays raw 0x00; compressible >= 1024B uses 0x02; incompressible uses 0x00.
+    const smallKey = new Uint8Array(new TextEncoder().encode('a'));
+    const bigText = new Uint8Array(
+      new TextEncoder().encode('repeat-outbound-ansi-cell '.repeat(200)),
+    );
+    const randomBytes = new Uint8Array(crypto.randomBytes(2_048));
+    const bigJson = {
+      type: 'paste_file',
+      mime: 'application/octet-stream',
+      name: 'note.txt',
+      dataBase64: 'AAAA'.repeat(600),
+    } as const;
+
+    adapter.sendBinary(smallKey);
+    adapter.sendBinary(bigText);
+    adapter.sendBinary(randomBytes);
+    adapter.sendJson(bigJson);
+
+    await vi.waitFor(() => expect(decodeChannelSent(dc)).toHaveLength(4));
+    const outbound = decodeChannelSent(dc);
+    expect(outbound[0]).toEqual({ kind: 'binary', data: smallKey });
+    expect(outbound[1].kind).toBe('binary_deflate');
+    if (outbound[1].kind === 'binary_deflate') {
+      expect(outbound[1].data.byteLength * 5).toBeLessThan(bigText.byteLength);
+      expect(new Uint8Array(zlib.inflateRawSync(outbound[1].data))).toEqual(bigText);
+    }
+    expect(outbound[2]).toEqual({ kind: 'binary', data: randomBytes });
+    expect(outbound[3].kind).toBe('json_deflate');
+    if (outbound[3].kind === 'json_deflate') {
+      const inflated = zlib.inflateRawSync(outbound[3].data).toString('utf8');
+      expect(JSON.parse(inflated)).toEqual(bigJson);
+    }
+
+    // 2. Outbound 0x04 binary paste chunk skips Base64.
+    dc.sentChunks = [];
+    const uploadSlice = new Uint8Array(crypto.randomBytes(4_096));
+    expect(adapter.sendPasteFileChunkBinary('up_bin_1', 2, uploadSlice)).toBe(true);
+    const sentChunkFrames = decodeChannelSent(dc);
+    expect(sentChunkFrames).toHaveLength(1);
+    expect(sentChunkFrames[0]).toEqual({
+      kind: 'binary_chunk',
+      meta: { type: 'paste_file_chunk', requestId: 'up_bin_1', index: 2 },
+      data: uploadSlice,
+    });
+
+    // 3. Inbound host-compressed 0x02 binary, 0x03 JSON, and 0x04 binary download chunk.
+    const hostAnsi = new Uint8Array(
+      new TextEncoder().encode('\x1b[36mhost-redraw-row\x1b[0m\r\n'.repeat(200)),
+    );
+    const hostList = {
+      type: 'fs_list_response',
+      requestId: 'ls_1',
+      cwd: '/work',
+      entries: Array.from({ length: 60 }, (_, i) => ({
+        name: `file-${i}.txt`,
+        kind: 'file',
+        size: 128,
+        mtimeMs: 1_700_000_000_000,
+      })),
+    };
+    const downloadSlice = new Uint8Array(crypto.randomBytes(8_192));
+
+    dc.simulateMessage(encodeP2pCompressedBinary(zlib.deflateRawSync(hostAnsi, { level: 3 })));
+    dc.simulateMessage(
+      encodeP2pCompressedJson(
+        zlib.deflateRawSync(Buffer.from(JSON.stringify(hostList), 'utf8'), { level: 3 }),
+      ),
+    );
+    dc.simulateMessage(
+      encodeP2pBinaryChunk(
+        { type: 'fs_download_chunk', requestId: 'dl_bin_1', index: 0 },
+        downloadSlice,
+      ),
+    );
+
+    await vi.waitFor(() => expect(receivedDownloadChunks).toHaveLength(1));
+    expect(receivedBinary[receivedBinary.length - 1]).toEqual(hostAnsi);
+    expect(receivedLists[0]).toEqual(hostList);
+    expect(receivedDownloadChunks[0]).toEqual({
+      type: 'fs_download_chunk',
+      requestId: 'dl_bin_1',
+      index: 0,
+      data: downloadSlice,
+    });
+
+    // 4. Inbound decompression bomb (> P2P_MAX_MESSAGE_BYTES) cleanly drops direct P2P to relay.
+    const bombWire = zlib.deflateRawSync(
+      Buffer.alloc(P2P_MAX_MESSAGE_BYTES + 2 * 1024 * 1024, 0x41),
+      { level: 9 },
+    );
+    dc.simulateMessage(encodeP2pCompressedBinary(bombWire));
+    await vi.waitFor(() => expect(adapter.getTransportMode()).toBe('relay'));
+    expect(adapter.getTransportDetails().fallbackReason).toBe('disconnected');
+
+    adapter.disconnect();
+  });
+
+  it('falls back gracefully when CompressionStream is absent or host is legacy without capabilities', async () => {
+    // Case A: browser lacks CompressionStream -> omits p2p_compress from p2p_hello.
+    const origCs = (globalThis as { CompressionStream?: unknown }).CompressionStream;
+    (globalThis as { CompressionStream?: unknown }).CompressionStream = undefined;
+    try {
+      const adapter = new HerdrClientAdapter(baseConfig('dev-nocs', 'tok-nocs'));
+      const bootstrap = makeBootstrap({ sessionId: 'p2p_nocs_1234', attemptId: 'att_nocs' });
+      openAndReady(adapter, bootstrap);
+      await flushMicrotasks();
+
+      const dc = latestRtc().dataChannel!;
+      dc.simulateOpen();
+      const hello = JSON.parse((decodeChannelSent(dc)[0] as { text: string }).text);
+      expect(hello.capabilities).toEqual([CAPABILITY.p2pBinaryChunks]);
+      adapter.disconnect();
+    } finally {
+      (globalThis as { CompressionStream?: unknown }).CompressionStream = origCs;
+    }
+
+    // Case B: CompressionStream exists but throws on 'deflate-raw' -> omits p2p_compress.
+    (globalThis as { CompressionStream?: unknown }).CompressionStream = class {
+      constructor(format: string) {
+        if (format === 'deflate-raw') throw new TypeError('unsupported format');
+      }
+    };
+    try {
+      const adapter = new HerdrClientAdapter(baseConfig('dev-badfmt', 'tok-badfmt'));
+      const bootstrap = makeBootstrap({ sessionId: 'p2p_badf_1234', attemptId: 'att_badf' });
+      openAndReady(adapter, bootstrap);
+      await flushMicrotasks();
+
+      const dc = latestRtc().dataChannel!;
+      dc.simulateOpen();
+      const hello = JSON.parse((decodeChannelSent(dc)[0] as { text: string }).text);
+      expect(hello.capabilities).toEqual([CAPABILITY.p2pBinaryChunks]);
+      adapter.disconnect();
+    } finally {
+      (globalThis as { CompressionStream?: unknown }).CompressionStream = origCs;
+    }
+
+    // Case C: legacy host replies p2p_ready without capabilities -> no compression and no 0x04 chunks.
+    const adapter = new HerdrClientAdapter(baseConfig('dev-leg', 'tok-leg'));
+    const bootstrap = makeBootstrap({ sessionId: 'p2p_leg_1234', attemptId: 'att_leg' });
+    const ws = openAndReady(adapter, bootstrap);
+    await flushMicrotasks();
+
+    const dc = latestRtc().dataChannel!;
+    dc.simulateOpen();
+    dc.simulateMessage(
+      encodeP2pJson({
+        type: 'p2p_ready',
+        sessionId: bootstrap.sessionId,
+        attemptId: bootstrap.attemptId,
+      }),
+    );
+    ws.simulateMessage(
+      JSON.stringify({
+        type: 'p2p_cutover',
+        sessionId: bootstrap.sessionId,
+        attemptId: bootstrap.attemptId,
+      }),
+    );
+    await flushMicrotasks();
+    dc.sentChunks = [];
+
+    const bigRepetitive = new Uint8Array(P2P_COMPRESS_THRESHOLD_BYTES * 4).fill(0x41);
+    adapter.sendBinary(bigRepetitive);
+    const sent = decodeChannelSent(dc);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toEqual({ kind: 'binary', data: bigRepetitive });
+    expect(adapter.sendPasteFileChunkBinary('up_leg', 0, new Uint8Array([1, 2, 3]))).toBe(false);
+    expect(adapter.getTransportMode()).toBe('direct');
     adapter.disconnect();
   });
 });

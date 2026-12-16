@@ -192,6 +192,64 @@ describe('file list dialog', () => {
     expect(urlSpy).toHaveBeenCalled();
   });
 
+  it('assembles a direct P2P download from raw 0x04 Uint8Array chunks without Base64', async () => {
+    const { getCtx, ws } = setupSession();
+    openDialog(getCtx, ws);
+    await screen.findByText('a-one.txt');
+
+    const blobs: Blob[] = [];
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    Object.defineProperty(URL, 'createObjectURL', {
+      value: vi.fn((blob: Blob) => {
+        blobs.push(blob);
+        return 'blob:raw-p2p';
+      }),
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      value: vi.fn(),
+      configurable: true,
+      writable: true,
+    });
+
+    fireEvent.click(screen.getByText('a-one.txt'));
+    fireEvent.click(screen.getByTestId('files-download'));
+    const requestId = sentMessages(ws, 'fs_download_request')[0].requestId;
+
+    await act(async () => {
+      emitAdapterEvent(getCtx(), 'fsDownloadReady', {
+        type: 'fs_download_ready',
+        requestId,
+        name: 'a-one.txt',
+        size: 5,
+        totalChunks: 2,
+      });
+    });
+    await waitFor(() => expect(sentMessages(ws, 'fs_download_chunk_request')).toHaveLength(1));
+    await act(async () => {
+      emitAdapterEvent(getCtx(), 'fsDownloadChunk', {
+        type: 'fs_download_chunk',
+        requestId,
+        index: 0,
+        data: new TextEncoder().encode('he'),
+      });
+    });
+    await waitFor(() => expect(sentMessages(ws, 'fs_download_chunk_request')).toHaveLength(2));
+    await act(async () => {
+      emitAdapterEvent(getCtx(), 'fsDownloadChunk', {
+        type: 'fs_download_chunk',
+        requestId,
+        index: 1,
+        data: new TextEncoder().encode('llo'),
+      });
+    });
+
+    await waitFor(() => expect(clickSpy).toHaveBeenCalled());
+    expect(blobs).toHaveLength(1);
+    expect(blobs[0].size).toBe(5);
+  });
+
   it('enters a directory on double click and comes back up', async () => {
     const { getCtx, ws } = setupSession();
     openDialog(getCtx, ws);

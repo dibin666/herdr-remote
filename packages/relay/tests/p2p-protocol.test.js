@@ -2,19 +2,27 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { test } from 'vitest';
 import {
   CAPABILITY,
   DEFAULT_COMPANION_STUN_SERVERS,
   DEFAULT_ICE_SERVERS,
+  P2P_BINARY_CHUNK_MAX_META_BYTES,
   P2P_BIRTHDAY_MAX_PEERS,
   P2P_CANDIDATE_TYPES,
+  P2P_COMPRESS_THRESHOLD_BYTES,
   P2P_DC_BUFFERED_HIGH_BYTES,
   P2P_DC_BUFFERED_LOW_BYTES,
   P2P_DC_CHUNK_BYTES,
   P2P_DC_LABEL,
   P2P_FALLBACK_REASONS,
   P2P_FRAME_HEADER_BYTES,
+  P2P_FRAME_KIND_BINARY,
+  P2P_FRAME_KIND_BINARY_CHUNK,
+  P2P_FRAME_KIND_BINARY_DEFLATE,
+  P2P_FRAME_KIND_JSON,
+  P2P_FRAME_KIND_JSON_DEFLATE,
   P2P_MAX_CANDIDATE_BYTES,
   P2P_MAX_ICE_SERVERS,
   P2P_MAX_MESSAGE_BYTES,
@@ -30,8 +38,13 @@ import {
   buildBirthdayOfferSdp,
   chunkP2pFrame,
   encodeP2pBinary,
+  encodeP2pBinaryChunk,
+  encodeP2pBinaryMaybeCompressed,
+  encodeP2pCompressedBinary,
+  encodeP2pCompressedJson,
   encodeP2pFrame,
   encodeP2pJson,
+  encodeP2pJsonMaybeCompressed,
   extractCandidateIp,
   extractCandidateRaddr,
   getIpFamily,
@@ -43,6 +56,7 @@ import {
   isValidP2pSessionId,
   isValidP2pToken,
   parseIceServers,
+  resolveP2pFrameSync,
   sanitizeHostP2pStatus,
   sanitizeIceServers,
   sanitizeP2pCandidateType,
@@ -61,6 +75,8 @@ import {
 test('WebRTC P2P capability, constants, and curated companion STUN defaults', () => {
   assert.equal(PROTOCOL_VERSION, 1);
   assert.equal(CAPABILITY.p2pWebrtc, 'p2p_webrtc');
+  assert.equal(CAPABILITY.p2pCompress, 'p2p_compress');
+  assert.equal(CAPABILITY.p2pBinaryChunks, 'p2p_binary_chunks');
   assert.equal('p2pWebtransport' in CAPABILITY, false);
 
   assert.equal(P2P_DC_LABEL, 'herdr-p2p');
@@ -68,6 +84,12 @@ test('WebRTC P2P capability, constants, and curated companion STUN defaults', ()
   assert.equal(P2P_DC_BUFFERED_LOW_BYTES, 65_536);
   assert.equal(P2P_DC_BUFFERED_HIGH_BYTES, 524_288);
   assert.equal(P2P_FRAME_HEADER_BYTES, 5);
+  assert.equal(P2P_COMPRESS_THRESHOLD_BYTES, 1_024);
+  assert.equal(P2P_FRAME_KIND_BINARY, 0x00);
+  assert.equal(P2P_FRAME_KIND_JSON, 0x01);
+  assert.equal(P2P_FRAME_KIND_BINARY_DEFLATE, 0x02);
+  assert.equal(P2P_FRAME_KIND_JSON_DEFLATE, 0x03);
+  assert.equal(P2P_FRAME_KIND_BINARY_CHUNK, 0x04);
 
   assert.deepEqual(DEFAULT_COMPANION_STUN_SERVERS, [
     'stun:stun.biliapi.net:3478',
@@ -522,6 +544,196 @@ test('5-byte DataChannel framing round-trips chunked 16 KiB binary/JSON and cont
   const recovered = decoder.push(encodeP2pJson({ ok: true }));
   assert.equal(recovered.length, 1);
   assert.deepEqual(JSON.parse(recovered[0].text), { ok: true });
+});
+
+test('0x02/0x03 compressed framing respects threshold, skips incompressible payloads, and stops zip bombs', () => {
+  const deflate = (raw) => zlib.deflateRawSync(raw, { level: 3 });
+  const inflate = (compressed, maxBytes) =>
+    zlib.inflateRawSync(compressed, { maxOutputLength: maxBytes });
+
+  // 1. Payloads smaller than P2P_COMPRESS_THRESHOLD_BYTES stay raw without invoking compressor.
+  let compressCalls = 0;
+  const countedDeflate = (raw) => {
+    compressCalls += 1;
+    return deflate(raw);
+  };
+  const smallBin = new Uint8Array(P2P_COMPRESS_THRESHOLD_BYTES - 1).fill(0x41);
+  const smallBinFrame = encodeP2pBinaryMaybeCompressed(smallBin, countedDeflate);
+  assert.equal(smallBinFrame[0], P2P_FRAME_KIND_BINARY);
+  assert.equal(compressCalls, 0);
+
+  const smallJsonFrame = encodeP2pJsonMaybeCompressed({ type: 'ping' }, countedDeflate);
+  assert.equal(smallJsonFrame[0], P2P_FRAME_KIND_JSON);
+  assert.equal(compressCalls, 0);
+
+  // 2. Compressible full-screen ANSI redraw and large JSON shrink to 0x02/0x03.
+  const ansiRedraw = new TextEncoder().encode(
+    '\x1b[38;5;208m│ ratatui cell │\x1b[0m\r\n'.repeat(400),
+  );
+  const compBinFrame = encodeP2pBinaryMaybeCompressed(ansiRedraw, deflate);
+  assert.equal(compBinFrame[0], P2P_FRAME_KIND_BINARY_DEFLATE);
+  assert.ok(compBinFrame.byteLength * 5 < ansiRedraw.byteLength, 'expected >= 5x ANSI compression');
+
+  const bigListing = {
+    type: 'fs_list_response',
+    requestId: 'req-1',
+    cwd: '/workspace/project',
+    entries: Array.from({ length: 120 }, (_, i) => ({
+      name: `module-${String(i).padStart(3, '0')}.ts`,
+      kind: 'file',
+      size: 4096,
+      mtimeMs: 1_700_000_000_000,
+    })),
+  };
+  const compJsonFrame = encodeP2pJsonMaybeCompressed(bigListing, deflate);
+  assert.equal(compJsonFrame[0], P2P_FRAME_KIND_JSON_DEFLATE);
+
+  // 3. Incompressible high-entropy payload (>= 1024B) falls back to raw 0x00/0x01.
+  const randomPayload = crypto.randomBytes(4_096);
+  const rawFallbackFrame = encodeP2pBinaryMaybeCompressed(randomPayload, deflate);
+  assert.equal(rawFallbackFrame[0], P2P_FRAME_KIND_BINARY);
+
+  // 4. Round-trip interleaved compressed and uncompressed frames across tiny chunks.
+  const decoder = new P2pFrameDecoder();
+  const wire = Buffer.concat([smallBinFrame, compBinFrame, compJsonFrame, rawFallbackFrame]);
+  const decoded = [];
+  for (let i = 0; i < wire.length; i += 7) {
+    decoded.push(...decoder.push(wire.subarray(i, i + 7)));
+  }
+  assert.equal(decoded.length, 4);
+  assert.equal(decoded[0].kind, 'binary');
+  assert.equal(decoded[1].kind, 'binary_deflate');
+  assert.equal(decoded[2].kind, 'json_deflate');
+  assert.equal(decoded[3].kind, 'binary');
+
+  const resolved1 = resolveP2pFrameSync(decoded[1], inflate);
+  assert.equal(resolved1.kind, 'binary');
+  assert.deepEqual(Buffer.from(resolved1.data), Buffer.from(ansiRedraw));
+
+  const resolved2 = resolveP2pFrameSync(decoded[2], inflate);
+  assert.equal(resolved2.kind, 'json');
+  assert.deepEqual(JSON.parse(resolved2.text), bigListing);
+
+  // 5. Enforce P2P_MAX_MESSAGE_BYTES on BOTH compressed wire length and decompressed output length.
+  assert.throws(
+    () => encodeP2pBinaryMaybeCompressed(new Uint8Array(P2P_MAX_MESSAGE_BYTES + 1), deflate),
+    RangeError,
+  );
+  assert.throws(
+    () => encodeP2pCompressedBinary(new Uint8Array(P2P_MAX_MESSAGE_BYTES + 1)),
+    RangeError,
+  );
+  assert.throws(
+    () => encodeP2pCompressedJson(new Uint8Array(P2P_MAX_MESSAGE_BYTES + 1)),
+    RangeError,
+  );
+
+  // Wire header exceeding P2P_MAX_MESSAGE_BYTES for 0x02/0x03 rejected before buffering payload.
+  for (const kind of [P2P_FRAME_KIND_BINARY_DEFLATE, P2P_FRAME_KIND_JSON_DEFLATE]) {
+    const oversizedHeader = new Uint8Array(P2P_FRAME_HEADER_BYTES);
+    oversizedHeader[0] = kind;
+    new DataView(oversizedHeader.buffer).setUint32(1, P2P_MAX_MESSAGE_BYTES + 1, false);
+    assert.throws(() => decoder.push(oversizedHeader), RangeError);
+  }
+
+  // Real deflate-raw zip bomb (~20 KB wire -> 20 MiB output > 8 MiB limit) rejected cleanly.
+  const bombCompressed = zlib.deflateRawSync(Buffer.alloc(20 * 1024 * 1024, 0x41), { level: 9 });
+  assert.ok(bombCompressed.byteLength < 64 * 1024);
+  const bombBinFrames = decoder.push(encodeP2pCompressedBinary(bombCompressed));
+  assert.equal(bombBinFrames.length, 1);
+  assert.throws(() => resolveP2pFrameSync(bombBinFrames[0], inflate));
+
+  const bombJsonFrames = decoder.push(encodeP2pCompressedJson(bombCompressed));
+  assert.equal(bombJsonFrames.length, 1);
+  assert.throws(() => resolveP2pFrameSync(bombJsonFrames[0], inflate));
+
+  // Defense-in-depth cap in resolveP2pFrameSync even if a custom decompressor ignores maxBytes.
+  assert.throws(
+    () => resolveP2pFrameSync(bombBinFrames[0], () => new Uint8Array(P2P_MAX_MESSAGE_BYTES + 1)),
+    RangeError,
+  );
+});
+
+test('0x04 binary file/paste chunk frame round-trips without Base64 overhead and validates bounds', () => {
+  const decoder = new P2pFrameDecoder();
+  const payload = crypto.randomBytes(256 * 1024);
+  const meta = { type: 'fs_download_chunk', requestId: 'dl_req_1', index: 3, extra: true };
+  const frame = encodeP2pBinaryChunk(meta, payload);
+
+  const metaBytesLen = Buffer.byteLength(JSON.stringify(meta), 'utf8');
+  assert.equal(frame[0], P2P_FRAME_KIND_BINARY_CHUNK);
+  assert.equal(frame.byteLength, P2P_FRAME_HEADER_BYTES + 2 + metaBytesLen + payload.byteLength);
+
+  // Empty 0-byte slice (empty file download) also encodes and decodes cleanly.
+  const emptyFrame = encodeP2pBinaryChunk(
+    { type: 'paste_file_chunk', requestId: 'up_0', index: 0 },
+    new Uint8Array(0),
+  );
+
+  // Split right inside the 5-byte header and inside the 2-byte metaLen header.
+  const wire = Buffer.concat([frame, emptyFrame]);
+  const decoded = [];
+  for (let offset = 0; offset < wire.length; ) {
+    const step = offset < 16 ? 1 : P2P_DC_CHUNK_BYTES;
+    decoded.push(...decoder.push(wire.subarray(offset, offset + step)));
+    offset += step;
+  }
+  assert.equal(decoded.length, 2);
+  assert.equal(decoded[0].kind, 'binary_chunk');
+  assert.deepEqual(decoded[0].meta, meta);
+  assert.deepEqual(Buffer.from(decoded[0].data), payload);
+  assert.equal(decoded[1].kind, 'binary_chunk');
+  assert.deepEqual(decoded[1].meta, { type: 'paste_file_chunk', requestId: 'up_0', index: 0 });
+  assert.equal(decoded[1].data.byteLength, 0);
+
+  // Invalid encode metadata rejected.
+  assert.throws(
+    () => encodeP2pBinaryChunk({ type: '', requestId: 'r', index: 0 }, payload),
+    TypeError,
+  );
+  assert.throws(
+    () => encodeP2pBinaryChunk({ type: 'fs_download_chunk', requestId: 'r', index: -1 }, payload),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      encodeP2pBinaryChunk(
+        {
+          type: 'fs_download_chunk',
+          requestId: 'r',
+          index: 0,
+          pad: 'x'.repeat(P2P_BINARY_CHUNK_MAX_META_BYTES),
+        },
+        new Uint8Array(1),
+      ),
+    RangeError,
+  );
+
+  // Malformed 0x04 frames (truncated, zero metaLen, metaLen > body, bad JSON, missing fields)
+  // throw and reset decoder so subsequent frames still decode.
+  const malformedBodies = [
+    new Uint8Array([0x01]), // < 2 bytes
+    new Uint8Array([0x00, 0x00]), // metaLen === 0
+    new Uint8Array([0x00, 0x10, 0x7b, 0x7d]), // metaLen > body
+    new Uint8Array([0x00, 0x03, 0x62, 0x61, 0x64]), // invalid JSON
+    (() => {
+      const badMeta = new TextEncoder().encode(JSON.stringify({ type: 'fs_download_chunk' }));
+      const buf = new Uint8Array(2 + badMeta.byteLength);
+      new DataView(buf.buffer).setUint16(0, badMeta.byteLength, false);
+      buf.set(badMeta, 2);
+      return buf;
+    })(),
+  ];
+  for (const body of malformedBodies) {
+    const pkt = new Uint8Array(P2P_FRAME_HEADER_BYTES + body.byteLength);
+    pkt[0] = P2P_FRAME_KIND_BINARY_CHUNK;
+    new DataView(pkt.buffer).setUint32(1, body.byteLength, false);
+    pkt.set(body, P2P_FRAME_HEADER_BYTES);
+    assert.throws(() => decoder.push(pkt));
+    const ok = decoder.push(encodeP2pJson({ recovered: true }));
+    assert.equal(ok.length, 1);
+    assert.deepEqual(JSON.parse(ok[0].text), { recovered: true });
+  }
 });
 
 test('birthday punch signaling payloads validate strictly and build valid SDP', () => {

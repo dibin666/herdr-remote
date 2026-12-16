@@ -14,6 +14,7 @@ import {
   type ServerJsonMessage,
   type ServerReadyMessage,
 } from '@protocol/messages';
+import type { P2pBinaryChunkMeta } from '@protocol/p2p';
 import { P2pTransport } from './p2pTransport';
 import { RelaySocket } from './relaySocket';
 import { getWebRtcUnavailableReason } from './webrtcDial';
@@ -262,6 +263,17 @@ export class HerdrClientAdapter extends RelaySocket {
     }
   }
 
+  protected override handleBinaryChunk(meta: P2pBinaryChunkMeta, data: Uint8Array): void {
+    if (meta.type === 'fs_download_chunk') {
+      this.emit('fsDownloadChunk', {
+        type: 'fs_download_chunk',
+        requestId: meta.requestId,
+        index: meta.index,
+        data,
+      });
+    }
+  }
+
   private applySessionP2p(msg: {
     p2p?: ServerReadyMessage['p2p'];
     relayMode?: 'local' | 'remote';
@@ -355,6 +367,11 @@ export class HerdrClientAdapter extends RelaySocket {
   /** One slice of an upload, answering the workstation's pull. */
   public sendPasteFileChunk(requestId: string, index: number, dataBase64: string): void {
     this.sendJson({ type: 'paste_file_chunk', requestId, index, dataBase64 });
+  }
+
+  /** Send one upload slice as a raw 0x04 binary frame when direct P2P supports it. */
+  public sendPasteFileChunkBinary(requestId: string, index: number, data: Uint8Array): boolean {
+    return this.sendBinaryChunk({ type: 'paste_file_chunk', requestId, index }, data);
   }
 
   /** One slice of an announced terminal font file, by the file's hash. */

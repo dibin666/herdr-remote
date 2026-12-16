@@ -4,6 +4,7 @@
 
 import {
   type ClientJsonMessage,
+  type P2pBinaryChunkMeta,
   PASTE_FILE_MIME,
   type PaneActionKind,
   type RelayFsRequestMessage,
@@ -66,6 +67,12 @@ export class P2pClientDispatcher {
 
   clear(): void {
     this.rates.clear();
+  }
+
+  /** Route a raw 0x04 binary chunk frame directly without Base64 round-trip. */
+  dispatchBinaryChunk(streamId: string, meta: P2pBinaryChunkMeta, data: Buffer): void {
+    if (meta.type !== 'paste_file_chunk') return;
+    this.targets.pasteUploads.chunkBytes(streamId, meta.requestId, meta.index, data);
   }
 
   private rateFor(streamId: string): RateState {

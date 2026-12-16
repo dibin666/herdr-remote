@@ -5,24 +5,31 @@
 import type { ClientJsonMessage, ServerJsonMessage } from '@protocol/messages';
 import {
   type ClientP2pReportMessage,
-  type DecodedP2pFrame,
   P2P_BIRTHDAY_ICE_TIMEOUT_MS,
   P2P_ICE_TIMEOUT_MS,
+  type P2pBinaryChunkMeta,
   type P2pBootstrapConfig,
   type P2pFallbackReason,
   type P2pNatType,
   type P2pSignalPayload,
   type P2pStrategy,
   type P2pTransportDetails,
+  type ResolvedP2pFrame,
   type ServerP2pStateMessage,
   type TransportMode,
-  encodeP2pBinary,
-  encodeP2pJson,
   isP2pFatalFallbackReason,
   sanitizeIceServers,
   sanitizeP2pSignal,
   sanitizeP2pStatePayload,
 } from '@protocol/p2p';
+import {
+  P2pFrameCodec,
+  encodeP2pCutoverAckFrame,
+  encodeP2pHelloFrame,
+  localP2pCapabilities,
+  negotiateP2pCapabilities,
+  parseDirectJsonText,
+} from './p2pCodec';
 import { P2pRetryController } from './p2pRetry';
 import { BirthdayPeerSession } from './webrtcBirthday';
 import {
@@ -41,6 +48,7 @@ export interface P2pTransportCallbacks {
   sendRelayReport(report: Omit<ClientP2pReportMessage, 'type'>): void;
   onBeforeCutover(): void;
   onBinaryData(data: Uint8Array): void;
+  onBinaryChunk?(meta: P2pBinaryChunkMeta, data: Uint8Array): void;
   onServerJson(msg: ServerJsonMessage): void;
   onStateChange(mode: TransportMode, details: P2pTransportDetails): void;
 }
@@ -56,47 +64,35 @@ export class P2pTransport {
   private peer: WebRtcPeerSession | BirthdayPeerSession | null = null;
   private pendingSignalsBeforeStart: P2pSignalPayload[] = [];
   private channelAuthenticated = false;
+  private localCapabilities: string[] = [];
   private startDelayTimer: ReturnType<typeof setTimeout> | null = null;
   private iceTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private attemptInFlight = false;
   private readonly retry: P2pRetryController;
+  private readonly codec: P2pFrameCodec;
 
   constructor(private readonly callbacks: P2pTransportCallbacks) {
     this.retry = new P2pRetryController({
       canAttempt: () => this.canRetry() && !this.attemptInFlight,
       onTriggerRetry: () => this.callbacks.sendRelayRetry(this.details.fallbackReason),
     });
+    this.codec = new P2pFrameCodec({
+      sendRawFrame: (encoded) => Boolean(this.peer?.sendFrame(encoded)),
+      onOutboundError: () => this.mode === 'direct' && this.failAttempt('disconnected'),
+      onResolvedFrame: (resolved) => this.handleDirectFrame(resolved),
+      onInboundError: () => this.peer && this.failAttempt('disconnected'),
+    });
   }
 
-  public static isBrowserSupported(): boolean {
-    return getRtcPeerConnectionCtor() !== null;
-  }
-
-  public getMode(): TransportMode {
-    return this.mode;
-  }
-
-  public getDetails(): P2pTransportDetails {
-    return { ...this.details };
-  }
-
-  public isDirect(): boolean {
-    return this.mode === 'direct' && this.peer !== null && this.peer.isChannelOpen();
-  }
-
-  /** Whether manual or network-change retry is meaningful for this session. */
-  public canRetry(): boolean {
-    return this.supported && this.mode === 'relay' && P2pTransport.isBrowserSupported();
-  }
-
-  /** Whether automatic periodic/focus retry should run (halted on fatal errors). */
-  public canAutoRetry(): boolean {
-    return this.retry.canAutoRetry();
-  }
-
-  public getBufferedAmount(): number {
-    return this.peer ? this.peer.getBufferedAmount() : 0;
-  }
+  public static isBrowserSupported = (): boolean => getRtcPeerConnectionCtor() !== null;
+  public getMode = (): TransportMode => this.mode;
+  public getDetails = (): P2pTransportDetails => ({ ...this.details });
+  public isDirect = (): boolean => this.mode === 'direct' && Boolean(this.peer?.isChannelOpen());
+  public canRetry = (): boolean =>
+    this.supported && this.mode === 'relay' && P2pTransport.isBrowserSupported();
+  public canAutoRetry = (): boolean => this.retry.canAutoRetry();
+  public getBufferedAmount = (): number =>
+    (this.peer?.getBufferedAmount() ?? 0) + this.codec.getPendingOutboundBytes();
 
   /** Set passive non-direct mode (local relay, or remote relay without direct support). */
   public setStaticMode(mode: 'local' | 'relay', reason?: P2pFallbackReason): void {
@@ -193,12 +189,7 @@ export class P2pTransport {
     if (attemptId && this.activeAttemptId && attemptId !== this.activeAttemptId) return;
     this.callbacks.onBeforeCutover();
     const ackAttemptId = this.activeAttemptId ?? attemptId;
-    const ack = encodeP2pJson({
-      type: 'p2p_cutover_ack',
-      sessionId,
-      ...(ackAttemptId ? { attemptId: ackAttemptId } : {}),
-    });
-    if (!this.peer.sendFrame(ack)) {
+    if (!this.peer.sendFrame(encodeP2pCutoverAckFrame(sessionId, ackAttemptId))) {
       this.failAttempt('cutover_failed');
       return;
     }
@@ -210,15 +201,22 @@ export class P2pTransport {
   }
 
   public sendBinary(data: Uint8Array): boolean {
-    if (!this.isDirect() || !this.peer) return false;
-    if (this.peer.sendFrame(encodeP2pBinary(data))) return true;
+    if (!this.isDirect()) return false;
+    if (this.codec.sendBinary(data)) return true;
     this.failAttempt('disconnected');
     return false;
   }
 
   public sendJson(msg: ClientJsonMessage): boolean {
-    if (!this.isDirect() || !this.peer) return false;
-    if (this.peer.sendFrame(encodeP2pJson(msg))) return true;
+    if (!this.isDirect()) return false;
+    if (this.codec.sendJson(msg)) return true;
+    this.failAttempt('disconnected');
+    return false;
+  }
+
+  public sendBinaryChunk(meta: P2pBinaryChunkMeta, data: Uint8Array): boolean {
+    if (!this.isDirect() || !this.codec.isBinaryChunksEnabled()) return false;
+    if (this.codec.sendBinaryChunk(meta, data)) return true;
     this.failAttempt('disconnected');
     return false;
   }
@@ -347,17 +345,12 @@ export class P2pTransport {
         onProgress: () => isActive() && this.mode !== 'direct' && armIceTimeout(8_000),
         onChannelOpen: () => {
           if (!isActive()) return;
-          const ok = peer.sendFrame(
-            encodeP2pJson({
-              type: 'p2p_hello',
-              sessionId: bootstrap.sessionId,
-              attemptId: bootstrap.attemptId,
-              token: bootstrap.token,
-            }),
-          );
-          if (!ok) this.failAttempt('disconnected');
+          this.localCapabilities = localP2pCapabilities();
+          if (!peer.sendFrame(encodeP2pHelloFrame(bootstrap, this.localCapabilities))) {
+            this.failAttempt('disconnected');
+          }
         },
-        onFrame: (frame) => isActive() && this.handleDirectFrame(frame, bootstrap),
+        onFrame: (frame) => isActive() && this.codec.handleInbound(frame),
         onFailure: (reason) => this.peer === peer && this.failAttempt(reason),
       },
     );
@@ -370,28 +363,30 @@ export class P2pTransport {
     }
   }
 
-  private handleDirectFrame(frame: DecodedP2pFrame, bootstrap: P2pBootstrapConfig): void {
+  private handleDirectFrame(frame: ResolvedP2pFrame): void {
     if (frame.kind === 'binary') {
       this.callbacks.onBinaryData(frame.data);
       return;
     }
-    let msg: ServerJsonMessage | { type: 'p2p_ready'; sessionId?: string; attemptId?: string };
-    try {
-      msg = JSON.parse(frame.text);
-    } catch {
+    if (frame.kind === 'binary_chunk') {
+      this.callbacks.onBinaryChunk?.(frame.meta, frame.data);
       return;
     }
-    if (!msg || typeof msg !== 'object') return;
-    if (msg.type === 'p2p_ready') {
+    const parsed = parseDirectJsonText(frame.text);
+    if (!parsed) return;
+    if (parsed.kind === 'ready') {
       if (
-        msg.sessionId === bootstrap.sessionId &&
-        (!msg.attemptId || msg.attemptId === bootstrap.attemptId)
+        parsed.sessionId === this.activeSessionId &&
+        (!parsed.attemptId || parsed.attemptId === this.activeAttemptId)
       ) {
         this.channelAuthenticated = true;
+        this.codec.setCapabilities(
+          negotiateP2pCapabilities(this.localCapabilities, parsed.capabilities),
+        );
       }
       return;
     }
-    this.callbacks.onServerJson(msg as ServerJsonMessage);
+    this.callbacks.onServerJson(parsed.message);
   }
 
   private activateDirect(sessionId: string, attemptId?: string): void {
@@ -469,10 +464,12 @@ export class P2pTransport {
 
   private resetActiveAttempt(): void {
     this.clearAttemptTimers();
+    this.codec.reset();
     this.peer?.close();
     this.peer = null;
     this.activeSessionId = this.activeAttemptId = null;
     this.pendingSignalsBeforeStart = [];
+    this.localCapabilities = [];
     this.attemptInFlight = this.channelAuthenticated = false;
   }
 

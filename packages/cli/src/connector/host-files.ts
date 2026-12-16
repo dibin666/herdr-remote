@@ -18,6 +18,7 @@ import {
   FS_DOWNLOAD_CHUNK_BYTES,
   FS_DOWNLOAD_MAX_BYTES,
   FS_PREVIEW_MAX_BYTES,
+  type P2pBinaryChunkMeta,
   isFsEntryName,
   type RelayFsRequestMessage,
   sanitizePasteFileName,
@@ -59,6 +60,8 @@ export interface HostFilesOptions {
   fallbackCwd: string;
   downloadsDir?: string;
   requestHerdr?: typeof requestHerdr;
+  /** Optional direct 0x04 binary chunk sender; returns true when sent without Base64. */
+  sendBinaryChunk?: (streamId: string, meta: P2pBinaryChunkMeta, data: Uint8Array) => boolean;
 }
 
 export class HostFiles {
@@ -67,6 +70,7 @@ export class HostFiles {
   private readonly downloadsDir: string;
   private readonly request: typeof requestHerdr;
   private readonly send: (payload: unknown) => void;
+  private readonly sendBinaryChunk?: HostFilesOptions['sendBinaryChunk'];
 
   private readonly listings = new Map<string, Listing>();
   private readonly transfers = new Map<string, Transfer>();
@@ -78,6 +82,7 @@ export class HostFiles {
     this.fallbackCwd = options.fallbackCwd;
     this.request = options.requestHerdr || requestHerdr;
     this.send = send;
+    this.sendBinaryChunk = options.sendBinaryChunk;
     this.downloadsDir = options.downloadsDir || path.join(stateDir(), 'downloads');
     // Zips of abandoned downloads from a previous run have no owner left.
     try {
@@ -396,13 +401,10 @@ export class HostFiles {
       const length = Math.min(FS_DOWNLOAD_CHUNK_BYTES, transfer.size - offset);
       const buffer = Buffer.alloc(length);
       fs.readSync(transfer.fd, buffer, 0, length, offset);
-      this.send({
-        type: 'fs_download_chunk',
-        clientId: streamId,
-        requestId,
-        index: slice,
-        dataBase64: buffer.toString('base64'),
-      });
+      const meta = { type: 'fs_download_chunk', requestId, index: slice };
+      if (!streamId || !this.sendBinaryChunk?.(streamId, meta, buffer)) {
+        this.send({ ...meta, clientId: streamId, dataBase64: buffer.toString('base64') });
+      }
     } catch (error) {
       this.fail(streamId, requestId, 'fs_download_failed', (error as Error).message);
     }

@@ -230,7 +230,9 @@ export function useUploadTransport({
       }
       // The read may have outlived the upload: a timeout or disconnect wins.
       if (streamUploadRef.current !== up || activeUploadTaskIdRef.current !== up.taskId) return;
-      adapter.sendPasteFileChunk(requestId, index, encodeBase64(bytes));
+      if (!adapter.sendPasteFileChunkBinary(requestId, index, bytes)) {
+        adapter.sendPasteFileChunk(requestId, index, encodeBase64(bytes));
+      }
       up.sent += 1;
       const sentAll = up.sent >= up.totalChunks;
       const ratio = sentAll ? 0.92 : Math.min(0.85, 0.3 + (up.sent / up.totalChunks) * 0.55);

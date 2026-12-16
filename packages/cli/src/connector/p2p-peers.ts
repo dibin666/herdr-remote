@@ -7,19 +7,22 @@ import {
   type DecodedP2pFrame,
   type HostP2pSessionParams,
   type HostReadyP2pConfig,
+  type P2pBinaryChunkMeta,
   type P2pFallbackReason,
   type RelayP2pPrepareMessage,
   type RelayP2pProbeResultMessage,
   type RelayP2pSignalMessage,
   type RelayP2pStateMessage,
-  encodeP2pBinary,
-  encodeP2pJson,
-  isValidP2pAttemptId,
-  isValidP2pSessionId,
-  isValidP2pToken,
   sanitizeP2pSignal,
 } from 'herdr-remote-relay/protocol';
 import { BirthdayHostSession, type BirthdayHostSessionOptions } from './p2p-birthday.js';
+import {
+  completeHostP2pHello,
+  dispatchHostP2pFrame,
+  sendHostDirectBinary,
+  sendHostDirectBinaryChunk,
+  sendHostDirectJson,
+} from './p2p-codec.js';
 import { DirectEndpointHost, type DirectEndpointHostOptions } from './p2p-endpoint-host.js';
 import {
   P2P_DIRECT_HOST_TYPES,
@@ -27,10 +30,11 @@ import {
   type WeriftModule,
   buildHostP2pDirectReport,
   buildHostP2pFallbackReport,
-  consumeP2pHelloAuth,
   createP2pAttemptState,
+  disposeP2pAttempt,
   isHostP2pEnabled,
   isMatchingCutoverAck,
+  isValidHostP2pParams,
   loadWeriftModule,
   packRelayOutput,
   toBrowserJsonPayload,
@@ -66,6 +70,7 @@ export interface P2pPeersLink {
   sendRelayFrame(frame: Buffer): void;
   onClientBinary(streamId: string, bytes: Buffer): void;
   onClientJson(streamId: string, rawText: string): void;
+  onClientBinaryChunk?(streamId: string, meta: P2pBinaryChunkMeta, data: Buffer): void;
 }
 
 export interface P2pPeersOptions {
@@ -202,7 +207,13 @@ export class P2pPeers {
       peer.heldBytes += payload.length;
       return;
     }
-    if (!this.sendDirectFrame(peer, encodeP2pBinary(payload))) {
+    if (
+      !sendHostDirectBinary(
+        peer.activeAttempt?.session,
+        payload,
+        Boolean(peer.activeAttempt?.compressEnabled),
+      )
+    ) {
       this.fallbackToRelay(peer, true, 'disconnected');
       this.link.sendRelayFrame(packRelayOutput(streamId, payload, streamIndex));
     }
@@ -217,17 +228,29 @@ export class P2pPeers {
       if (peer?.state === 'direct') {
         const browserPayload = toBrowserJsonPayload(record);
         if (!browserPayload) return;
-        if (this.sendDirectFrame(peer, encodeP2pJson(browserPayload))) return;
+        const attempt = peer.activeAttempt;
+        if (sendHostDirectJson(attempt?.session, browserPayload, Boolean(attempt?.compressEnabled)))
+          return;
         this.fallbackToRelay(peer, true, 'disconnected');
       }
     }
     this.link.sendRelayJson(payload);
   }
 
+  sendBinaryChunk(streamId: string, meta: P2pBinaryChunkMeta, data: Uint8Array): boolean {
+    const peer = this.peers.get(streamId);
+    const attempt = peer?.activeAttempt;
+    if (peer?.state !== 'direct' || !attempt?.binaryChunksEnabled) return false;
+    if (sendHostDirectBinaryChunk(attempt.session, meta, data)) return true;
+    this.fallbackToRelay(peer, true, 'disconnected');
+    return false;
+  }
+
   sendDirectJson(streamId: string, payload: unknown): void {
     const peer = this.peers.get(streamId);
-    if (!peer?.activeAttempt?.session) return;
-    if (!this.sendDirectFrame(peer, encodeP2pJson(payload))) {
+    const attempt = peer?.activeAttempt;
+    if (!peer || !attempt?.session) return;
+    if (!sendHostDirectJson(attempt.session, payload, attempt.compressEnabled)) {
       this.fallbackToRelay(peer, true, 'disconnected');
     }
   }
@@ -248,17 +271,10 @@ export class P2pPeers {
   }
 
   private startAttempt(peer: StreamPeer, params: HostP2pSessionParams): void {
-    const { sessionId, attemptId, token, strategy } = params;
-    if (
-      !isValidP2pSessionId(sessionId) ||
-      !isValidP2pAttemptId(attemptId) ||
-      !isValidP2pToken(token)
-    ) {
-      return;
-    }
+    if (!isValidHostP2pParams(params)) return;
     if (peer.state !== 'relay') this.fallbackToRelay(peer, true);
     else this.closeAttempt(peer);
-    if (strategy === 'skip_hopeless') {
+    if (params.strategy === 'skip_hopeless') {
       this.emitFallbackReport(peer.streamId, params, 'dual_random_symmetric');
       return;
     }
@@ -344,33 +360,27 @@ export class P2pPeers {
   ): void {
     if (!this.isLive(peer, attempt)) return;
     if (!attempt.authenticated) {
-      if (frame.kind !== 'json' || !consumeP2pHelloAuth(attempt, frame.text)) {
-        this.fallbackToRelay(peer, true, 'ice_failed');
+      const outcome = completeHostP2pHello(attempt, frame);
+      if (outcome !== 'ok') {
+        this.fallbackToRelay(peer, true, outcome);
         return;
       }
-      if (attempt.authTimer) clearTimeout(attempt.authTimer);
-      attempt.authTimer = null;
-      attempt.authenticated = true;
       this.log(`direct WebRTC authenticated for ${peer.streamId} (${attempt.attemptId})`);
-      const { sessionId, attemptId } = attempt;
-      if (!attempt.session?.sendFrame(encodeP2pJson({ type: 'p2p_ready', sessionId, attemptId }))) {
-        this.fallbackToRelay(peer, true, 'cutover_failed');
-        return;
-      }
       this.beginCutover(peer, attempt);
       return;
     }
-    if (frame.kind === 'binary') {
-      if (frame.data.byteLength <= this.maxPayloadBytes) {
-        this.link.onClientBinary(peer.streamId, Buffer.from(frame.data));
-      }
-      return;
-    }
-    if (isMatchingCutoverAck(attempt, frame.text)) {
-      if (peer.state === 'cutover') this.activateDirect(peer, attempt);
-      return;
-    }
-    this.link.onClientJson(peer.streamId, frame.text);
+    dispatchHostP2pFrame(frame, {
+      maxPayloadBytes: this.maxPayloadBytes,
+      isMatchingCutoverAck: (text) => isMatchingCutoverAck(attempt, text),
+      onCutoverAck: () => peer.state === 'cutover' && this.activateDirect(peer, attempt),
+      onBinary: (bytes) => this.link.onClientBinary(peer.streamId, bytes),
+      onBinaryChunk: (meta, data) => this.link.onClientBinaryChunk?.(peer.streamId, meta, data),
+      onJson: (text) => this.link.onClientJson(peer.streamId, text),
+      onDecodeError: (error) => {
+        this.log(`failed to decode P2P frame on ${peer.streamId}: ${error.message}`);
+        this.fallbackToRelay(peer, true, 'disconnected');
+      },
+    });
   }
 
   private beginCutover(peer: StreamPeer, attempt: ActiveAttempt): void {
@@ -400,7 +410,9 @@ export class P2pPeers {
     const buffered = peer.heldOutput.splice(0);
     peer.heldBytes = 0;
     for (let i = 0; i < buffered.length; i += 1) {
-      if (this.sendDirectFrame(peer, encodeP2pBinary(buffered[i].payload))) continue;
+      if (sendHostDirectBinary(attempt.session, buffered[i].payload, attempt.compressEnabled)) {
+        continue;
+      }
       this.fallbackToRelay(peer, true, 'disconnected');
       for (let j = i; j < buffered.length; j += 1) {
         this.link.sendRelayFrame(
@@ -465,25 +477,11 @@ export class P2pPeers {
     );
   }
 
-  private sendDirectFrame(peer: StreamPeer, encodedFrame: Uint8Array): boolean {
-    try {
-      return Boolean(peer.activeAttempt?.session?.sendFrame(encodedFrame));
-    } catch {
-      return false;
-    }
-  }
-
   private closeAttempt(peer: StreamPeer): void {
     const attempt = peer.activeAttempt;
     if (!attempt) return;
     peer.activeAttempt = null;
-    attempt.cancelled = true;
-    attempt.token = '';
-    attempt.earlySignals = [];
-    if (attempt.authTimer) clearTimeout(attempt.authTimer);
-    attempt.authTimer = null;
-    attempt.session?.close();
-    attempt.session = null;
+    disposeP2pAttempt(attempt);
   }
 
   private clearCutoverTimer(peer: StreamPeer): void {

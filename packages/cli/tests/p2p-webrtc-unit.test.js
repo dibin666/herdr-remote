@@ -1,18 +1,38 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import dgram from 'node:dgram';
+import zlib from 'node:zlib';
 import { test } from 'vitest';
 import {
+  CAPABILITY,
+  P2P_COMPRESS_THRESHOLD_BYTES,
   P2P_DC_BUFFERED_HIGH_BYTES,
   P2P_DC_BUFFERED_LOW_BYTES,
   P2P_DC_CHUNK_BYTES,
+  P2P_FRAME_KIND_BINARY,
+  P2P_FRAME_KIND_BINARY_DEFLATE,
+  P2P_FRAME_KIND_JSON,
+  P2P_FRAME_KIND_JSON_DEFLATE,
+  P2P_MAX_MESSAGE_BYTES,
   P2pDataChannelBridge,
   P2pFrameDecoder,
   encodeP2pBinary,
+  encodeP2pCompressedBinary,
+  encodeP2pCompressedJson,
 } from 'herdr-remote-relay/protocol';
 import { AutoNatProbeManager } from '../src/connector/p2p-autonat.js';
+import {
+  decodeHostP2pFrame,
+  encodeHostP2pBinary,
+  encodeHostP2pJson,
+} from '../src/connector/p2p-codec.js';
 import { DirectEndpointHost } from '../src/connector/p2p-endpoint-host.js';
 import { mergeHostIceServers } from '../src/connector/p2p-ice-helpers.js';
-import { resolveDirectPortRange } from '../src/connector/p2p-loader.js';
+import {
+  consumeP2pHelloAuth,
+  createP2pAttemptState,
+  resolveDirectPortRange,
+} from '../src/connector/p2p-loader.js';
 import { P2pPeers } from '../src/connector/p2p-peers.js';
 import {
   P2pPinholeWarmer,
@@ -1295,4 +1315,91 @@ test('P2pPinholeWarmer transmits real RFC 8445 ICE STUN Binding Requests from a 
   assert.ok(Buffer.isBuffer(packet) && packet.length >= 20);
   assert.equal(packet.readUInt16BE(0), 0x0001);
   assert.equal(packet.readUInt32BE(4), 0x2112a442);
+});
+
+test('host P2P hello capability negotiation, level-3 deflate codec, and zip-bomb / corrupt guards', () => {
+  const makeAttempt = () =>
+    createP2pAttemptState(
+      {
+        sessionId: 'p2p_cap_sess_1',
+        attemptId: 'att_1',
+        token: 'tok_cap_0123456789abcdef',
+        iceServers: [],
+        strategy: 'standard',
+      },
+      30_000,
+    );
+
+  // Full capabilities + unknown entries ignored; legacy hello without capabilities negotiates none.
+  assert.deepEqual(
+    consumeP2pHelloAuth(
+      makeAttempt(),
+      JSON.stringify({
+        type: 'p2p_hello',
+        sessionId: 'p2p_cap_sess_1',
+        attemptId: 'att_1',
+        token: 'tok_cap_0123456789abcdef',
+        capabilities: [CAPABILITY.p2pCompress, CAPABILITY.p2pBinaryChunks, 'unknown_cap', 42],
+      }),
+    ),
+    {
+      compress: true,
+      binaryChunks: true,
+      capabilities: [CAPABILITY.p2pCompress, CAPABILITY.p2pBinaryChunks],
+    },
+  );
+  assert.deepEqual(
+    consumeP2pHelloAuth(
+      makeAttempt(),
+      JSON.stringify({
+        type: 'p2p_hello',
+        sessionId: 'p2p_cap_sess_1',
+        attemptId: 'att_1',
+        token: 'tok_cap_0123456789abcdef',
+      }),
+    ),
+    { compress: false, binaryChunks: false, capabilities: [] },
+  );
+
+  const decoder = new P2pFrameDecoder();
+  // Small (< 1024B) and incompressible payloads stay raw; large ANSI/JSON compress to 0x02/0x03.
+  assert.equal(
+    encodeHostP2pBinary(Buffer.alloc(P2P_COMPRESS_THRESHOLD_BYTES - 1, 0x61), true)[0],
+    P2P_FRAME_KIND_BINARY,
+  );
+  assert.equal(encodeHostP2pBinary(crypto.randomBytes(4_096), true)[0], P2P_FRAME_KIND_BINARY);
+  assert.equal(encodeHostP2pJson({ type: 'pong' }, true)[0], P2P_FRAME_KIND_JSON);
+
+  const ansi = Buffer.from('\x1b[32mstatus-line-cell-content\x1b[0m\r\n'.repeat(300));
+  assert.equal(encodeHostP2pBinary(ansi, false)[0], P2P_FRAME_KIND_BINARY);
+  const compBin = encodeHostP2pBinary(ansi, true);
+  assert.equal(compBin[0], P2P_FRAME_KIND_BINARY_DEFLATE);
+  assert.ok(compBin.byteLength * 5 < ansi.byteLength);
+  const decodedBin = decodeHostP2pFrame(decoder.push(compBin)[0]);
+  assert.equal(decodedBin.kind, 'binary');
+  assert.deepEqual(Buffer.from(decodedBin.data), ansi);
+
+  const bigJson = {
+    type: 'fs_list_response',
+    requestId: 'r1',
+    cwd: '/tmp',
+    entries: Array.from({ length: 80 }, (_, i) => ({ name: `f${i}.txt`, kind: 'file', size: i })),
+  };
+  const compJson = encodeHostP2pJson(bigJson, true);
+  assert.equal(compJson[0], P2P_FRAME_KIND_JSON_DEFLATE);
+  const decodedJson = decodeHostP2pFrame(decoder.push(compJson)[0]);
+  assert.equal(decodedJson.kind, 'json');
+  assert.deepEqual(JSON.parse(decodedJson.text), bigJson);
+
+  // Zip bomb (> P2P_MAX_MESSAGE_BYTES decompressed) and corrupt deflate frames throw cleanly.
+  const bomb = zlib.deflateRawSync(Buffer.alloc(P2P_MAX_MESSAGE_BYTES + 2 * 1024 * 1024, 0x42), {
+    level: 9,
+  });
+  assert.throws(() => decodeHostP2pFrame(decoder.push(encodeP2pCompressedBinary(bomb))[0]));
+  assert.throws(() => decodeHostP2pFrame(decoder.push(encodeP2pCompressedJson(bomb))[0]));
+  assert.throws(() =>
+    decodeHostP2pFrame(
+      decoder.push(encodeP2pCompressedBinary(new Uint8Array([0xff, 0xff, 0xff, 0x00, 0x01])))[0],
+    ),
+  );
 });

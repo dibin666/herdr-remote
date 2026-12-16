@@ -147,6 +147,7 @@ export class HostConnector {
         fallbackCwd: options.cwd || config.herdr.cwd,
         downloadsDir: options.downloadsDir,
         requestHerdr: options.requestHerdr,
+        sendBinaryChunk: (id, meta, data) => this.p2p.sendBinaryChunk(id, meta, data),
       },
       send,
     );
@@ -195,6 +196,8 @@ export class HostConnector {
         },
         onClientBinary: (streamId, bytes) => this.sessions.write({ streamId }, bytes),
         onClientJson: (streamId, rawText) => this.p2pDispatch.dispatch(streamId, rawText),
+        onClientBinaryChunk: (streamId, meta, data) =>
+          this.p2pDispatch.dispatchBinaryChunk(streamId, meta, data),
       },
       { maxPayloadBytes: config.relay?.maxPayloadBytes, ...options.p2p },
     );

@@ -6,6 +6,7 @@
 
 import crypto from 'node:crypto';
 import {
+  CAPABILITY,
   FRAME_TYPE_OUTPUT,
   type HostP2pSessionParams,
   type P2pFallbackReason,
@@ -14,6 +15,8 @@ import {
   type P2pStrategy,
   type P2pTransportDetails,
   isP2pFatalFallbackReason,
+  isValidP2pAttemptId,
+  isValidP2pSessionId,
   isValidP2pToken,
   packStreamFrame,
   packStreamFrameV2,
@@ -166,11 +169,41 @@ export interface P2pAttemptAuthState {
 export interface P2pAttemptState<TSession> extends P2pAttemptAuthState {
   strategy: P2pStrategy;
   authenticated: boolean;
+  compressEnabled: boolean;
+  binaryChunksEnabled: boolean;
   browserNatType?: P2pNatType;
   session: TSession | null;
   earlySignals: P2pSignalPayload[];
   authTimer: NodeJS.Timeout | null;
   cancelled: boolean;
+}
+
+export interface P2pHelloAuthResult {
+  compress: boolean;
+  binaryChunks: boolean;
+  capabilities: string[];
+}
+
+const MAX_P2P_HELLO_CAPABILITIES = 32;
+
+export function isValidHostP2pParams(params: HostP2pSessionParams): boolean {
+  return (
+    isValidP2pSessionId(params.sessionId) &&
+    isValidP2pAttemptId(params.attemptId) &&
+    isValidP2pToken(params.token)
+  );
+}
+
+export function disposeP2pAttempt<TSession extends { close(): void }>(
+  attempt: P2pAttemptState<TSession>,
+): void {
+  attempt.cancelled = true;
+  attempt.token = '';
+  attempt.earlySignals = [];
+  if (attempt.authTimer) clearTimeout(attempt.authTimer);
+  attempt.authTimer = null;
+  attempt.session?.close();
+  attempt.session = null;
 }
 
 export function createP2pAttemptState<TSession>(
@@ -184,6 +217,8 @@ export function createP2pAttemptState<TSession>(
     strategy: params.strategy,
     expiresAt: Date.now() + ttlMs,
     authenticated: false,
+    compressEnabled: false,
+    binaryChunksEnabled: false,
     session: null,
     earlySignals: [],
     authTimer: null,
@@ -192,7 +227,10 @@ export function createP2pAttemptState<TSession>(
 }
 
 /** Validate and consume a single-use `p2p_hello` authentication frame. */
-export function consumeP2pHelloAuth(attempt: P2pAttemptAuthState, rawText: string): boolean {
+export function consumeP2pHelloAuth(
+  attempt: P2pAttemptAuthState,
+  rawText: string,
+): P2pHelloAuthResult | null {
   const parsed = parseJsonObject(rawText);
   if (
     parsed?.type !== 'p2p_hello' ||
@@ -200,15 +238,26 @@ export function consumeP2pHelloAuth(attempt: P2pAttemptAuthState, rawText: strin
     (parsed.attemptId !== undefined && parsed.attemptId !== attempt.attemptId) ||
     !isValidP2pToken(parsed.token)
   ) {
-    return false;
+    return null;
   }
   const expected = attempt.token;
   attempt.token = '';
-  return (
-    Boolean(expected) &&
-    attempt.expiresAt > Date.now() &&
-    timingSafeTokenEquals(expected, parsed.token)
-  );
+  if (
+    !expected ||
+    attempt.expiresAt <= Date.now() ||
+    !timingSafeTokenEquals(expected, parsed.token)
+  ) {
+    return null;
+  }
+  const rawCaps = Array.isArray(parsed.capabilities)
+    ? parsed.capabilities.slice(0, MAX_P2P_HELLO_CAPABILITIES)
+    : [];
+  const compress = rawCaps.includes(CAPABILITY.p2pCompress);
+  const binaryChunks = rawCaps.includes(CAPABILITY.p2pBinaryChunks);
+  const capabilities: string[] = [];
+  if (compress) capabilities.push(CAPABILITY.p2pCompress);
+  if (binaryChunks) capabilities.push(CAPABILITY.p2pBinaryChunks);
+  return { compress, binaryChunks, capabilities };
 }
 
 export function isMatchingCutoverAck(

@@ -20,6 +20,16 @@ import type {
 import type { HostTerminalFont } from '@protocol/terminal';
 import type { ConnectionState, P2pTransportDetails, TransportMode } from './types';
 
+type FsDownloadChunkEvent =
+  | ServerFsDownloadChunkMessage
+  | {
+      type: 'fs_download_chunk';
+      requestId: string;
+      index: number;
+      data: Uint8Array;
+      dataBase64?: undefined;
+    };
+
 export type AdapterEventMap = {
   /**
    * `code` is the relay's own machine-readable reason, when it gave one.
@@ -98,8 +108,8 @@ export type AdapterEventMap = {
   fsListResponse: (message: ServerFsListResponseMessage) => void;
   /** The workstation staged a download this window may now pull. */
   fsDownloadReady: (message: ServerFsDownloadReadyMessage) => void;
-  /** One slice of a staged download. */
-  fsDownloadChunk: (message: ServerFsDownloadChunkMessage) => void;
+  /** One slice of a staged download (Base64 over relay, raw bytes over direct P2P 0x04). */
+  fsDownloadChunk: (message: FsDownloadChunkEvent) => void;
   /** The file's text the workstation read for the preview window. */
   fsPreviewResponse: (message: ServerFsPreviewResponseMessage) => void;
   /** A rename or delete this window asked for went through. */

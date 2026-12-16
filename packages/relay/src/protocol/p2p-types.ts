@@ -16,6 +16,23 @@ export const P2P_DC_BUFFERED_HIGH_BYTES = 524_288;
 export const P2P_MAX_MESSAGE_BYTES = 8 * 1024 * 1024;
 /** Five-byte length-prefixed frame header: 1-byte kind + 4-byte uint32 BE length. */
 export const P2P_FRAME_HEADER_BYTES = 5;
+/** Frames smaller than this stay uncompressed so keystrokes incur zero compression latency. */
+export const P2P_COMPRESS_THRESHOLD_BYTES = 1_024;
+/** Max UTF-8 byte length of the JSON metadata header inside a 0x04 binary chunk frame. */
+export const P2P_BINARY_CHUNK_MAX_META_BYTES = 4_096;
+
+export const P2P_FRAME_KIND_BINARY = 0x00;
+export const P2P_FRAME_KIND_JSON = 0x01;
+export const P2P_FRAME_KIND_BINARY_DEFLATE = 0x02;
+export const P2P_FRAME_KIND_JSON_DEFLATE = 0x03;
+export const P2P_FRAME_KIND_BINARY_CHUNK = 0x04;
+
+export interface P2pBinaryChunkMeta {
+  type: string;
+  requestId: string;
+  index: number;
+  [key: string]: unknown;
+}
 
 /** Default ceiling for one background WebRTC ICE + DTLS negotiation attempt. */
 export const P2P_ICE_TIMEOUT_MS = 15_000;
@@ -388,12 +405,14 @@ export interface P2pChannelHelloMessage {
   sessionId: string;
   attemptId?: string;
   token: string;
+  capabilities?: string[];
 }
 
 export interface P2pChannelReadyMessage {
   type: 'p2p_ready';
   sessionId: string;
   attemptId?: string;
+  capabilities?: string[];
 }
 
 export interface P2pChannelCutoverAckMessage {

@@ -52,6 +52,10 @@ export const CAPABILITY = {
   paneReply: 'pane_reply',
   /** Direct WebRTC DataChannel peer-to-peer transport coordinated by the relay. */
   p2pWebrtc: 'p2p_webrtc',
+  /** Deflate-raw compression for WebRTC DataChannel frames. */
+  p2pCompress: 'p2p_compress',
+  /** Raw binary file/paste chunk frames (0x04) on WebRTC DataChannel. */
+  p2pBinaryChunks: 'p2p_binary_chunks',
 } as const;
 
 export type ClientRole = 'controller' | 'viewer';
