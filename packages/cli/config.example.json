@@ -20,5 +20,12 @@
   },
   "keepalive": {
     "manager": "auto"
+  },
+  "notifications": {
+    "enabled": false,
+    "events": ["blocked", "done"],
+    "cooldownMs": 15000,
+    "onlyWhenNoClient": false,
+    "webhooks": []
   }
 }

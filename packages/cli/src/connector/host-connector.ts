@@ -2,7 +2,6 @@
 // the socket alive, report load while someone watches, and hand each relay
 // message to the part of the connector that owns it.
 
-import os from 'node:os';
 import path from 'node:path';
 import type { HostReadyP2pConfig, RelayToHostMessage } from 'herdr-remote-relay/protocol';
 import type { RawData } from 'ws';
@@ -18,6 +17,7 @@ import { randomToken } from 'herdr-remote-relay/state';
 import { openAdminTabFor } from './admin-tab.js';
 import { runPaneActionFor } from './pane-action.js';
 import { AgentWatch, type AgentWatchOptions } from './agent-watch.js';
+import { AgentWebhookDispatcher, type AgentWebhookDispatcherOptions } from './agent-webhook.js';
 import { FontServer, type FontServerOptions } from './font-server.js';
 import { HostFiles } from './host-files.js';
 import { hostHello } from './host-hello.js';
@@ -28,7 +28,17 @@ import { ToolForward, type ToolForwardOptions } from './tool-forward.js';
 import { acquireHostLock, releaseHostLock } from './lock.js';
 import { Sessions, type SessionsOptions } from './sessions.js';
 import { UpdateReport, type UpdateReportOptions } from './update-report.js';
-import { closeSocket, type HostSocket, sendJson, streamOf, terminateSocket } from './wire.js';
+import {
+  closeSocket,
+  disableNagle,
+  hostHeartbeat,
+  type HostSocket,
+  parseRelayJson,
+  reconnectDelayMs,
+  sendJson,
+  streamOf,
+  terminateSocket,
+} from './wire.js';
 
 export type HostConnectorOptions = Partial<
   Omit<SessionsOptions, 'herdrArgs' | 'cwd' | 'herdrLogPath' | 'socketPath'>
@@ -50,6 +60,10 @@ export type HostConnectorOptions = Partial<
     tools?: Partial<ToolForwardOptions>;
     /** Direct WebRTC P2P options (enable/disable or test overrides). */
     p2p?: P2pPeersOptions;
+    /** Notification dispatcher overrides for tests. */
+    notifications?: Partial<
+      Omit<AgentWebhookDispatcherOptions, 'config' | 'hostId' | 'getClientCount'>
+    >;
     /** Where staged download zips are written; tests keep it inside temp dirs. */
     downloadsDir?: string;
     /**
@@ -73,6 +87,7 @@ export class HostConnector {
   readonly files: HostFiles;
   readonly pasteUploads: PasteUploads;
   readonly agents: AgentWatch;
+  readonly notifications: AgentWebhookDispatcher;
   readonly updates: UpdateReport;
   readonly tools: ToolForward;
   readonly p2p: P2pPeers;
@@ -135,33 +150,41 @@ export class HostConnector {
       },
       send,
     );
-    this.agents = new AgentWatch({ ...options, socketPath: this.socketPath }, sendRelay);
+    this.notifications = new AgentWebhookDispatcher({
+      ...options.notifications,
+      config: config.notifications,
+      hostId: this.hostId,
+      getClientCount: () => this.clientCount,
+    });
+    this.agents = new AgentWatch(
+      {
+        ...options,
+        socketPath: this.socketPath,
+        relayEnabled: false,
+        onSummary: (summary) => {
+          void this.notifications.handleSummary(summary);
+        },
+      },
+      sendRelay,
+    );
     this.updates = new UpdateReport(options, sendRelay);
     this.tools = new ToolForward({ directory: stateDir(), ...options.tools }, send, (id) =>
       this.sessions.byStream.has(id),
     );
+    const paneActionCtx = {
+      socketPath: this.socketPath,
+      language: this.config.ui?.language,
+      send,
+    };
     this.p2pDispatch = new P2pClientDispatcher({
       sessions: this.sessions,
       font: this.font,
       files: this.files,
       pasteUploads: this.pasteUploads,
       tools: this.tools,
-      openAdminTab: (id) =>
-        openAdminTabFor(id, {
-          socketPath: this.socketPath,
-          language: this.config.ui?.language,
-          send,
-        }),
+      openAdminTab: (id) => openAdminTabFor(id, paneActionCtx),
       runPaneAction: (id, msg) =>
-        runPaneActionFor(
-          id,
-          { type: 'pane_action', ...msg },
-          {
-            socketPath: this.socketPath,
-            language: this.config.ui?.language,
-            send,
-          },
-        ),
+        runPaneActionFor(id, { type: 'pane_action', ...msg }, paneActionCtx),
       sendDirectJson: (id, payload) => this.p2p.sendDirectJson(id, payload),
     });
     this.p2p = new P2pPeers(
@@ -204,6 +227,7 @@ export class HostConnector {
     }
     this.acquireLock();
     this.stopping = false;
+    this.syncAgentWatch();
     this.connect();
     // Off unless the user switched it on: Herdr is theirs to start.
     if (this.config.herdr?.autoStart) {
@@ -232,11 +256,9 @@ export class HostConnector {
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     this.heartbeatTimer = null;
     this.stopKeepalive();
-    // Nothing to report to, so stop asking Herdr. A reconnect brings the
-    // watcher back with the relay's next client count.
-    this.agents.stop();
     this.clientCount = 0;
     this.legacyHeartbeat = false;
+    this.syncAgentWatch();
     this.tools.setRelayCapabilities(undefined);
     this.files.stopAll();
     this.pasteUploads.stopAll();
@@ -263,14 +285,7 @@ export class HostConnector {
     this.ws = ws;
     ws.isAlive = true;
     ws.on('open', () => {
-      // Disable Nagle's algorithm to prevent small frames from stalling ~40ms when delayed ACK is active.
-      try {
-        (ws as unknown as { _socket?: { setNoDelay(on: boolean): void } })._socket?.setNoDelay(
-          true,
-        );
-      } catch {
-        // The socket may not be TCP (tests) or already gone; Nagle is only a latency tweak.
-      }
+      disableNagle(ws);
       ws.isAlive = true;
       this.authFailure = false;
       sendJson(
@@ -331,10 +346,7 @@ export class HostConnector {
   scheduleReconnect(error: Error | null = null): void {
     if (this.stopping || this.reconnectTimer) return;
     if (error) process.stderr.write(`herdr-remote host connector: ${error.message}\n`);
-    const delay = Math.min(
-      30_000,
-      500 * 1.5 ** this.reconnectAttempts + Math.floor(Math.random() * 250),
-    );
+    const delay = reconnectDelayMs(this.reconnectAttempts);
     this.reconnectAttempts += 1;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
@@ -347,13 +359,8 @@ export class HostConnector {
       this.sessions.writeFrame(raw as Buffer);
       return undefined;
     }
-    let message: RelayToHostMessage;
-    try {
-      message = JSON.parse(typeof raw === 'string' ? raw : (raw as Buffer).toString('utf8'));
-    } catch {
-      // Not JSON: nothing a relay speaking this protocol would send.
-      return undefined;
-    }
+    const message = parseRelayJson<RelayToHostMessage>(raw);
+    if (!message) return undefined;
     return dispatchRelayMessage(
       {
         socketPath: this.socketPath,
@@ -393,6 +400,7 @@ export class HostConnector {
     // An older relay does not know client_count. Keep its historical
     // telemetry behavior so rolling upgrades do not silently lose status.
     this.legacyHeartbeat = true;
+    this.syncAgentWatch();
     this.sendHeartbeat(true);
     this.heartbeatTimer = setInterval(
       () => this.sendHeartbeat(),
@@ -450,9 +458,19 @@ export class HostConnector {
     }
   }
 
+  private syncAgentWatch(): void {
+    const relayActive = !this.stopping && (this.clientCount > 0 || this.legacyHeartbeat);
+    this.agents.setRelayEnabled(relayActive);
+    if (!this.stopping && (relayActive || this.notifications.active)) this.agents.start();
+    else this.agents.stop();
+  }
+
   setClientCount(value: unknown): void {
     const next = Number.isInteger(value) ? Math.max(0, value as number) : 0;
-    if (next === this.clientCount && (next === 0 || this.heartbeatTimer)) return;
+    if (next === this.clientCount && (next === 0 || this.heartbeatTimer)) {
+      this.syncAgentWatch();
+      return;
+    }
     const wasActive = this.clientCount > 0;
     this.clientCount = next;
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
@@ -466,25 +484,11 @@ export class HostConnector {
     } else if (wasActive) {
       this.sendHeartbeat(true);
     }
-    // Nobody watching, nothing to ask Herdr about itself.
-    if (next > 0 && !this.stopping) this.agents.start();
-    else this.agents.stop();
+    this.syncAgentWatch();
   }
 
   sendHeartbeat(force = false): void {
     if (!force && this.clientCount <= 0 && !this.legacyHeartbeat) return;
-    const memory = process.memoryUsage();
-    const load = os.loadavg();
-    sendJson(this.ws, {
-      type: 'heartbeat',
-      load: {
-        load1m: load[0] || 0,
-        load5m: load[1] || 0,
-        load15m: load[2] || 0,
-        rssBytes: memory.rss,
-        heapUsedBytes: memory.heapUsed,
-      },
-      ptys: this.sessions.summaries(),
-    });
+    sendJson(this.ws, hostHeartbeat(this.sessions.summaries()));
   }
 }

@@ -8,6 +8,7 @@ process.env.HERDR_REMOTE_UPDATE_CHECK = '0';
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { readRuntime, setRelayPassword } from '../src/runtime.js';
 import { loadConfig } from '../src/config.js';
@@ -137,6 +138,7 @@ test('every tab is reachable and titled', async (t) => {
     'Relay',
     'Keep-alive',
     'Herdr',
+    'Notifications',
     'Language & about',
   ]) {
     assert.match(instance.lastFrame(), new RegExp(label.replace(/[&]/g, '\\&')));
@@ -592,7 +594,7 @@ test('opening the TUI checks for a newer release and says so where it opens', as
   assert.match(instance.lastFrame(), /herdr-remote 0\.3\.0 已发布（当前 0\.2\.16）/);
 
   // The About tab starts from that answer instead of asking the user to check.
-  instance.stdin.write('8');
+  instance.stdin.write('9');
   await new Promise((resolve) => setTimeout(resolve, 60));
   assert.match(instance.lastFrame(), /新版本 0\.3\.0 可用（按 Enter 安装）/);
 });
@@ -627,7 +629,7 @@ test('a notice already on screen changes language with the interface', async (t)
   t.onTestFinished(() => instance.unmount());
   const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
 
-  instance.stdin.write('8');
+  instance.stdin.write('9');
   await settle();
   instance.stdin.write('\u001b[B'); // 中文
   await settle();
@@ -678,4 +680,103 @@ test('the About tab names the bundled relay only where this machine runs it', as
   const installed = installedRelayVersion().replace(/\./g, '\\.');
   assert.match(await render('local'), new RegExp(`Relay package\\s+${installed}`));
   assert.doesNotMatch(await render('remote'), /Relay package/);
+});
+
+test('the Notifications tab toggles settings, adds a webhook, saves, and sends a test alert', async (t) => {
+  isolateState(t);
+  writeConfig({ ui: { language: 'en' }, relay: { mode: 'local' } });
+
+  const received = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      received.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      res.writeHead(200);
+      res.end('ok');
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const webhookUrl = `http://127.0.0.1:${server.address().port}/hook`;
+  t.onTestFinished(() => new Promise((resolve) => server.close(resolve)));
+
+  const [{ App }, React] = await Promise.all([loadTui(), import('react')]);
+  const instance = await mount(
+    React.createElement(App, { initialLanguage: 'en', needsWizard: false }),
+  );
+  t.onTestFinished(() => instance.unmount());
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
+
+  // Open Notifications tab (tab 8).
+  instance.stdin.write('8');
+  await settle();
+  assert.match(instance.lastFrame(), /Agent notifications/);
+  assert.match(instance.lastFrame(), /Enable notifications\s+\[ \] off/);
+
+  // Toggle enabled -> on.
+  instance.stdin.write('\r');
+  await settle();
+  assert.match(instance.lastFrame(), /Enable notifications\s+\[×\] on/);
+
+  // Navigate to "Add webhook target" (past event:blocked, event:done, onlyWhenNoClient, cooldown, command).
+  for (let step = 0; step < 6; step += 1) {
+    instance.stdin.write('\u001b[B');
+    await settle();
+  }
+  assert.match(instance.lastFrame(), /▸ Add webhook target/);
+  instance.stdin.write('\r');
+  await settle();
+  assert.match(instance.lastFrame(), /Webhook URL/);
+
+  // Move from format -> name -> url and enter the test server URL.
+  instance.stdin.write('\u001b[B'); // name
+  await settle();
+  instance.stdin.write('\u001b[B'); // url
+  await settle();
+  instance.stdin.write('\r'); // start editing url
+  await settle();
+  instance.stdin.write(webhookUrl);
+  await settle();
+  instance.stdin.write('\r'); // submit url
+  await settle();
+
+  // Move from url -> token -> apply target.
+  instance.stdin.write('\u001b[B'); // token
+  await settle();
+  instance.stdin.write('\u001b[B'); // apply
+  await settle();
+  instance.stdin.write('\r'); // add target
+  await settle();
+
+  assert.match(instance.lastFrame(), /Webhook targets \(1\/8\)/);
+
+  // Save settings with `s`.
+  instance.stdin.write('s');
+  await settle();
+  const saved = loadConfig();
+  assert.equal(saved.notifications.enabled, true);
+  assert.equal(saved.notifications.webhooks.length, 1);
+  assert.equal(saved.notifications.webhooks[0].url, webhookUrl);
+
+  // Move from the newly selected target row down to "Send test notification" (target -> add -> save -> test).
+  for (let step = 0; step < 3; step += 1) {
+    instance.stdin.write('\u001b[B');
+    await settle();
+  }
+  assert.match(instance.lastFrame(), /▸ Send test notification/);
+  instance.stdin.write('\r');
+  await new Promise((resolve) => setTimeout(resolve, 150));
+
+  assert.equal(received.length, 1, 'test notification button delivered to webhook server');
+  assert.equal(received[0].event, 'blocked');
+  assert.match(instance.lastFrame(), /Test notification delivered to 1 target\(s\)/);
+
+  // Navigate back to the webhook target row and delete it with `d`.
+  for (let step = 0; step < 3; step += 1) {
+    instance.stdin.write('\u001b[A');
+    await settle();
+  }
+  instance.stdin.write('d');
+  await settle();
+  assert.match(instance.lastFrame(), /Webhook targets \(0\/8\)/);
 });

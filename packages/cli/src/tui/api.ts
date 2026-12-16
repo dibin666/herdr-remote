@@ -6,6 +6,20 @@
 
 import { OFFICIAL_RELAY_URL, configExists, loadConfig } from '../config.js';
 export { KEEPALIVE_MANAGERS } from '../config.js';
+export {
+  MAX_COOLDOWN_MS,
+  MAX_WEBHOOK_TARGETS,
+  MIN_COOLDOWN_MS,
+  WEBHOOK_FORMATS,
+  hasNotificationTargets,
+  validateCommandHook,
+  validateWebhookUrl,
+  type NotificationEvent,
+  type NotificationsConfig,
+  type WebhookFormat,
+  type WebhookTarget,
+} from '../notifications-config.js';
+export { sendTestNotification } from '../connector/agent-webhook.js';
 import { configPath, stateDir } from '../paths.js';
 import { bindAddress, resolveAdminOrigin, runsLocalRelay } from '../relay-urls.js';
 import { MIN_HERDR_VERSION, herdrVersion } from '../herdr-command.js';

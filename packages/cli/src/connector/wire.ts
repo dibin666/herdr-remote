@@ -1,5 +1,6 @@
 // The host connector's side of its WebSocket to the relay.
 
+import os from 'node:os';
 import { WebSocket } from 'ws';
 
 /** The socket to the relay, plus the liveness flag the keepalive keeps on it. */
@@ -44,4 +45,52 @@ export function terminateSocket(ws: HostSocket | null | undefined): void {
 export function streamOf(message: { clientId?: unknown; streamId?: unknown }): string | null {
   const id = message.clientId || message.streamId;
   return typeof id === 'string' && id ? id : null;
+}
+
+/** Disable Nagle's algorithm so small terminal frames are not held by delayed ACK. */
+export function disableNagle(ws: HostSocket): void {
+  try {
+    (ws as unknown as { _socket?: { setNoDelay(on: boolean): void } })._socket?.setNoDelay(true);
+  } catch {
+    // The socket may not be TCP (tests) or already gone; Nagle is only a latency tweak.
+  }
+}
+
+/** Snapshot host load and live PTY summaries for a business heartbeat frame. */
+export function hostHeartbeat(ptys: unknown[]): Record<string, unknown> {
+  const memory = process.memoryUsage();
+  const load = os.loadavg();
+  return {
+    type: 'heartbeat',
+    load: {
+      load1m: load[0] || 0,
+      load5m: load[1] || 0,
+      load15m: load[2] || 0,
+      rssBytes: memory.rss,
+      heapUsedBytes: memory.heapUsed,
+    },
+    ptys,
+  };
+}
+
+const MAX_RECONNECT_DELAY_MS = 30_000;
+const RECONNECT_BASE_MS = 500;
+const RECONNECT_JITTER_MS = 250;
+
+/** Bounded exponential backoff with jitter for relay reconnects. */
+export function reconnectDelayMs(attempts: number): number {
+  return Math.min(
+    MAX_RECONNECT_DELAY_MS,
+    RECONNECT_BASE_MS * 1.5 ** attempts + Math.floor(Math.random() * RECONNECT_JITTER_MS),
+  );
+}
+
+/** Parse a text/buffer relay frame as JSON, returning null on invalid JSON. */
+export function parseRelayJson<T>(raw: unknown): T | null {
+  try {
+    return JSON.parse(typeof raw === 'string' ? raw : (raw as Buffer).toString('utf8')) as T;
+  } catch {
+    // Not JSON: nothing a relay speaking this protocol would send.
+    return null;
+  }
 }

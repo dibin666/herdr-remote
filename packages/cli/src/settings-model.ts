@@ -14,6 +14,7 @@ import {
   OFFICIAL_RELAY_URL,
   loadConfig,
 } from './config.js';
+import { validateNotificationsConfig } from './notifications-config.js';
 import { configDir, configPath } from './paths.js';
 import {
   isLoopbackHost,
@@ -338,6 +339,13 @@ function saveDraft(draft: Config): { ok: true; path: string } {
   merged.herdr = herdr;
   if (!herdr.socketPath) delete herdr.socketPath;
   merged.keepalive = { ...(current.keepalive || {}), manager: draft.keepalive.manager };
+  const validatedNotifications = validateNotificationsConfig(draft.notifications);
+  const notifications: Section = {
+    ...(current.notifications || {}),
+    ...validatedNotifications,
+  };
+  if (!validatedNotifications.command) delete notifications.command;
+  merged.notifications = notifications;
 
   ensureDir(configDir());
   writeJsonAtomic(configPath(), merged);
@@ -356,7 +364,8 @@ function requiresRestart(before: Config, after: Config): boolean {
     before.relay.remoteUrl !== after.relay.remoteUrl ||
     before.relay.publicUrl !== after.relay.publicUrl ||
     before.herdr.socketPath !== after.herdr.socketPath ||
-    before.herdr.args.join(' ') !== after.herdr.args.join(' ')
+    before.herdr.args.join(' ') !== after.herdr.args.join(' ') ||
+    JSON.stringify(before.notifications) !== JSON.stringify(after.notifications)
   );
 }
 

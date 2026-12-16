@@ -40,6 +40,7 @@ Commands:
   admin-broker install | uninstall | restart | status (Windows)
   admin-shell          Elevated PowerShell in this terminal (Windows)
   keepalive <action>   install | uninstall | restart | status
+  notifications test   Send a test notification to configured targets
   plugin <action>      link | unlink | status  (Herdr plugin)
 
 Options:
@@ -394,6 +395,38 @@ async function main(argv = process.argv.slice(2)) {
       else if (action === 'unlink') printJson(plugin.unregister());
       else if (action === 'status') printJson(plugin.registrationStatus());
       else throw new Error(`unknown plugin action: ${action}`);
+      return;
+    }
+    case 'notifications': {
+      const action = positional[1] || 'test';
+      if (action !== 'test') throw new Error(`unknown notifications action: ${action}`);
+      const { hasNotificationTargets } = await import('./notifications-config.js');
+      if (!hasNotificationTargets(config.notifications)) {
+        const message = t('notifications.testNoTargets');
+        if (flags.json) printJson({ ok: false, results: [], message });
+        else process.stderr.write(`${message}\n`);
+        process.exitCode = 1;
+        return;
+      }
+      const { sendTestNotification } = await import('./connector/agent-webhook.js');
+      const { ensureRuntime } = await import('./runtime.js');
+      const runtime = ensureRuntime();
+      const results = await sendTestNotification(config.notifications, { hostId: runtime.hostId });
+      const failed = results.filter((entry) => !entry.ok);
+      const ok = failed.length === 0 && results.length > 0;
+      if (flags.json) {
+        printJson({ ok, results });
+      } else if (ok) {
+        process.stdout.write(`${t('notifications.testOk', { count: results.length })}\n`);
+      } else {
+        const detail = failed
+          .map((entry) => `${entry.targetName}: ${entry.error ?? 'error'}`)
+          .join('; ');
+        process.stderr.write(
+          `${t('notifications.testFailed', { ok: results.length - failed.length, total: results.length, detail })}\n`,
+        );
+      }
+      if (!ok) process.exitCode = 1;
       return;
     }
     case 'config': {

@@ -5,6 +5,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DEFAULTS as RELAY_DEFAULTS } from 'herdr-remote-relay/config';
+import {
+  DEFAULT_NOTIFICATIONS_CONFIG,
+  type NotificationsConfig,
+  validateNotificationsConfig,
+} from './notifications-config.js';
 import { configPath, legacyConfigPath } from './paths.js';
 import {
   isLoopbackHost,
@@ -62,6 +67,7 @@ export interface Config {
   auth: { pairingTtlMs: number; deviceTtlMs: number; maxDevices: number };
   cleanup: { intervalMs: number; heartbeatIntervalMs: number; staleAfterMs: number };
   keepalive: { manager: KeepaliveManager };
+  notifications: NotificationsConfig;
 }
 
 /**
@@ -116,6 +122,11 @@ const DEFAULTS: Config = {
   keepalive: {
     manager: 'auto',
   },
+  notifications: {
+    ...DEFAULT_NOTIFICATIONS_CONFIG,
+    events: [...DEFAULT_NOTIFICATIONS_CONFIG.events],
+    webhooks: [],
+  },
 };
 
 function clone<T>(value: T): T {
@@ -159,7 +170,8 @@ function mergeConfig(fileConfig: unknown): ConfigDraft {
   const file = (fileConfig ?? {}) as Partial<Record<keyof Config, unknown>>;
   for (const section of Object.keys(config) as (keyof Config)[]) {
     const values = file[section];
-    if (values && typeof values === 'object') Object.assign(config[section], values);
+    if (values && typeof values === 'object' && !Array.isArray(values))
+      Object.assign(config[section], values);
   }
   return config;
 }
@@ -327,6 +339,11 @@ function validate(config: ConfigDraft): Config {
     config.herdr.cwd = os.homedir();
   }
   config.herdr.autoStart = config.herdr.autoStart === true;
+
+  config.notifications = validateNotificationsConfig(config.notifications) as unknown as Record<
+    string,
+    unknown
+  >;
 
   // A "remote" config without a relay URL cannot reach anything; fall back to
   // local rather than silently starting a host connector that dials nowhere.

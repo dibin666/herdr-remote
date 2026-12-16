@@ -33,6 +33,10 @@ export interface AgentWatchOptions {
     onEvent: (event: HerdrEvent) => void,
     options: { onStarted?: () => void },
   ) => HerdrSubscription;
+  /** Called locally whenever the summarized agent state changes. */
+  onSummary?: (summary: AgentSummary) => void;
+  /** Whether to forward `agent_status` messages over the relay WebSocket. */
+  relayEnabled?: boolean;
 }
 
 /**
@@ -53,18 +57,48 @@ export class AgentWatch {
   private readonly request: typeof requestHerdr;
   private readonly subscribe: NonNullable<AgentWatchOptions['subscribeHerdr']>;
   private readonly send: (payload: unknown) => void;
+  private readonly onSummary?: (summary: AgentSummary) => void;
+  private relayEnabled: boolean;
   private pollTimer: NodeJS.Timeout | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
   private subscription: HerdrSubscription | null = null;
   private pending = false;
   private stale = false;
   private lastSummary: AgentSummary | null = null;
+  private lastRelaySummary: AgentSummary | null = null;
 
   constructor(options: AgentWatchOptions, send: (payload: unknown) => void) {
     this.socketPath = options.socketPath;
     this.request = options.requestHerdr || requestHerdr;
     this.subscribe = options.subscribeHerdr || subscribeHerdr;
     this.send = send;
+    this.onSummary = options.onSummary;
+    this.relayEnabled = options.relayEnabled ?? true;
+  }
+
+  get running(): boolean {
+    return this.pollTimer !== null;
+  }
+
+  /**
+   * Toggle relay forwarding without tearing down local monitoring.
+   * When a browser attaches to an already-running watcher, flush the latest
+   * snapshot immediately so the status bar does not wait for the next poll.
+   */
+  setRelayEnabled(enabled: boolean): void {
+    this.relayEnabled = enabled;
+    if (!enabled) {
+      this.lastRelaySummary = null;
+      return;
+    }
+    if (
+      this.pollTimer &&
+      this.lastSummary &&
+      !sameSummary(this.lastRelaySummary, this.lastSummary)
+    ) {
+      this.lastRelaySummary = this.lastSummary;
+      this.send({ type: 'agent_status', ...this.lastSummary });
+    }
   }
 
   start(): void {
@@ -99,6 +133,7 @@ export class AgentWatch {
     }
     this.stale = false;
     this.lastSummary = null;
+    this.lastRelaySummary = null;
   }
 
   private scheduleRead(): void {
@@ -141,11 +176,20 @@ export class AgentWatch {
       // Something changed while this answer was in flight; it may predate it.
       if (this.stale) this.scheduleRead();
     }
-    // Stopped while the answer was in flight; the browser it was for is gone.
+    // Stopped while the answer was in flight; nothing is watching anymore.
     if (!this.pollTimer) return;
     const summary = summarizeAgents(snapshot);
-    if (sameSummary(this.lastSummary, summary)) return;
-    this.lastSummary = summary;
-    this.send({ type: 'agent_status', ...summary });
+    if (!sameSummary(this.lastSummary, summary)) {
+      this.lastSummary = summary;
+      try {
+        this.onSummary?.(summary);
+      } catch {
+        // Notification observer errors must not interrupt agent status polling.
+      }
+    }
+    if (this.relayEnabled && !sameSummary(this.lastRelaySummary, summary)) {
+      this.lastRelaySummary = summary;
+      this.send({ type: 'agent_status', ...summary });
+    }
   }
 }

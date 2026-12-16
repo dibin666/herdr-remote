@@ -25,6 +25,7 @@ import { Services } from './screens/Services.js';
 import { RelayScreen } from './screens/Relay.js';
 import { Keepalive } from './screens/Keepalive.js';
 import { HerdrScreen } from './screens/Herdr.js';
+import { NotificationsScreen } from './screens/Notifications.js';
 import { About } from './screens/About.js';
 import { Wizard } from './screens/Wizard.js';
 
@@ -69,6 +70,7 @@ type TabId =
   | 'relay'
   | 'keepalive'
   | 'herdr'
+  | 'notifications'
   | 'about';
 
 const TABS: { id: TabId; labelKey: string }[] = [
@@ -79,6 +81,7 @@ const TABS: { id: TabId; labelKey: string }[] = [
   { id: 'relay', labelKey: 'nav.relay' },
   { id: 'keepalive', labelKey: 'nav.keepalive' },
   { id: 'herdr', labelKey: 'nav.herdr' },
+  { id: 'notifications', labelKey: 'nav.notifications' },
   { id: 'about', labelKey: 'nav.about' },
 ];
 
@@ -345,6 +348,7 @@ export function App({
       {tab === 'relay' ? <RelayScreen ctx={context} /> : null}
       {tab === 'keepalive' ? <Keepalive ctx={context} /> : null}
       {tab === 'herdr' ? <HerdrScreen ctx={context} /> : null}
+      {tab === 'notifications' ? <NotificationsScreen ctx={context} /> : null}
       {tab === 'about' ? <About ctx={context} /> : null}
 
       {restartPending ? (

@@ -36,6 +36,7 @@ const en = {
   'nav.relay': 'Relay',
   'nav.keepalive': 'Keep-alive',
   'nav.herdr': 'Herdr',
+  'nav.notifications': 'Notifications',
   'nav.about': 'Language & about',
 
   'mode.local': 'This machine only',
@@ -236,6 +237,56 @@ const en = {
   'herdr.versionOutdated':
     'Herdr {version} is older than {minimum}. Run "herdr update": window titles, large pastes, taps on a pane, Alt shortcuts, typing over a slow link and agent alerts misbehave in browser windows before that release.',
 
+  'notifications.title': 'Agent notifications',
+  'notifications.enabled': 'Enable notifications',
+  'notifications.eventBlocked': 'Notify when blocked',
+  'notifications.eventDone': 'Notify when done',
+  'notifications.onlyWhenNoClient': 'Only when disconnected',
+  'notifications.cooldown': 'Cooldown (seconds)',
+  'notifications.command': 'Command hook',
+  'notifications.targets': 'Webhook targets ({count}/{max})',
+  'notifications.noTargets': 'No webhook targets configured.',
+  'notifications.addTarget': 'Add webhook target',
+  'notifications.maxTargets': 'Maximum of {max} webhook targets reached.',
+  'notifications.test': 'Send test notification',
+  'notifications.testNoTargets': 'Enable at least one webhook target or command hook first.',
+  'notifications.testOk': 'Test notification delivered to {count} target(s).',
+  'notifications.testFailed': 'Test notification: {ok}/{total} succeeded ({detail}).',
+  'notifications.targetHint': '↵ edit · space toggle · d delete',
+  'notifications.onlyWhenNoClientHint':
+    'On: notify only when no browser window is connected. Off: always notify.',
+  'notifications.commandHint':
+    'Executed without a shell; receives HERDR_AGENT_* environment variables.',
+  'notifications.editorAddTitle': 'Add webhook target',
+  'notifications.editorEditTitle': 'Edit webhook target',
+  'notifications.targetEnabled': 'Target enabled',
+  'notifications.targetFormat': 'Format',
+  'notifications.targetName': 'Name',
+  'notifications.targetUrl': 'Webhook URL',
+  'notifications.targetToken': 'Token (optional)',
+  'notifications.targetChatId': 'Chat ID',
+  'notifications.targetSave': 'Apply target',
+  'notifications.targetDelete': 'Delete target',
+  'notifications.targetAdded': 'Webhook target added. Save settings to apply.',
+  'notifications.targetUpdated': 'Webhook target updated. Save settings to apply.',
+  'notifications.targetDeleted': 'Webhook target deleted. Save settings to apply.',
+  'notifications.format.generic': 'Generic JSON',
+  'notifications.format.generic.description':
+    'POST structured JSON with event, host, counts and agents.',
+  'notifications.format.ntfy': 'ntfy',
+  'notifications.format.ntfy.description':
+    'POST to an ntfy topic URL with Title, Priority, Tags and optional Bearer token.',
+  'notifications.format.bark': 'Bark',
+  'notifications.format.bark.description': 'POST iOS push payload to a Bark server URL.',
+  'notifications.format.feishu': 'Feishu / Lark',
+  'notifications.format.feishu.description':
+    'POST text message to a Feishu or Lark bot webhook URL.',
+  'notifications.format.dingtalk': 'DingTalk',
+  'notifications.format.dingtalk.description': 'POST text message to a DingTalk robot webhook URL.',
+  'notifications.format.telegram': 'Telegram',
+  'notifications.format.telegram.description':
+    'POST sendMessage JSON with chat_id and text to Telegram Bot API.',
+
   'about.title': 'Language & about',
   'about.language': 'Interface language',
   'about.languageAuto': 'Follow system ({detected})',
@@ -290,6 +341,9 @@ const en = {
   'error.unknownField': 'Unknown setting.',
   'error.remoteUrlRequired': 'Relay URL is required for self-hosted relay mode.',
   'error.removedHerdrArg': 'Herdr 0.9.0 removed --no-session; remove it from the extra arguments.',
+  'error.invalidCooldown': 'Cooldown must be between 1 and 3600 seconds.',
+  'error.invalidWebhookUrl': 'Webhook URL must be a valid http:// or https:// address.',
+  'error.invalidCommandHook': 'Command hook must be a single line without control characters.',
   'error.saveFailed': 'Could not save configuration: {message}',
 
   'hint.navigate': '↑↓ move',
@@ -307,7 +361,7 @@ const en = {
   'hint.editing': '↵ confirm · esc cancel',
   'update.title': 'Updates',
   'update.banner':
-    'herdr-remote {latest} is out (running {current}). Press 8 and Enter on the update row to install.',
+    'herdr-remote {latest} is out (running {current}). Press 9 and Enter on the update row to install.',
   'update.check': 'Check for updates',
   'update.checking': 'Checking GitHub Releases…',
   'update.upToDate': 'Up to date ({version})',
