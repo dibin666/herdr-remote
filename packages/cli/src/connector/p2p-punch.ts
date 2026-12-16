@@ -116,6 +116,8 @@ const DEFAULT_BATCH_INTERVAL_MS = 25;
 const WAVE_2A_MAX_PORTS = 256;
 const WAVE_2B_DELAY_MS = 2_500;
 const WAVE_2B_MAX_PORTS = 128;
+const WARMING_SPRAY_TTL = 4;
+const NORMAL_UDP_TTL = 64;
 
 interface WeriftStunMessageLike {
   addIntegrity(key: Buffer): WeriftStunMessageLike;
@@ -126,6 +128,9 @@ interface WeriftUdpProtocolLike {
   type?: string;
   closed?: boolean;
   localIp?: string;
+  transport?: {
+    socket?: { setTTL?: (ttl: number) => void };
+  };
   localCandidate?: {
     transport?: string;
     host?: string;
@@ -311,6 +316,14 @@ export class P2pPinholeWarmer {
     const batchSize = Math.max(1, this.options.batchSize ?? DEFAULT_BATCH_SIZE);
     const intervalMs = Math.max(5, this.options.batchIntervalMs ?? DEFAULT_BATCH_INTERVAL_MS);
     const integrityKey = Buffer.from(conn.remotePassword, 'utf8');
+    const rawSock = protocol.transport?.socket;
+    const setTtlSafe = (ttl: number) => {
+      try {
+        rawSock?.setTTL?.(ttl);
+      } catch {
+        // Ignore unsupported TTL mutations on virtual/test sockets.
+      }
+    };
     let cursor = 0;
 
     const sendNextBatch = () => {
@@ -319,24 +332,31 @@ export class P2pPinholeWarmer {
         return;
       }
       const end = Math.min(cursor + batchSize, ports.length);
-      for (let i = cursor; i < end; i += 1) {
-        const port = ports[i];
-        this.sentPorts.add(port);
-        try {
-          const req = buildRequest.call(conn, {
-            nominate: false,
-            localUsername,
-            remoteUsername,
-            iceControlling: Boolean(conn.iceControlling),
-            localCandidate: protocol.localCandidate,
-          });
-          req.addIntegrity(integrityKey).addFingerprint();
-          void sendStun.call(protocol, req, [target.ip, port]).catch(() => {
-            // Individual UDP send errors during speculative warming are non-fatal.
-          });
-        } catch {
-          // Ignore individual packet build errors without aborting remaining ports.
+      // Warm only local/ISP NAT pinholes (TTL=4) so speculative probes never hit
+      // remote enterprise firewalls and trigger UDP port-scan blacklisting.
+      setTtlSafe(WARMING_SPRAY_TTL);
+      try {
+        for (let i = cursor; i < end; i += 1) {
+          const port = ports[i];
+          this.sentPorts.add(port);
+          try {
+            const req = buildRequest.call(conn, {
+              nominate: false,
+              localUsername,
+              remoteUsername,
+              iceControlling: Boolean(conn.iceControlling),
+              localCandidate: protocol.localCandidate,
+            });
+            req.addIntegrity(integrityKey).addFingerprint();
+            void sendStun.call(protocol, req, [target.ip, port]).catch(() => {
+              // Individual UDP send errors during speculative warming are non-fatal.
+            });
+          } catch {
+            // Ignore individual packet build errors without aborting remaining ports.
+          }
         }
+      } finally {
+        setTtlSafe(NORMAL_UDP_TTL);
       }
       cursor = end;
       if (cursor < ports.length) {
