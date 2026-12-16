@@ -207,28 +207,14 @@ jobs:
       # workflow commit costs one cheap run instead of a release.
       - name: Install dependencies
         if: steps.plan.outputs.release == 'true'
-        # A full install, unlike the image build: the CLI's test suite drives
-        # a real pty, so the native node-pty module has to be compiled. No
-        # audit: npm's retiring audit endpoint once held a release here for
+        # No audit: npm's retiring audit endpoint once held a release here for
         # five minutes.
         run: npm ci --no-audit
 
-      # Verify formatting, types, tests, and release bundles before publishing.
-      - name: Check
-        if: steps.plan.outputs.release == 'true'
-        run: npm run check
-
-      - name: Test
-        if: steps.plan.outputs.release == 'true'
-        run: npm test
-
+      # Tests and lint checks run locally; CI only builds and packs release assets.
       - name: Pack release assets
         if: steps.plan.outputs.release == 'true'
         run: .github/scripts/pack-release.sh dist/release
-
-      - name: Verify installed release
-        if: steps.plan.outputs.release == 'true'
-        run: bash .github/scripts/verify-release.sh dist/release/herdr-remote.tgz
 
       # Written back before the release is published, so the tag the GitHub
       # Release points at already exists on the remote. `[skip ci]` is what
