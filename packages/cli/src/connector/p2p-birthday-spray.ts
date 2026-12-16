@@ -20,13 +20,13 @@ const STUN_BINDING_REQUEST = 0x0001;
 const STUN_ATTR_USERNAME = 0x0006;
 const MIN_EPHEMERAL_PORT = 1_024;
 const MAX_PORT = 65_535;
-const DEFAULT_SPRAY_TOTAL_PORTS = 3_072;
-const DEFAULT_WAVE1_PORTS = 2_048;
+const DEFAULT_SPRAY_TOTAL_PORTS = 4_096;
+const DEFAULT_WAVE1_PORTS = 3_072;
 const DEFAULT_FALLBACK_FULL_TTL_PORTS = 256;
 const DEFAULT_SPRAY_TTL = 4;
 const NORMAL_UDP_TTL = 64;
-const WAVE2_DELAY_MS = 1_800;
-const WAVE3_DELAY_MS = 4_000;
+const WAVE2_DELAY_MS = 1_400;
+const WAVE3_DELAY_MS = 4_500;
 const PBA_PRIORITY_BUDGET = 128;
 const SUBRANGE_PRIORITY_BUDGET = 768;
 const STUN_PROBE_RETRY_DELAYS_MS = [350, 700] as const;
@@ -269,7 +269,7 @@ export function startBirthdaySpraySchedule(options: BirthdaySprayScheduleOptions
   const { socket, clientIp, ports, isAlive } = options;
   const sprayTtl = Math.max(1, Math.min(255, Math.floor(options.sprayTtl ?? DEFAULT_SPRAY_TTL)));
   const batchSize = Math.max(1, Math.floor(options.batchSize ?? 32));
-  const intervalMs = Math.max(5, Math.floor(options.intervalMs ?? 12));
+  const intervalMs = Math.max(5, Math.floor(options.intervalMs ?? 10));
   const fallbackCount = Math.max(
     0,
     Math.floor(options.fallbackFullTtlPorts ?? DEFAULT_FALLBACK_FULL_TTL_PORTS),

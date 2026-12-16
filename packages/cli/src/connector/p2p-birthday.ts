@@ -32,8 +32,9 @@ import { extractHostWebRtcStats } from './p2p-ice-helpers.js';
 import type { WeriftModule } from './p2p-loader.js';
 import type { WebRtcHostCallbacks } from './p2p-webrtc.js';
 
-const DEFAULT_SPRAY_TOTAL_PORTS = 3_072;
+const DEFAULT_SPRAY_TOTAL_PORTS = 4_096;
 const DEFAULT_SPRAY_TTL = 4;
+const WINNER_HANDOFF_TIMEOUT_MS = 8_000;
 const DISCONNECT_GRACE_MS = 3_000;
 const MAX_BUFFERED_PRE_BRIDGE_PACKETS = 64;
 const MAX_RX_DEBUG_SAMPLES = 4;
@@ -99,34 +100,22 @@ export class BirthdayHostSession {
         this.clearTimers();
         this.callbacks.onChannelOpen();
       },
-      onFrame: (frame) => {
-        if (!this.closed) this.callbacks.onFrame(frame);
-      },
-      onClose: (wasOpen) => {
-        if (!this.closed) this.fail(wasOpen ? 'disconnected' : 'ice_failed');
-      },
+      onFrame: (frame) => !this.closed && this.callbacks.onFrame(frame),
+      onClose: (wasOpen) => !this.closed && this.fail(wasOpen ? 'disconnected' : 'ice_failed'),
     });
   }
 
   start(): void {
     if (this.closed || this.started) return;
     this.started = true;
-    const timeoutMs = this.options.iceTimeoutMs ?? P2P_ICE_TIMEOUT_MS;
-    this.iceTimeoutTimer = setTimeout(() => {
-      this.iceTimeoutTimer = null;
-      if (!this.closed && !this.channel.hasOpened()) this.fail('timeout');
-    }, timeoutMs);
-    this.iceTimeoutTimer.unref?.();
+    this.armIceTimeout(this.options.iceTimeoutMs ?? P2P_ICE_TIMEOUT_MS);
     void this.prepareHostSocket();
   }
 
-  isChannelOpen(): boolean {
-    return !this.closed && this.channel.isOpen();
-  }
-
-  getBufferedAmount(): number {
-    return this.channel.getBufferedAmount();
-  }
+  isChannelOpen = (): boolean => !this.closed && this.channel.isOpen();
+  getBufferedAmount = (): number => this.channel.getBufferedAmount();
+  sendFrame = (encodedFrame: Uint8Array): boolean =>
+    !this.closed && this.channel.sendFrame(encodedFrame);
 
   handleRemoteSignal(signal: P2pSignalPayload): void {
     if (this.closed || signal.kind !== 'birthday_offers' || this.offersMeta) return;
@@ -141,11 +130,6 @@ export class BirthdayHostSession {
     this.offersMeta = signal;
     this.peerPasswords = new Map(signal.peers.map((p) => [p.ufrag, p.pwd]));
     if (this.hostReady && !this.winner) this.startSpray();
-  }
-
-  sendFrame(encodedFrame: Uint8Array): boolean {
-    if (this.closed) return false;
-    return this.channel.sendFrame(encodedFrame);
   }
 
   async getTransportDetails(): Promise<Partial<P2pTransportDetails>> {
@@ -170,17 +154,13 @@ export class BirthdayHostSession {
     const hostSock = this.sHost;
     this.sHost = null;
     if (hostSock) closeSocketQuietly(hostSock);
-
     const bridge = this.bridgeSock;
     this.bridgeSock = null;
     if (bridge) closeSocketQuietly(bridge);
-
     const pc = this.hostPc;
     this.hostPc = null;
     if (pc) {
-      pc.oniceconnectionstatechange = null;
-      pc.onconnectionstatechange = null;
-      pc.ondatachannel = null;
+      pc.oniceconnectionstatechange = pc.onconnectionstatechange = pc.ondatachannel = null;
       void pc.close().catch(() => {
         // PeerConnection already closed.
       });
@@ -331,6 +311,8 @@ export class BirthdayHostSession {
     this.stopSpray();
     this.winner = { ip: rinfo.address, port: rinfo.port, ufrag: browserUfrag, pwd: browserPwd };
     this.bufferedBeforeBridge.push(Buffer.from(msg));
+    // Grant a fresh DTLS/SCTP handoff window even if collision landed late in the attempt.
+    this.armIceTimeout(WINNER_HANDOFF_TIMEOUT_MS);
     this.callbacks.log?.(
       `Birthday punch collision won from ${rinfo.address}:${rinfo.port} (ufrag=${browserUfrag})`,
     );
@@ -413,13 +395,17 @@ export class BirthdayHostSession {
       });
       if (this.closed || this.hostPc !== pc) return;
 
-      for (const pkt of this.bufferedBeforeBridge.splice(0)) {
+      const replayed = this.bufferedBeforeBridge.splice(0);
+      for (const pkt of replayed) {
         try {
           bridge.send(pkt, localPort, '127.0.0.1');
         } catch {
           // Ignore replay error if socket closed concurrently.
         }
       }
+      this.callbacks.log?.(
+        `Birthday bridge ready: ${winner.ip}:${winner.port} <-> 127.0.0.1:${bridgePort}/${localPort} (replayed=${replayed.length})`,
+      );
     } catch (error) {
       this.callbacks.log?.(`Birthday bridge handoff failed: ${(error as Error).message}`);
       this.fail('ice_failed');
@@ -471,6 +457,15 @@ export class BirthdayHostSession {
     }
   }
 
+  private armIceTimeout(ms: number): void {
+    if (this.iceTimeoutTimer) clearTimeout(this.iceTimeoutTimer);
+    this.iceTimeoutTimer = setTimeout(() => {
+      this.iceTimeoutTimer = null;
+      if (!this.closed && !this.channel.hasOpened()) this.fail('timeout');
+    }, ms);
+    this.iceTimeoutTimer.unref?.();
+  }
+
   private stopSpray(): void {
     this.stopSprayFn?.();
     this.stopSprayFn = null;
@@ -480,17 +475,16 @@ export class BirthdayHostSession {
     this.stopSpray();
     if (this.iceTimeoutTimer) clearTimeout(this.iceTimeoutTimer);
     if (this.disconnectGraceTimer) clearTimeout(this.disconnectGraceTimer);
-    this.iceTimeoutTimer = null;
-    this.disconnectGraceTimer = null;
+    this.iceTimeoutTimer = this.disconnectGraceTimer = null;
   }
 
   private fail(reason: P2pFallbackReason): void {
     if (this.closed) return;
-    if (!this.winner) {
-      this.callbacks.log?.(
-        `Birthday punch failed (${reason}) without collision: rxPackets=${this.rxPacketCount}, samples=[${this.rxSamples.join('; ')}]`,
-      );
-    }
+    this.callbacks.log?.(
+      this.winner
+        ? `Birthday punch failed (${reason}) after winner ${this.winner.ip}:${this.winner.port}: ice=${this.hostPc?.iceConnectionState ?? 'none'} conn=${this.hostPc?.connectionState ?? 'none'}`
+        : `Birthday punch failed (${reason}) without collision: rxPackets=${this.rxPacketCount}, samples=[${this.rxSamples.join('; ')}]`,
+    );
     this.close();
     this.callbacks.onFailure(reason);
   }

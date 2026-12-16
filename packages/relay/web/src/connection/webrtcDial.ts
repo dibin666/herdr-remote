@@ -45,6 +45,7 @@ export function getWebRtcUnavailableReason(): 'webrtc_blocked' | 'webrtc_unsuppo
 
 export interface WebRtcPeerCallbacks {
   onLocalSignal(signal: P2pSignalPayload): void;
+  onProgress?(): void;
   onChannelOpen(): void;
   onFrame(frame: DecodedP2pFrame): void;
   onFailure(reason: P2pFallbackReason): void;

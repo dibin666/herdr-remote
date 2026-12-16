@@ -26,10 +26,9 @@ import { extractWebRtcStats } from './webrtcStats';
 const CHROME_PROBE_COUNT = 96;
 const SAFARI_PROBE_COUNT = 32;
 const PROBE_CREATE_BATCH_SIZE = 16;
-const DIAL_BATCH_SIZE = 16;
-const DIAL_BATCH_INTERVAL_MS = 25;
-const DIAL_AFTER_OFFERS_DELAY_MS = 350;
+const DIAL_BATCH_SIZE = 32;
 const STUN_DISCOVERY_MAX_MS = 900;
+const STUN_DISCOVERY_FIRST_SETTLE_MS = 320;
 const STUN_DISCOVERY_SETTLE_MS = 120;
 const DISCONNECT_GRACE_MS = 3_000;
 
@@ -104,11 +103,9 @@ export class BirthdayPeerSession {
   private probePc: RTCPeerConnection | null = null;
   private probes: BirthdayProbeEntry[] = [];
   private offerMeta: ParsedOfferMeta | null = null;
-  private offersSentAtMs = 0;
   private pendingHostReady: BirthdayHostReadySignal | null = null;
   private dialing = false;
   private winner: BirthdayProbeEntry | null = null;
-  private dialTimer: ReturnType<typeof setTimeout> | null = null;
   private disconnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
@@ -157,7 +154,6 @@ export class BirthdayPeerSession {
         ufrag,
         pwd,
       }));
-      this.offersSentAtMs = Date.now();
       this.callbacks.onLocalSignal({
         kind: 'birthday_offers',
         clientIp: ipv4Info.clientIp,
@@ -302,8 +298,11 @@ export class BirthdayPeerSession {
         if (!ports.includes(port) && ports.length < P2P_BIRTHDAY_MAX_OBSERVED_PORTS) {
           ports.push(port);
         }
-        if (ports.length >= 2 && !settleTimer) {
+        if (ports.length >= 2) {
+          if (settleTimer) clearTimeout(settleTimer);
           settleTimer = setTimeout(finish, STUN_DISCOVERY_SETTLE_MS);
+        } else if (!settleTimer) {
+          settleTimer = setTimeout(finish, STUN_DISCOVERY_FIRST_SETTLE_MS);
         }
       };
 
@@ -413,39 +412,31 @@ export class BirthdayPeerSession {
       maxMessageSize: this.offerMeta.maxMessageSize,
     });
 
-    let cursor = 0;
+    // Dial in Promise-chained batches without setTimeout so background-tab timer
+    // throttling never stretches 96 probes past the ICE negotiation window.
+    const snapshot = [...this.probes];
     let failedCount = 0;
-    const totalProbes = this.probes.length;
-    const dialBatch = () => {
-      this.dialTimer = null;
-      if (this.closed || this.winner) return;
-      const end = Math.min(cursor + DIAL_BATCH_SIZE, this.probes.length);
-      for (let i = cursor; i < end; i += 1) {
-        const entry = this.probes[i];
-        void entry.pc.setRemoteDescription({ type: 'answer', sdp: answerSdp }).catch(() => {
-          failedCount += 1;
-          if (!this.closed && !this.winner && failedCount >= totalProbes) {
-            this.fail('ice_failed');
-          }
-        });
+    void (async () => {
+      for (let i = 0; i < snapshot.length && !this.closed && !this.winner; i += DIAL_BATCH_SIZE) {
+        const batch = snapshot.slice(i, i + DIAL_BATCH_SIZE);
+        await Promise.all(
+          batch.map((entry) =>
+            entry.pc.setRemoteDescription({ type: 'answer', sdp: answerSdp }).catch(() => {
+              failedCount += 1;
+            }),
+          ),
+        );
       }
-      cursor = end;
-      if (cursor < this.probes.length) {
-        this.dialTimer = setTimeout(dialBatch, DIAL_BATCH_INTERVAL_MS);
+      if (!this.closed && !this.winner && snapshot.length > 0 && failedCount >= snapshot.length) {
+        this.fail('ice_failed');
       }
-    };
-    const elapsed = this.offersSentAtMs > 0 ? Date.now() - this.offersSentAtMs : 0;
-    const waitMs = Math.max(0, DIAL_AFTER_OFFERS_DELAY_MS - elapsed);
-    if (waitMs > 0) this.dialTimer = setTimeout(dialBatch, waitMs);
-    else dialBatch();
+    })();
   }
 
   private promoteWinner(entry: BirthdayProbeEntry): void {
-    if (this.closed) return;
-    if (this.winner) return;
+    if (this.closed || this.winner) return;
     this.winner = entry;
-    if (this.dialTimer) clearTimeout(this.dialTimer);
-    this.dialTimer = null;
+    this.callbacks.onProgress?.();
     for (const other of this.probes) {
       if (other !== entry) closePcQuietly(other.pc, other.dc);
     }
@@ -486,8 +477,6 @@ export class BirthdayPeerSession {
   }
 
   private clearTimers(): void {
-    if (this.dialTimer) clearTimeout(this.dialTimer);
-    this.dialTimer = null;
     this.clearDisconnectGrace();
   }
 

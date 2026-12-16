@@ -319,46 +319,54 @@ export class P2pTransport {
       return;
     }
 
-    this.iceTimeoutTimer = setTimeout(() => {
-      this.iceTimeoutTimer = null;
-      if (!this.matchesAttempt(bootstrap) || this.mode === 'direct') return;
-      if (this.channelAuthenticated) this.failAttempt('cutover_failed');
-      else if (this.peer?.getRawLocalCandidateCount() === 0 && this.peer.hasGatheringCompleted()) {
-        this.failAttempt('webrtc_blocked');
-      } else {
-        this.failAttempt('timeout');
-      }
-    }, P2P_ICE_TIMEOUT_MS);
+    const armIceTimeout = (ms: number) => {
+      if (this.iceTimeoutTimer) clearTimeout(this.iceTimeoutTimer);
+      this.iceTimeoutTimer = setTimeout(() => {
+        this.iceTimeoutTimer = null;
+        if (!this.matchesAttempt(bootstrap) || this.mode === 'direct') return;
+        const blocked =
+          this.peer?.getRawLocalCandidateCount() === 0 && this.peer.hasGatheringCompleted();
+        this.failAttempt(
+          this.channelAuthenticated ? 'cutover_failed' : blocked ? 'webrtc_blocked' : 'timeout',
+        );
+      }, ms);
+    };
+    armIceTimeout(P2P_ICE_TIMEOUT_MS);
 
     const PeerCtor =
       bootstrap.strategy === 'birthday_punch' ? BirthdayPeerSession : WebRtcPeerSession;
-    const peer = new PeerCtor(ctor, sanitizeIceServers(bootstrap.iceServers), {
-      onLocalSignal: (signal) => {
-        if (this.peer === peer && this.matchesAttempt(bootstrap)) {
-          this.callbacks.sendRelaySignal(bootstrap.sessionId, bootstrap.attemptId, signal);
-        }
+    const isActive = () => this.peer === peer && this.matchesAttempt(bootstrap);
+    const peer: WebRtcPeerSession | BirthdayPeerSession = new PeerCtor(
+      ctor,
+      sanitizeIceServers(bootstrap.iceServers),
+      {
+        onLocalSignal: (signal) => {
+          if (isActive())
+            this.callbacks.sendRelaySignal(bootstrap.sessionId, bootstrap.attemptId, signal);
+        },
+        onProgress: () => {
+          if (isActive() && this.mode !== 'direct') armIceTimeout(8_000);
+        },
+        onChannelOpen: () => {
+          if (!isActive()) return;
+          const ok = peer.sendFrame(
+            encodeP2pJson({
+              type: 'p2p_hello',
+              sessionId: bootstrap.sessionId,
+              attemptId: bootstrap.attemptId,
+              token: bootstrap.token,
+            }),
+          );
+          if (!ok) this.failAttempt('disconnected');
+        },
+        onFrame: (frame) => {
+          if (isActive()) this.handleDirectFrame(frame, bootstrap);
+        },
+        onFailure: (reason) => {
+          if (this.peer === peer) this.failAttempt(reason);
+        },
       },
-      onChannelOpen: () => {
-        if (this.peer !== peer || !this.matchesAttempt(bootstrap)) return;
-        const ok = peer.sendFrame(
-          encodeP2pJson({
-            type: 'p2p_hello',
-            sessionId: bootstrap.sessionId,
-            attemptId: bootstrap.attemptId,
-            token: bootstrap.token,
-          }),
-        );
-        if (!ok) this.failAttempt('disconnected');
-      },
-      onFrame: (frame) => {
-        if (this.peer === peer && this.matchesAttempt(bootstrap)) {
-          this.handleDirectFrame(frame, bootstrap);
-        }
-      },
-      onFailure: (reason) => {
-        if (this.peer === peer) this.failAttempt(reason);
-      },
-    });
+    );
 
     this.peer = peer;
     void peer.start();
@@ -463,23 +471,18 @@ export class P2pTransport {
     );
   }
 
-  private sessionMeta(): Partial<P2pTransportDetails> {
-    return {
-      ...(this.activeHostNatType ? { hostNatType: this.activeHostNatType } : {}),
-      ...(this.activeStrategy ? { strategy: this.activeStrategy } : {}),
-    };
-  }
+  private sessionMeta = (): Partial<P2pTransportDetails> => ({
+    ...(this.activeHostNatType ? { hostNatType: this.activeHostNatType } : {}),
+    ...(this.activeStrategy ? { strategy: this.activeStrategy } : {}),
+  });
 
   private resetActiveAttempt(): void {
     this.clearAttemptTimers();
-    const peer = this.peer;
+    this.peer?.close();
     this.peer = null;
-    peer?.close();
-    this.activeSessionId = null;
-    this.activeAttemptId = null;
+    this.activeSessionId = this.activeAttemptId = null;
     this.pendingSignalsBeforeStart = [];
-    this.attemptInFlight = false;
-    this.channelAuthenticated = false;
+    this.attemptInFlight = this.channelAuthenticated = false;
   }
 
   private updateState(mode: TransportMode, details: P2pTransportDetails = {}): void {
@@ -492,7 +495,6 @@ export class P2pTransport {
   private clearAttemptTimers(): void {
     if (this.startDelayTimer) clearTimeout(this.startDelayTimer);
     if (this.iceTimeoutTimer) clearTimeout(this.iceTimeoutTimer);
-    this.startDelayTimer = null;
-    this.iceTimeoutTimer = null;
+    this.startDelayTimer = this.iceTimeoutTimer = null;
   }
 }
