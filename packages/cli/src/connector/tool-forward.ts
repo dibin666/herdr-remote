@@ -23,15 +23,31 @@ import {
 } from 'herdr-remote-relay/protocol';
 import { randomToken } from 'herdr-remote-relay/state';
 import { cliEntryPoint } from '../keepalive/environment.js';
+import {
+  TOOL_ENDPOINT_ENV,
+  TOOL_LOOPBACK_HOST,
+  TOOL_SOCKET_ENV,
+  TOOL_STREAM_ENV,
+  generateToolToken,
+  publishToolEndpoint,
+  toolTokenMatches,
+} from './tool-endpoint.js';
 
-/** The window a Herdr client belongs to, as its stand-ins see it. */
-export const TOOL_STREAM_ENV = 'HERDR_REMOTE_TOOL_STREAM';
-/** Where the stand-ins reach this listener. */
-export const TOOL_SOCKET_ENV = 'HERDR_REMOTE_TOOL_SOCKET';
 /** What Herdr runs to open a link: `xdg-open` on Linux, `open` on macOS. */
 const OPENERS = ['xdg-open', 'open'];
-/** The clipboard commands each window's Herdr client is offered instead. */
+/** The clipboard commands each window's Herdr client is offered instead on POSIX. */
 const CLIPBOARD_TOOLS = ['wl-copy', 'wl-paste', 'xclip', 'xsel', 'pbcopy', 'pbpaste'];
+/** Link-opener stand-ins placed on PATH on Windows (`.cmd` plus Git Bash shims). */
+const WINDOWS_OPENERS = ['open-link', 'xdg-open', 'open'];
+/** Clipboard stand-ins placed on PATH on Windows (`.cmd` plus Git Bash shims). */
+const WINDOWS_CLIPBOARD_TOOLS = [
+  'clip',
+  'pbcopy',
+  'pbpaste',
+  'get-clipboard',
+  'set-clipboard',
+  'win32yank',
+];
 /**
  * A request is one link, or one clipboard payload plus JSON envelope; past
  * this it is not one either way.
@@ -45,7 +61,7 @@ const MAX_REQUEST_BYTES = CLIPBOARD_TEXT_MAX_CHARS + 256 * 1_024;
 const CLIPBOARD_READ_REPLY_MS = 5_000;
 
 export interface ToolForwardOptions {
-  /** The state directory: the stand-ins and the socket live under it. */
+  /** The state directory: the stand-ins and socket or endpoint live under it. */
   directory: string;
   node?: string;
   entry?: string;
@@ -61,20 +77,39 @@ function posixQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
+function cmdQuote(value: string): string {
+  if (/[\r\n"]/.test(value)) {
+    throw new Error('Windows shim argument contains unsupported characters.');
+  }
+  return `"${value.replaceAll('%', '%%')}"`;
+}
+
 /** A stand-in that runs `herdr-remote <command> <itself> <args…>`. */
 export function shimScript(node: string, entry: string, command: string): string {
   return `#!/bin/sh\nexec ${posixQuote(node)} ${posixQuote(entry)} ${posixQuote(command)} "$0" "$@"\n`;
 }
 
+/** A Windows `.cmd` stand-in that runs `herdr-remote <command> <itself> <args…>`. */
+export function windowsShimScript(node: string, entry: string, command: string): string {
+  return `@echo off\r\n${cmdQuote(node)} ${cmdQuote(entry)} ${cmdQuote(command)} "%~f0" %*\r\nexit /b %ERRORLEVEL%\r\n`;
+}
+
+function windowsPosixShimScript(node: string, entry: string, command: string): string {
+  // Git Bash and MSYS2 shells read forward slashes cleanly in exec paths.
+  return shimScript(node.replaceAll('\\', '/'), entry.replaceAll('\\', '/'), command);
+}
+
 export class ToolForward {
   readonly shimDir: string;
   readonly socketPath: string;
+  readonly endpointPath: string;
   private readonly send: (payload: unknown) => void;
   private readonly hasStream: (streamId: string) => boolean;
   private readonly node: string;
   private readonly entry: string;
-  private readonly supported: boolean;
+  private readonly isWindows: boolean;
   private server: net.Server | null = null;
+  private authToken: string | null = null;
   /** The relay hands a link to the window that clicked it; older ones drop it. */
   private relayOpensLinks = false;
   /** The relay routes clipboard requests to the window that owns the stream. */
@@ -94,13 +129,12 @@ export class ToolForward {
   ) {
     this.shimDir = path.join(directory, 'tool-shims');
     this.socketPath = path.join(directory, 'tools.sock');
+    this.endpointPath = path.join(directory, 'tools-endpoint.json');
     this.send = send;
     this.hasStream = hasStream;
     this.node = node;
     this.entry = entry;
-    // The stand-ins and their unix socket are posix; Windows keeps its own
-    // link and clipboard handling.
-    this.supported = platform !== 'win32';
+    this.isWindows = platform === 'win32';
   }
 
   /**
@@ -115,33 +149,49 @@ export class ToolForward {
     if (this.relayOpensLinks || this.relayForwardsClipboard) this.start();
   }
 
+  private shimFiles(): Map<string, string> {
+    const files = new Map<string, string>();
+    if (!this.isWindows) {
+      if (this.relayOpensLinks) {
+        for (const name of OPENERS) files.set(name, shimScript(this.node, this.entry, 'open-link'));
+      }
+      if (this.relayForwardsClipboard) {
+        for (const name of CLIPBOARD_TOOLS)
+          files.set(name, shimScript(this.node, this.entry, 'clipboard'));
+      }
+      return files;
+    }
+    const addWindowsTool = (name: string, command: string) => {
+      files.set(`${name}.cmd`, windowsShimScript(this.node, this.entry, command));
+      // Companion extensionless script so Git Bash / MSYS2 resolves the same tools.
+      files.set(name, windowsPosixShimScript(this.node, this.entry, command));
+    };
+    if (this.relayOpensLinks) {
+      for (const name of WINDOWS_OPENERS) addWindowsTool(name, 'open-link');
+    }
+    if (this.relayForwardsClipboard) {
+      for (const name of WINDOWS_CLIPBOARD_TOOLS) addWindowsTool(name, 'clipboard');
+    }
+    return files;
+  }
+
   /** Write the stand-ins for what the relay takes, and listen; idempotent. */
   private start(): void {
-    if (!this.supported) return;
     try {
       fs.mkdirSync(this.shimDir, { recursive: true, mode: 0o700 });
-      const tools = new Map<string, string>();
-      if (this.relayOpensLinks) for (const name of OPENERS) tools.set(name, 'open-link');
-      if (this.relayForwardsClipboard)
-        for (const name of CLIPBOARD_TOOLS) tools.set(name, 'clipboard');
+      const files = this.shimFiles();
       for (const file of fs.readdirSync(this.shimDir)) {
-        if (!tools.has(file)) fs.rmSync(path.join(this.shimDir, file), { force: true });
+        if (!files.has(file)) fs.rmSync(path.join(this.shimDir, file), { force: true });
       }
-      for (const [name, command] of tools) {
-        fs.writeFileSync(
-          path.join(this.shimDir, name),
-          shimScript(this.node, this.entry, command),
-          {
-            mode: 0o755,
-          },
-        );
+      for (const [name, content] of files) {
+        fs.writeFileSync(path.join(this.shimDir, name), content, { mode: 0o755 });
       }
       // A listener already bound keeps its path: start() runs on every
       // host_ready, and removing the file of a live socket leaves it bound to
       // an unlinked inode — stand-ins would then find nothing to reach.
       if (this.server) return;
-      // The connector holds the host lock, so a socket left here is a dead one's.
-      fs.rmSync(this.socketPath, { force: true });
+      // The connector holds the host lock, so a file left here is a dead one's.
+      fs.rmSync(this.isWindows ? this.endpointPath : this.socketPath, { force: true });
     } catch (error) {
       process.stderr.write(
         `herdr-remote host connector: links and clipboard will act on this workstation: ${(error as Error).message}\n`,
@@ -153,8 +203,34 @@ export class ToolForward {
       process.stderr.write(
         `herdr-remote host connector: links and clipboard will act on this workstation: ${error.message}\n`,
       );
-      if (this.server === server) this.server = null;
+      if (this.server === server) {
+        this.server = null;
+        this.authToken = null;
+      }
     });
+    if (this.isWindows) {
+      const token = generateToolToken();
+      this.server = server;
+      this.authToken = token;
+      server.listen(0, TOOL_LOOPBACK_HOST, () => {
+        if (this.server !== server) return;
+        const address = server.address();
+        if (!address || typeof address === 'string') return;
+        try {
+          publishToolEndpoint(this.endpointPath, address.port, token);
+        } catch (error) {
+          process.stderr.write(
+            `herdr-remote host connector: links and clipboard will act on this workstation: ${(error as Error).message}\n`,
+          );
+          server.close();
+          if (this.server === server) {
+            this.server = null;
+            this.authToken = null;
+          }
+        }
+      });
+      return;
+    }
     server.listen(this.socketPath, () => {
       try {
         fs.chmodSync(this.socketPath, 0o600);
@@ -168,6 +244,14 @@ export class ToolForward {
   stop(): void {
     this.server?.close();
     this.server = null;
+    this.authToken = null;
+    if (this.isWindows) {
+      try {
+        fs.rmSync(this.endpointPath, { force: true });
+      } catch {
+        // A missing or locked endpoint file is replaced on the next start.
+      }
+    }
     for (const [, pending] of this.pendingReads) {
       clearTimeout(pending.timer);
       pending.resolve({ ok: false });
@@ -181,12 +265,17 @@ export class ToolForward {
    * opens links and clips the way it always has. A stand-in that cannot reach
    * the listener does the same.
    */
-  env(streamId: string, searchPath = process.env.PATH || ''): Record<string, string> {
+  env(streamId: string, searchPath?: string): Record<string, string> {
     if (!this.server || (!this.relayOpensLinks && !this.relayForwardsClipboard)) return {};
+    const delimiter = this.isWindows ? path.win32.delimiter : path.posix.delimiter;
+    const currentPath =
+      searchPath !== undefined ? searchPath : process.env.PATH || process.env.Path || '';
     return {
-      PATH: searchPath ? `${this.shimDir}${path.delimiter}${searchPath}` : this.shimDir,
+      PATH: currentPath ? `${this.shimDir}${delimiter}${currentPath}` : this.shimDir,
       [TOOL_STREAM_ENV]: streamId,
-      [TOOL_SOCKET_ENV]: this.socketPath,
+      ...(this.isWindows
+        ? { [TOOL_ENDPOINT_ENV]: this.endpointPath }
+        : { [TOOL_SOCKET_ENV]: this.socketPath }),
     };
   }
 
@@ -214,7 +303,8 @@ export class ToolForward {
       const end = buffered.indexOf('\n');
       if (end < 0 && buffered.length <= MAX_REQUEST_BYTES) return;
       socket.removeAllListeners('data');
-      void this.reply(socket, end >= 0 ? buffered.slice(0, end) : null);
+      const line = end >= 0 && end <= MAX_REQUEST_BYTES ? buffered.slice(0, end) : null;
+      void this.reply(socket, line);
     });
   }
 
@@ -239,10 +329,19 @@ export class ToolForward {
     line: string,
     socket: net.Socket,
   ): Promise<{ ok: boolean; text?: string }> | { ok: boolean; text?: string } {
-    let request: { stream?: unknown; kind?: unknown; url?: unknown; text?: unknown };
+    let request: {
+      token?: unknown;
+      stream?: unknown;
+      kind?: unknown;
+      url?: unknown;
+      text?: unknown;
+    };
     try {
       request = JSON.parse(line);
     } catch {
+      return { ok: false };
+    }
+    if (this.isWindows && !toolTokenMatches(this.authToken, request.token)) {
       return { ok: false };
     }
     const stream = request.stream;

@@ -1,6 +1,7 @@
-// `herdr-remote clipboard`: what the `wl-copy`, `wl-paste`, `xclip`, `xsel`,
-// `pbcopy` and `pbpaste` stand-ins of `tool-forward.ts` run when a browser
-// window's Herdr client reads or writes the clipboard.
+// `herdr-remote clipboard`: what the clipboard stand-ins of `tool-forward.ts`
+// (`wl-copy`, `wl-paste`, `xclip`, `xsel`, `pbcopy`, `pbpaste` on POSIX;
+// `clip`, `pbcopy`, `pbpaste`, `get-clipboard`, `set-clipboard`, `win32yank` on
+// Windows) run when a browser window's Herdr client reads or writes the clipboard.
 //
 // A text write goes to the host connector, which sends it to the window's own
 // clipboard. A text read asks the connector for that window's clipboard and
@@ -8,11 +9,20 @@
 // target, a connector that is gone or did not take it — runs the real
 // command, so the workstation's clipboard still does everything it used to.
 
-import net from 'node:net';
 import path from 'node:path';
 import { CLIPBOARD_TEXT_MAX_CHARS } from 'herdr-remote-relay/protocol';
-import { type Connect, request, type Run, runCommand, runReal } from './shim-runner.js';
-import { TOOL_SOCKET_ENV, TOOL_STREAM_ENV } from './tool-forward.js';
+import {
+  type Connect,
+  type Run,
+  defaultConnect,
+  findRealExecutable,
+  readEnv,
+  request,
+  resolveToolTarget,
+  runCommand,
+  runReal,
+} from './shim-runner.js';
+import { TOOL_STREAM_ENV } from './tool-endpoint.js';
 
 /** Clipboard writes feel instant or they never went. */
 const WRITE_TIMEOUT_MS = 2_000;
@@ -40,17 +50,58 @@ function typeArg(args: string[]): string | null {
 const isTextTarget = (target: string | null) =>
   target === null || target.startsWith('text/') || target === 'UTF8_STRING' || target === 'STRING';
 
+function normalizeToolName(tool: string): string {
+  return path.win32
+    .basename(tool)
+    .toLowerCase()
+    .replace(/\.(cmd|bat|exe)$/i, '');
+}
+
 /**
  * What the invocation means, or null to run the real command. Only shapes the
  * forward path understands are claimed; primary/secondary selections, image
  * targets and service modes all keep acting on the workstation's clipboard.
  */
 export function clipboardOp(tool: string, args: string[]): 'read' | 'write' | 'clear' | null {
-  switch (tool) {
+  switch (normalizeToolName(tool)) {
     case 'pbcopy':
       return 'write';
     case 'pbpaste':
       return 'read';
+    case 'clip':
+      // Windows clip.exe accepts no operational arguments (only /? for help).
+      return args.length === 0 ? 'write' : null;
+    case 'set-clipboard':
+      // Claim stdin writes only; PowerShell flags like -Path or -Value stay local.
+      return args.length === 0 ? 'write' : null;
+    case 'get-clipboard': {
+      for (let i = 0; i < args.length; i += 1) {
+        const arg = args[i].toLowerCase();
+        if (arg === '-raw') continue;
+        if (arg === '-format') {
+          if (i + 1 >= args.length || args[i + 1].toLowerCase() !== 'text') return null;
+          i += 1;
+          continue;
+        }
+        return null;
+      }
+      return 'read';
+    }
+    case 'win32yank': {
+      let op: 'read' | 'write' | null = null;
+      for (const arg of args) {
+        if (arg === '-i') {
+          if (op && op !== 'write') return null;
+          op = 'write';
+        } else if (arg === '-o') {
+          if (op && op !== 'read') return null;
+          op = 'read';
+        } else if (arg !== '--crlf' && arg !== '--lf') {
+          return null;
+        }
+      }
+      return op;
+    }
     case 'wl-copy':
       if (hasFlag(args, '-p', '--primary')) return null;
       if (hasFlag(args, '-c', '--clear')) return 'clear';
@@ -81,6 +132,46 @@ export function clipboardOp(tool: string, args: string[]): 'read' | 'write' | 'c
   }
 }
 
+function windowsPowerShell(restPath: string, env: NodeJS.ProcessEnv): string {
+  const onPath = findRealExecutable('powershell', restPath, env, 'win32');
+  if (onPath) return onPath;
+  const root = readEnv(env, 'SystemRoot', 'win32') || readEnv(env, 'WINDIR', 'win32');
+  if (root) {
+    return path.win32.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  }
+  return 'powershell.exe';
+}
+
+function runWindowsClipboardFallback(
+  toolName: string,
+  op: 'read' | 'write' | 'clear',
+  restPath: string,
+  env: NodeJS.ProcessEnv,
+  run: Run,
+  input?: string,
+): number | null {
+  const normalized = normalizeToolName(toolName);
+  if (
+    (normalized === 'pbcopy' || normalized === 'set-clipboard' || normalized === 'win32yank') &&
+    (op === 'write' || op === 'clear')
+  ) {
+    const clip = findRealExecutable('clip', restPath, env, 'win32');
+    if (!clip) return null;
+    return run(clip, [], env, input ?? '');
+  }
+  if (
+    (normalized === 'pbpaste' || normalized === 'get-clipboard' || normalized === 'win32yank') &&
+    op === 'read'
+  ) {
+    return run(
+      windowsPowerShell(restPath, env),
+      ['-NoProfile', '-NonInteractive', '-Command', 'Get-Clipboard -Raw'],
+      env,
+    );
+  }
+  return null;
+}
+
 async function readAll(stream: NodeJS.ReadableStream): Promise<string> {
   let data = '';
   stream.setEncoding('utf8');
@@ -94,27 +185,29 @@ export async function runClipboardShim(
     env = process.env,
     stdin = process.stdin,
     stdout = process.stdout,
-    connect = net.connect as Connect,
+    connect = defaultConnect,
     run = runCommand,
+    platform = process.platform,
   }: {
     env?: NodeJS.ProcessEnv;
     stdin?: NodeJS.ReadableStream;
     stdout?: NodeJS.WritableStream;
     connect?: Connect;
     run?: Run;
+    platform?: NodeJS.Platform;
   } = {},
 ): Promise<number> {
   const [shim, ...args] = argv;
   if (!shim) return 2;
-  const op = clipboardOp(path.basename(shim), args);
-  if (!op) return runReal(shim, args, env, run);
-  const stream = env[TOOL_STREAM_ENV];
-  const socketPath = env[TOOL_SOCKET_ENV];
+  const op = clipboardOp(path.win32.basename(shim), args);
+  if (!op) return runReal(shim, args, env, run, { platform });
+  const stream = readEnv(env, TOOL_STREAM_ENV, platform);
+  const target = resolveToolTarget(env, platform);
   if (op === 'write' || op === 'clear') {
     const text = op === 'clear' ? '' : await readAll(stdin);
-    if (stream && socketPath && text.length <= CLIPBOARD_TEXT_MAX_CHARS) {
+    if (stream && target && text.length <= CLIPBOARD_TEXT_MAX_CHARS) {
       const reply = await request(
-        socketPath,
+        target,
         { stream, kind: 'clipboard_write', text },
         WRITE_TIMEOUT_MS,
         connect,
@@ -123,11 +216,18 @@ export async function runClipboardShim(
     }
     // The write still belongs on this workstation's clipboard then — with its
     // stdin, which the real command can no longer read itself.
-    return runReal(shim, args, env, run, text);
+    return runReal(shim, args, env, run, {
+      input: text,
+      platform,
+      fallback: ({ name, restPath, env: nextEnv }) =>
+        platform === 'win32'
+          ? runWindowsClipboardFallback(name, op, restPath, nextEnv, run, text)
+          : null,
+    });
   }
-  if (stream && socketPath) {
+  if (stream && target) {
     const reply = await request(
-      socketPath,
+      target,
       { stream, kind: 'clipboard_read' },
       READ_TIMEOUT_MS,
       connect,
@@ -137,5 +237,9 @@ export async function runClipboardShim(
       return 0;
     }
   }
-  return runReal(shim, args, env, run);
+  return runReal(shim, args, env, run, {
+    platform,
+    fallback: ({ name, restPath, env: nextEnv }) =>
+      platform === 'win32' ? runWindowsClipboardFallback(name, op, restPath, nextEnv, run) : null,
+  });
 }

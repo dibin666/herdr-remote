@@ -109,6 +109,22 @@ class PtySession {
     return Math.min(PtySession.MAX_DIMENSION, Math.max(PtySession.MIN_DIMENSION, numeric));
   }
 
+  static mergeEnv(
+    base: NodeJS.ProcessEnv,
+    extra: Record<string, string>,
+    platform: NodeJS.Platform = process.platform,
+  ): Record<string, string> {
+    const merged = { ...base } as Record<string, string>;
+    if (platform === 'win32') {
+      // Windows often keys PATH as `Path`; drop case-variants before overlaying.
+      const extraUpper = new Set(Object.keys(extra).map((key) => key.toUpperCase()));
+      for (const key of Object.keys(merged)) {
+        if (extraUpper.has(key.toUpperCase())) delete merged[key];
+      }
+    }
+    return { ...merged, ...extra };
+  }
+
   start({ cols, rows, onData, onExit }: PtyStartOptions): this {
     if (this.terminal) throw new Error('PTY session already started');
     // The Herdr UI needs the bundled ConPTY's Kitty and mouse reporting.
@@ -117,7 +133,7 @@ class PtySession {
       cols: PtySession.clampDimension(cols, PtySession.DEFAULT_COLS),
       rows: PtySession.clampDimension(rows, PtySession.DEFAULT_ROWS),
       cwd: this.cwd,
-      env: { ...PtySession.childEnv(this.socketPath), ...this.extraEnv } as Record<string, string>,
+      env: PtySession.mergeEnv(PtySession.childEnv(this.socketPath), this.extraEnv, this.platform),
       ...(this.platform === 'win32'
         ? this.fastWindowsPty
           ? { useConpty: false }

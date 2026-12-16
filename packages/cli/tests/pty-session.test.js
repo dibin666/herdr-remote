@@ -105,6 +105,19 @@ test('the Herdr client is not told it draws in the terminal that started herdr-r
   }
 });
 
+test('Windows PTY env merge replaces case-variant Path with updated PATH', () => {
+  const merged = PtySession.mergeEnv(
+    { Path: 'C:\\Windows\\System32', ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    { PATH: 'C:\\shims;C:\\Windows\\System32', HERDR_REMOTE_TOOL_STREAM: 'session-1' },
+    'win32',
+  );
+
+  assert.equal(merged.PATH, 'C:\\shims;C:\\Windows\\System32');
+  assert.equal(Object.hasOwn(merged, 'Path'), false);
+  assert.equal(merged.ComSpec, 'C:\\Windows\\System32\\cmd.exe');
+  assert.equal(merged.HERDR_REMOTE_TOOL_STREAM, 'session-1');
+});
+
 test('PTY sessions run a real terminal child with plugin context removed', async (t) => {
   const output = [];
   const session = new PtySession({

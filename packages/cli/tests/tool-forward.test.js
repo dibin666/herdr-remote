@@ -114,7 +114,8 @@ test.runIf(unix)('a relay that cannot take tools leaves them on this workstation
     () => {},
     () => true,
   );
-  windows.setRelayCapabilities(['open_link', 'clipboard_forward']);
+  t.onTestFinished(() => windows.stop());
+  windows.setRelayCapabilities(null);
   assert.deepEqual(windows.env('session-1', 'C:\\bin'), {});
 
   // A connection to the relay that has gone takes the tools with it.
