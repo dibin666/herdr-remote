@@ -100,7 +100,13 @@ export type Status = {
   logsHint: string;
 };
 
-export type Pairing = { code: string; pairUrl: string; expiresAt: number; hostId: string };
+export type Pairing = {
+  code: string;
+  pairUrl: string;
+  expiresAt: number;
+  hostId: string;
+  e2eeBound?: boolean;
+};
 
 export type { UpdateCheck } from '../updater.js';
 export {

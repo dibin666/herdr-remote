@@ -34,6 +34,8 @@ export interface StoredSettings {
   wsUrl: string;
   token: string;
   pairCode: string;
+  /** Optional 256-bit base64url PSK from `#e2ee=` pairing fragment (never sent to relay). */
+  e2eeKey: string;
   clientId: string;
   autoReconnect: boolean;
   profiles: ConnectionProfile[];
@@ -127,6 +129,7 @@ export function getDefaultSettings(): StoredSettings {
     wsUrl: WS_CLIENT_PATH,
     token: '',
     pairCode: '',
+    e2eeKey: '',
     clientId: generateClientId(),
     autoReconnect: true,
     profiles: [],
@@ -171,6 +174,7 @@ const CONNECTION_KEYS: Array<keyof StoredSettings> = [
   'wsUrl',
   'token',
   'pairCode',
+  'e2eeKey',
   'autoReconnect',
 ];
 
@@ -323,6 +327,7 @@ export function loadSettings(): StoredSettings {
       (typeof localData.wsUrl === 'string' ? localData.wsUrl : defaults.wsUrl),
     token: activeProfile?.token || '',
     pairCode: activeProfile?.pairCode || '',
+    e2eeKey: activeProfile?.e2eeKey || '',
     autoReconnect: activeProfile?.autoReconnect ?? defaults.autoReconnect,
     profiles: normalizedProfiles.profiles,
     activeProfileId,
@@ -424,6 +429,7 @@ export function saveSettings(updates: Partial<StoredSettings>): StoredSettings {
     candidate.wsUrl = next.wsUrl;
     candidate.token = next.token;
     candidate.pairCode = next.pairCode || undefined;
+    candidate.e2eeKey = next.e2eeKey || undefined;
     candidate.autoReconnect = next.autoReconnect;
     candidate.lastUsedAt = Date.now();
     const cleaned = cleanProfile(candidate, Math.max(activeIndex, 0));
@@ -445,6 +451,7 @@ export function saveSettings(updates: Partial<StoredSettings>): StoredSettings {
   next.wsUrl = activeProfile?.wsUrl || next.wsUrl || WS_CLIENT_PATH;
   next.token = activeProfile?.token || '';
   next.pairCode = activeProfile?.pairCode || '';
+  next.e2eeKey = activeProfile?.e2eeKey || '';
   next.autoReconnect = activeProfile?.autoReconnect ?? next.autoReconnect;
 
   const profileIds = profiles.map((profile) => profile.id);

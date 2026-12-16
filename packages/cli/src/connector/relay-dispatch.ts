@@ -4,6 +4,7 @@
 import type { HostReadyP2pConfig, RelayToHostMessage } from 'herdr-remote-relay/protocol';
 import type { PasteUploads } from '../pasted-files.js';
 import { openAdminTabFor } from './admin-tab.js';
+import type { HostE2eeManager } from './e2ee.js';
 import type { FontServer } from './font-server.js';
 import type { HostFiles } from './host-files.js';
 import { runPaneActionFor } from './pane-action.js';
@@ -27,6 +28,7 @@ export interface RelayMessageTargets {
   files: HostFiles;
   pasteUploads: PasteUploads;
   tools: ToolForward;
+  e2ee: HostE2eeManager;
   p2p: P2pPeers;
   p2pDispatch: P2pClientDispatcher;
   onAuthFailure(): void;
@@ -78,6 +80,7 @@ export function dispatchRelayMessage(
     case 'session_stop': {
       const streamId = streamOf(message);
       if (streamId) {
+        targets.e2ee.drop(streamId);
         targets.p2p.drop(streamId);
         targets.p2pDispatch.drop(streamId);
         targets.sessions.stop(streamId);
@@ -86,6 +89,12 @@ export function dispatchRelayMessage(
       targets.files.drop(streamId);
       return undefined;
     }
+    case 'e2ee_ack':
+      targets.e2ee.handleAck(message);
+      return undefined;
+    case 'e2ee_msg':
+      targets.e2ee.handleRelayMsg(message);
+      return undefined;
     case 'p2p_probe_result':
       targets.p2p.handleProbeResult(message);
       return undefined;

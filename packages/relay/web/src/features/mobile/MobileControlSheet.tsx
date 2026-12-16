@@ -64,6 +64,7 @@ export const MobileControlSheet: React.FC<MobileControlSheetProps> = ({
     transportMode,
     transportDetails,
     p2pSupported,
+    e2ee,
     retryP2p,
     connect,
   } = useConnection();
@@ -78,6 +79,7 @@ export const MobileControlSheet: React.FC<MobileControlSheetProps> = ({
     transportDetails,
     t,
     transportMode === 'relay' && p2pSupported,
+    e2ee,
   );
   const [detailsOpen, setDetailsOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -331,6 +333,18 @@ export const MobileControlSheet: React.FC<MobileControlSheetProps> = ({
                 </button>
               ) : null}
             </div>
+            {e2ee.active && transportMode !== 'direct' && e2ee.fingerprint ? (
+              <div className={detailRowClass} data-testid="mobile-e2ee-details">
+                {detailWords(
+                  t('transport.e2eeLabel'),
+                  `🔒 ${
+                    e2ee.pskBound
+                      ? t('transport.e2eeActiveBound', { fingerprint: e2ee.fingerprint })
+                      : t('transport.e2eeActive', { fingerprint: e2ee.fingerprint })
+                  }`,
+                )}
+              </div>
+            ) : null}
             {/* Only the row that copies is a button; the host is just text. */}
             {hostId ? (
               <div className={detailRowClass}>{detailWords(t('common.host'), hostId)}</div>

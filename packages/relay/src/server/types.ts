@@ -44,6 +44,8 @@ interface ClientSession {
   p2pSuccessAttemptId?: string;
   /** `attemptId:reason` already counted as a P2P fallback. */
   p2pFallbackKey?: string;
+  /** True when both host and browser negotiated relay E2EE for this stream. */
+  e2ee: boolean;
 }
 
 /** A connected workstation. */
@@ -69,6 +71,8 @@ export interface RelayHost {
   paneReply: boolean;
   /** The host supports direct WebRTC DataChannel sessions. */
   p2pWebrtc: boolean;
+  /** The host supports optional relay end-to-end encryption. */
+  relayE2ee: boolean;
   /** Relay-minted nonce used to authenticate AutoNAT v2 dial-back probes to this host. */
   p2pProbeNonce?: string;
   /** Latest sanitized NAT / reachability profile reported via `host_p2p_status`. */
@@ -120,6 +124,7 @@ export interface RelayClient {
   browserClientId: string | null;
   handoffCapable: boolean;
   p2pWebrtc: boolean;
+  relayE2ee: boolean;
   transportMode: TransportMode;
   p2pDetails?: P2pTransportDetails;
   p2pRetryWindow?: AttemptWindow;

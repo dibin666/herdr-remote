@@ -70,6 +70,8 @@ const en = {
   'pair.working': 'Generating pairing code…',
   'pair.code': 'Pairing code',
   'pair.url': 'Access URL',
+  'pair.e2ee': 'Encryption',
+  'pair.e2eeBound': 'End-to-end encrypted (key bound to URL & QR)',
   'pair.expires': 'Expires in {minutes} (at {time})',
   'pair.expired': 'Code expired. Generate a new one.',
   'pair.instructions': 'Open URL and enter code to pair.',

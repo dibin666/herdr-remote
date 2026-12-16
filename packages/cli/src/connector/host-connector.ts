@@ -15,6 +15,7 @@ import { resolveSocketPath } from '../socket-discovery.js';
 import { resolveHostPalette } from '../terminal-palette.js';
 import { randomToken } from 'herdr-remote-relay/state';
 import { openAdminTabFor } from './admin-tab.js';
+import { HostE2eeManager, type HostE2eeOptions } from './e2ee.js';
 import { runPaneActionFor } from './pane-action.js';
 import { AgentWatch, type AgentWatchOptions } from './agent-watch.js';
 import { AgentWebhookDispatcher, type AgentWebhookDispatcherOptions } from './agent-webhook.js';
@@ -58,6 +59,8 @@ export type HostConnectorOptions = Partial<
     terminalPalette?: unknown;
     lockPath?: string;
     tools?: Partial<ToolForwardOptions>;
+    /** Optional Relay E2EE manager options (timeouts, PSK lookup override for tests). */
+    e2ee?: HostE2eeOptions;
     /** Direct WebRTC P2P options (enable/disable or test overrides). */
     p2p?: P2pPeersOptions;
     /** Notification dispatcher overrides for tests. */
@@ -90,6 +93,7 @@ export class HostConnector {
   readonly notifications: AgentWebhookDispatcher;
   readonly updates: UpdateReport;
   readonly tools: ToolForward;
+  readonly e2ee: HostE2eeManager;
   readonly p2p: P2pPeers;
   private readonly p2pDispatch: P2pClientDispatcher;
   ws: HostSocket | null = null;
@@ -172,7 +176,7 @@ export class HostConnector {
     this.tools = new ToolForward({ directory: stateDir(), ...options.tools }, send, (id) =>
       this.sessions.byStream.has(id),
     );
-    const paneActionCtx = {
+    const actionContext = {
       socketPath: this.socketPath,
       language: this.config.ui?.language,
       send,
@@ -183,17 +187,30 @@ export class HostConnector {
       files: this.files,
       pasteUploads: this.pasteUploads,
       tools: this.tools,
-      openAdminTab: (id) => openAdminTabFor(id, paneActionCtx),
+      openAdminTab: (id) => openAdminTabFor(id, actionContext),
       runPaneAction: (id, msg) =>
-        runPaneActionFor(id, { type: 'pane_action', ...msg }, paneActionCtx),
+        runPaneActionFor(id, { type: 'pane_action', ...msg }, actionContext),
       sendDirectJson: (id, payload) => this.p2p.sendDirectJson(id, payload),
     });
+    const sendRawFrame = (frame: Buffer) => {
+      if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(frame);
+    };
+    this.e2ee = new HostE2eeManager(
+      {
+        sendRawRelayJson: sendRelay,
+        sendRawRelayFrame: sendRawFrame,
+        resolveStreamIndex: (idx) => this.sessions.streamIndexToId.get(idx),
+        onDecryptedBinary: (streamId, bytes) => this.sessions.write({ streamId }, bytes),
+        onDecryptedJson: (streamId, rawText) => this.p2pDispatch.dispatch(streamId, rawText),
+      },
+      options.e2ee,
+    );
     this.p2p = new P2pPeers(
       {
-        sendRelayJson: sendRelay,
-        sendRelayFrame: (frame) => {
-          if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(frame);
-        },
+        sendRelayJson: (payload) => this.e2ee.sendRelayJson(payload),
+        sendRelayFrame: sendRawFrame,
+        sendRelayOutput: (streamId, payload, streamIndex) =>
+          this.e2ee.sendRelayOutput(streamId, payload, streamIndex),
         onClientBinary: (streamId, bytes) => this.sessions.write({ streamId }, bytes),
         onClientJson: (streamId, rawText) => this.p2pDispatch.dispatch(streamId, rawText),
         onClientBinaryChunk: (streamId, meta, data) =>
@@ -225,9 +242,7 @@ export class HostConnector {
   }
 
   start(): void {
-    if (!this.hostToken) {
-      throw new Error('RELAY_HOST_TOKEN is required');
-    }
+    if (!this.hostToken) throw new Error('RELAY_HOST_TOKEN is required');
     this.acquireLock();
     this.stopping = false;
     this.syncAgentWatch();
@@ -265,6 +280,7 @@ export class HostConnector {
     this.tools.setRelayCapabilities(undefined);
     this.files.stopAll();
     this.pasteUploads.stopAll();
+    this.e2ee.stopAll();
     this.p2p.stopAll();
     this.p2pDispatch.clear();
     this.sessions.stopAll();
@@ -359,7 +375,7 @@ export class HostConnector {
 
   handleMessage(raw: RawData | string, isBinary = false): Promise<void> | undefined {
     if (isBinary) {
-      this.sessions.writeFrame(raw as Buffer);
+      this.e2ee.handleRelayBinaryFrame(raw as Buffer);
       return undefined;
     }
     const message = parseRelayJson<RelayToHostMessage>(raw);
@@ -373,6 +389,7 @@ export class HostConnector {
         files: this.files,
         pasteUploads: this.pasteUploads,
         tools: this.tools,
+        e2ee: this.e2ee,
         p2p: this.p2p,
         p2pDispatch: this.p2pDispatch,
         onAuthFailure: () => {
@@ -412,10 +429,13 @@ export class HostConnector {
   }
 
   startSession(
-    message: Parameters<Sessions['start']>[0] & Parameters<P2pPeers['initSession']>[1],
+    message: Parameters<Sessions['start']>[0] &
+      Parameters<P2pPeers['initSession']>[1] & { e2ee?: boolean },
   ): Promise<void> | undefined {
     const streamId = streamOf(message);
     if (!streamId) return undefined;
+    if (message.e2ee) this.e2ee.initSession(streamId);
+    else this.e2ee.drop(streamId);
     this.p2p.initSession(streamId, message);
     // A window opening is when a person is looking; that is when to ask.
     this.updates.report();
@@ -432,24 +452,18 @@ export class HostConnector {
   }
 
   stopKeepalive(): void {
-    if (this.keepaliveTimer) {
-      clearInterval(this.keepaliveTimer);
-      this.keepaliveTimer = null;
-    }
+    if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
+    this.keepaliveTimer = null;
   }
 
   tickKeepalive(): void {
     const ws = this.ws;
     if (!ws || this.stopping) return;
-    if (ws.readyState === WebSocket.CLOSING) {
+    if (ws.readyState === WebSocket.CLOSING || (ws.readyState === WebSocket.OPEN && !ws.isAlive)) {
       terminateSocket(ws);
       return;
     }
     if (ws.readyState !== WebSocket.OPEN) return;
-    if (!ws.isAlive) {
-      terminateSocket(ws);
-      return;
-    }
     ws.isAlive = false;
     try {
       if (typeof ws.ping === 'function') ws.ping();

@@ -8,6 +8,8 @@ export const RELAY_ONLY_CLIENT_TYPES = new Set([
   'p2p_retry',
   'p2p_signal',
   'p2p_report',
+  'e2ee_ack',
+  'e2ee_msg',
   'claim_control',
   'release_control',
 ]);

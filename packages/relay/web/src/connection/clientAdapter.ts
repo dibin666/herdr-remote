@@ -15,6 +15,7 @@ import {
   type ServerReadyMessage,
 } from '@protocol/messages';
 import type { P2pBinaryChunkMeta } from '@protocol/p2p';
+import { ClientE2eeTransport } from './e2ee';
 import { P2pTransport } from './p2pTransport';
 import { RelaySocket } from './relaySocket';
 import { getWebRtcUnavailableReason } from './webrtcDial';
@@ -54,6 +55,7 @@ export class HerdrClientAdapter extends RelaySocket {
         this.emit('roleChange', msg.role, msg.controllerId, msg.hostId, msg.clientId);
         if (typeof msg.clientCount === 'number') this.emit('peerCount', msg.clientCount);
         this.emit('terminalFont', msg.terminalFont ?? null);
+        if (msg.e2eeSupported) this.e2ee.expectHandshake();
         this.applySessionP2p(msg);
         break;
       }
@@ -78,6 +80,7 @@ export class HerdrClientAdapter extends RelaySocket {
       }
 
       case 'host_reconnecting': {
+        this.e2ee.reset();
         this.p2p.stop(true);
         this.temporaryFailureCode = 'host_reconnecting';
         this.setState(
@@ -90,6 +93,8 @@ export class HerdrClientAdapter extends RelaySocket {
       }
 
       case 'session_restarted': {
+        this.e2ee.reset();
+        if (msg.e2eeSupported) this.e2ee.expectHandshake();
         this.setState('reconnecting', 'Herdr session is restarting', 'session_restarted');
         this.emit(
           'sessionRestarted',
@@ -109,6 +114,7 @@ export class HerdrClientAdapter extends RelaySocket {
           msg.fileWriteSupported,
         );
         this.emit('terminalFont', msg.terminalFont ?? null);
+        if (msg.e2eeSupported) this.e2ee.expectHandshake();
         this.applySessionP2p(msg);
         break;
       }
@@ -120,7 +126,7 @@ export class HerdrClientAdapter extends RelaySocket {
       }
 
       case 'exit': {
-        this.emit('exit', msg.code, msg.reason);
+        this.e2ee.runAfterInbound(() => this.emit('exit', msg.code, msg.reason));
         break;
       }
 
@@ -264,7 +270,7 @@ export class HerdrClientAdapter extends RelaySocket {
       }
 
       case 'p2p_cutover': {
-        this.p2p.handleCutover(msg.sessionId, msg.attemptId);
+        this.e2ee.runAfterInbound(() => this.p2p.handleCutover(msg.sessionId, msg.attemptId));
         break;
       }
 
@@ -308,6 +314,7 @@ export class HerdrClientAdapter extends RelaySocket {
   public sendHello(): void {
     const capabilities: string[] = [CAPABILITY.hostHandoff];
     if (P2pTransport.isBrowserSupported()) capabilities.push(CAPABILITY.p2pWebrtc);
+    if (ClientE2eeTransport.isBrowserSupported()) capabilities.push(CAPABILITY.relayE2ee);
     const msg: ClientHelloMessage = {
       type: 'hello',
       protocol: 1,

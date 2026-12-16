@@ -274,8 +274,12 @@ async function main(argv = process.argv.slice(2)) {
         pairing.pairUrl ||
         `${resolvePublicUrl(config, preferredLanAddress())}/?pairCode=${encodeURIComponent(code)}`;
       const minutes = `${Math.round((config.auth.pairingTtlMs || 600000) / 60000)}m`;
+      const e2eeLine =
+        pairing.e2eeBound || url.includes('#e2ee=')
+          ? `${t('pair.e2ee')}: ${t('pair.e2eeBound')}\n`
+          : '';
       process.stdout.write(
-        `${t('pair.code')}: ${code}\n${t('pair.url')}: ${url}\n${t('pair.expires', { minutes, time: new Date(pairing.expiresAt).toLocaleTimeString() })}\n`,
+        `${t('pair.code')}: ${code}\n${t('pair.url')}: ${url}\n${e2eeLine}${t('pair.expires', { minutes, time: new Date(pairing.expiresAt).toLocaleTimeString() })}\n`,
       );
       return;
     }

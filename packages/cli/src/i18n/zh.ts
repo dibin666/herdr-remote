@@ -71,6 +71,8 @@ const zh: Record<MessageKey, string> = {
   'pair.working': '生成配对码中…',
   'pair.code': '配对码',
   'pair.url': '访问地址',
+  'pair.e2ee': '加密保护',
+  'pair.e2eeBound': '端到端加密（密钥已绑定至链接与二维码）',
   'pair.expires': '剩余 {minutes}（至 {time}）',
   'pair.expired': '配对码已过期，需重新生成。',
   'pair.instructions': '打开链接并输入配对码。',

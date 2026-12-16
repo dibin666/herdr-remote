@@ -65,6 +65,15 @@ export const en = {
     relayCompact: 'Relay',
     relayTitle: 'Relayed through server (direct link unavailable)',
     relayRetryTitle: 'Relayed through server — click to retry direct link',
+    relayE2ee: 'Relay (E2EE)',
+    relayE2eeCompact: 'Relay',
+    relayE2eeTitle: 'End-to-end encrypted relay (Verify: {fingerprint})',
+    relayE2eeRetryTitle:
+      'End-to-end encrypted relay (Verify: {fingerprint}) — click to retry direct link',
+    e2eeLabel: 'Security',
+    e2eeActive: 'E2EE · Verify {fingerprint}',
+    e2eeActiveBound: 'E2EE (Verified) · {fingerprint}',
+    e2eeVerifiedShort: 'Key verified',
     local: 'Local',
     localCompact: 'Local',
     localTitle: 'Connected directly to local service on workstation',
@@ -780,6 +789,10 @@ export const en = {
     pane_actions_unsupported: 'Update the host connector to act on or reply to agents.',
     herdr_elevated:
       'Herdr on this workstation runs as administrator and turns herdr-remote away. Start Herdr from an ordinary terminal, or set allow_unelevated_clients = true under [server] in its config.toml and restart its server.',
+    e2ee_handshake_timeout: 'End-to-end encryption handshake timed out. Reconnecting…',
+    e2ee_handshake_failed: 'End-to-end encryption handshake failed.',
+    e2ee_psk_mismatch:
+      'Pairing encryption key expired or does not match the host. Re-pair with a fresh link.',
   },
   fontPresets: {
     host: 'Workstation font (default)',

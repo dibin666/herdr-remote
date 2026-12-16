@@ -3,7 +3,12 @@
 
 import type { ClientRole, ServerAgentStatusMessage, ServerReadyMessage } from '@protocol/messages';
 import type { HostTerminalPalette } from '@protocol/terminal';
-import type { ConnectionState, P2pTransportDetails, TransportMode } from '@/connection/types';
+import type {
+  ConnectionState,
+  E2eeStatus,
+  P2pTransportDetails,
+  TransportMode,
+} from '@/connection/types';
 import { defaultShellProfile, type ShellProfile } from '@/features/keyboard/shellProfile';
 
 export interface SessionState {
@@ -46,6 +51,8 @@ export interface SessionState {
   transportMode: TransportMode;
   transportDetails: P2pTransportDetails;
   p2pSupported: boolean;
+  /** End-to-end encryption status over the relay link (with 6-char SAS fingerprint). */
+  e2ee: E2eeStatus;
   rttMs: number | null;
   /** How many windows currently connect to this host, this one included. */
   sharedWindowCount: number;
@@ -72,6 +79,7 @@ export const INITIAL_SESSION: SessionState = {
   transportMode: 'relay',
   transportDetails: {},
   p2pSupported: false,
+  e2ee: { active: false },
   rttMs: null,
   sharedWindowCount: 1,
   terminalResetVersion: 0,
@@ -109,6 +117,7 @@ export type SessionEvent =
   | { type: 'paired'; at: number }
   | { type: 'rtt'; rttMs: number }
   | { type: 'transport'; mode: TransportMode; details: P2pTransportDetails }
+  | { type: 'e2ee'; status: E2eeStatus }
   | { type: 'peerCount'; count: number }
   | { type: 'sessionReady' }
   | { type: 'agentStatus'; status: ServerAgentStatusMessage }
@@ -135,6 +144,7 @@ const HOST_PRESENTATION = {
   transportMode: 'relay',
   transportDetails: {},
   p2pSupported: false,
+  e2ee: { active: false },
   rttMs: null,
   sharedWindowCount: 1,
 } as const satisfies Partial<SessionState>;
@@ -205,6 +215,7 @@ export function sessionReducer(state: SessionState, event: SessionEvent): Sessio
         herdrPrefixKeys: event.herdrPrefixKeys,
         shellProfile: defaultShellProfile(event.platform, event.shellProfile),
         hostPalette: event.palette || null,
+        e2ee: { active: false },
         terminalResetVersion: state.terminalResetVersion + 1,
       };
     case 'roleChange':
@@ -235,6 +246,8 @@ export function sessionReducer(state: SessionState, event: SessionEvent): Sessio
               ? false
               : state.p2pSupported,
       };
+    case 'e2ee':
+      return { ...state, e2ee: event.status };
     case 'peerCount':
       return { ...state, sharedWindowCount: Math.max(1, event.count) };
     case 'sessionReady':

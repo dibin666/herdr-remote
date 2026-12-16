@@ -95,6 +95,12 @@ export function PairScreen({ ctx }: { ctx: AppContext }) {
             <Text color={theme.muted}>{`${t('pair.url')}  `}</Text>
             <Text>{pairing.pairUrl}</Text>
           </Box>
+          {pairing.e2eeBound || pairing.pairUrl.includes('#e2ee=') ? (
+            <Box>
+              <Text color={theme.muted}>{`${t('pair.e2ee')}  `}</Text>
+              <Text color={theme.ok}>{t('pair.e2eeBound')}</Text>
+            </Box>
+          ) : null}
           <Box marginTop={1}>
             <Text color={expired ? theme.bad : theme.muted}>
               {expired

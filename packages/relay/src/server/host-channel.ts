@@ -17,6 +17,7 @@ import {
   sanitizeTerminalPalette,
   unpackStreamFrame,
 } from '../protocol/index.js';
+import { forwardHostE2eeInit, forwardHostE2eeMsg } from './e2ee-proxy.js';
 import {
   forwardFontChunk,
   forwardFontSubset,
@@ -124,6 +125,7 @@ function createHostRecord(
     paneActions: capabilities.includes(CAPABILITY.paneActions),
     paneReply: capabilities.includes(CAPABILITY.paneReply),
     p2pWebrtc,
+    relayE2ee: capabilities.includes(CAPABILITY.relayE2ee),
     ...(relay.p2pEnabled && p2pWebrtc ? { p2pProbeNonce: generateProbeNonce() } : {}),
     streamIndices: new Map(),
     nextStreamIndex: 0,
@@ -230,6 +232,7 @@ export function handleHostConnection(
         capabilities: [
           CAPABILITY.openLink,
           CAPABILITY.clipboardForward,
+          CAPABILITY.relayE2ee,
           ...(relay.p2pEnabled ? [CAPABILITY.p2pWebrtc] : []),
         ],
         ...(hostReadyP2p ? { p2p: hostReadyP2p } : {}),
@@ -392,6 +395,10 @@ function handleHostMessage(
     handleHostP2pReport(relay, host, client, message);
   } else if (message.type === 'p2p_cutover') {
     forwardHostP2pCutover(client, message);
+  } else if (message.type === 'e2ee_init') {
+    forwardHostE2eeInit(host, client, streamId, message);
+  } else if (message.type === 'e2ee_msg') {
+    forwardHostE2eeMsg(relay, host, client, streamId, message);
   } else if (message.type === 'error') {
     if (message.code === 'host_font_unavailable') {
       settleFontChunk(client);

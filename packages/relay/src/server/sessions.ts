@@ -73,12 +73,14 @@ export function startSession(
     client.transportMode = relay.relayMode === 'local' ? 'local' : 'relay';
     client.p2pDetails = undefined;
   }
+  const e2ee = Boolean(host.relayE2ee && client.relayE2ee);
   client.session = {
     streamId,
     streamIndex,
     cols: client.cols,
     rows: client.rows,
     ready: false,
+    e2ee,
     ...(prepared
       ? {
           p2pSessionId: prepared.sessionId,
@@ -97,6 +99,7 @@ export function startSession(
     role: 'controller',
     ...(streamIndex !== null ? { streamIndex } : {}),
     ...(prepared ? { p2p: prepared.hostParams } : {}),
+    ...(e2ee ? { e2ee: true } : {}),
   });
   if (restarted) {
     jsonSend(client.ws, {
@@ -119,6 +122,7 @@ export function startSession(
       ...(host.herdrPrefixKeys ? { herdrPrefixKeys: host.herdrPrefixKeys } : {}),
       relayMode: relay.relayMode,
       ...(prepared ? { p2p: prepared.browserBootstrap } : {}),
+      ...(e2ee ? { e2eeSupported: true } : {}),
     });
   }
   return prepared?.browserBootstrap;

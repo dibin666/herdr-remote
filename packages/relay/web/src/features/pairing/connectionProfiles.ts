@@ -1,6 +1,7 @@
 // Connection profiles: one saved relay + host pairing each, cleaned on every
 // read so a hand-edited or older value never reaches a socket.
 
+import { isValidE2eePsk } from '@protocol/e2ee';
 import { WS_CLIENT_PATH } from '@protocol/messages';
 import type { StoredSettings } from '@/features/settings/storage';
 
@@ -11,6 +12,8 @@ export interface ConnectionProfile {
   wsUrl: string;
   token: string;
   pairCode?: string;
+  /** Optional 256-bit base64url PSK extracted from `#e2ee=` pairing URL fragment. */
+  e2eeKey?: string;
   hostId?: string;
   hostname?: string;
   deviceId?: string;
@@ -40,6 +43,7 @@ export function cleanProfile(value: unknown, index: number): ConnectionProfile |
     typeof source.token === 'string' ? source.token.slice(0, MAX_PROFILE_TOKEN_LENGTH) : '';
   const pairCode =
     typeof source.pairCode === 'string' ? source.pairCode.trim().toUpperCase().slice(0, 32) : '';
+  const e2eeKey = isValidE2eePsk(source.e2eeKey) ? source.e2eeKey : '';
   if (
     !wsUrl ||
     (!wsUrl.startsWith('/') && !/^(?:wss?|https?):\/\//i.test(wsUrl)) ||
@@ -61,6 +65,7 @@ export function cleanProfile(value: unknown, index: number): ConnectionProfile |
     wsUrl,
     token,
     ...(pairCode ? { pairCode } : {}),
+    ...(e2eeKey ? { e2eeKey } : {}),
     ...(typeof source.hostId === 'string' && source.hostId.trim()
       ? { hostId: source.hostId.trim().slice(0, 128) }
       : {}),

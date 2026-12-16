@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { extractE2eeFragment } from '@protocol/e2ee';
 import { WS_CLIENT_PATH } from '@protocol/messages';
 import { TerminalProvider, useSettings, useConnection } from '@/context/TerminalContext';
 import { useAgentAlerts } from '@/features/agents/useAgentAlerts';
@@ -92,15 +93,28 @@ function AppContent() {
     try {
       const currentUrl = new URL(window.location.href);
       const pairCode = currentUrl.searchParams.get('pairCode')?.toUpperCase();
+      const {
+        key: e2eeKey,
+        cleanHash,
+        hadParam: hadE2eeHash,
+      } = extractE2eeFragment(currentUrl.hash);
       // A browser that is already paired keeps that pairing: the code gets a
       // profile of its own on the relay serving this page, instead of being
       // sent beside the saved token and replacing it with whichever
       // workstation the code belongs to.
-      if (pairCode && loadSettings().token)
-        addProfileAndConnect({ wsUrl: WS_CLIENT_PATH, pairCode });
-      else if (pairCode) updateSettings({ pairCode });
+      if (pairCode && loadSettings().token) {
+        addProfileAndConnect({
+          wsUrl: WS_CLIENT_PATH,
+          pairCode,
+          ...(e2eeKey ? { e2eeKey } : {}),
+        });
+      } else if (pairCode) {
+        updateSettings({ pairCode, ...(e2eeKey ? { e2eeKey } : {}) });
+      } else if (e2eeKey) {
+        updateSettings({ e2eeKey });
+      }
 
-      // Remove sensitive secrets (token & pairCode) from the address bar
+      // Remove sensitive secrets (token, pairCode & #e2ee=) from the address bar
       let urlChanged = false;
       if (currentUrl.searchParams.has('token')) {
         currentUrl.searchParams.delete('token');
@@ -108,6 +122,10 @@ function AppContent() {
       }
       if (currentUrl.searchParams.has('pairCode')) {
         currentUrl.searchParams.delete('pairCode');
+        urlChanged = true;
+      }
+      if (hadE2eeHash) {
+        currentUrl.hash = cleanHash;
         urlChanged = true;
       }
 

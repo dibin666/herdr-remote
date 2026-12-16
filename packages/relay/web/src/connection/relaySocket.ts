@@ -7,11 +7,13 @@ import type { P2pBinaryChunkMeta } from '@protocol/p2p';
 import type {
   ConnectionConfig,
   ConnectionState,
+  E2eeStatus,
   P2pTransportDetails,
   TransportMode,
 } from './types';
 import { AdapterEvents } from './adapterEvents';
 import { encodeStringToBytes } from '@/shared/keys/keyEncoder';
+import { ClientE2eeTransport } from './e2ee';
 import { type BinarySendSink, InputQueue } from './inputQueue';
 import { P2pTransport } from './p2pTransport';
 import { RELAY_ONLY_CLIENT_TYPES, readSocketBinary, resolveWsUrl } from './wsUrl';
@@ -44,6 +46,7 @@ export abstract class RelaySocket extends AdapterEvents {
   protected authFailureCode: string | null = null;
   protected temporaryFailureCode: string | null = null;
   protected readonly p2p: P2pTransport;
+  protected readonly e2ee: ClientE2eeTransport;
   private input: InputQueue;
 
   protected terminalCols = 80;
@@ -52,6 +55,16 @@ export abstract class RelaySocket extends AdapterEvents {
   constructor(config: ConnectionConfig) {
     super();
     this.config = { ...config };
+    this.e2ee = new ClientE2eeTransport({
+      getPsk: () => this.config.e2eeKey,
+      sendRawJson: (msg) => this.sendRelayOnlyJson(msg),
+      sendRawBinary: (bytes) => {
+        if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(bytes);
+      },
+      onDecryptedBinary: (bytes) => this.emit('binaryData', bytes),
+      onDecryptedJson: (msg) => this.handleServerMessage(msg),
+      onStatusChange: (status) => this.emit('e2eeChange', status),
+    });
     this.p2p = new P2pTransport({
       sendRelayRetry: (reason) =>
         this.sendRelayOnlyJson({ type: 'p2p_retry', ...(reason ? { reason } : {}) }),
@@ -107,6 +120,10 @@ export abstract class RelaySocket extends AdapterEvents {
 
   public getTransportDetails(): P2pTransportDetails {
     return this.p2p.getDetails();
+  }
+
+  public getE2eeStatus(): E2eeStatus {
+    return this.e2ee.getStatus();
   }
 
   public retryP2p(): void {
@@ -183,14 +200,12 @@ export abstract class RelaySocket extends AdapterEvents {
   /** Drop the current socket silently so late close events never reach the adapter. */
   private teardownSocket(code = 1000, reason = 'Client closed the connection'): void {
     this.input.clear();
+    this.e2ee.reset();
     this.p2p.stop();
     const socket = this.ws;
     if (!socket) return;
     this.ws = null;
-    socket.onopen = null;
-    socket.onmessage = null;
-    socket.onerror = null;
-    socket.onclose = null;
+    socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
     try {
       if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
         socket.close(code, reason);
@@ -310,6 +325,8 @@ export abstract class RelaySocket extends AdapterEvents {
       try {
         const msg = JSON.parse(event.data) as ServerJsonMessage;
         if (msg.type === 'pong') this.handlePong();
+        else if (msg.type === 'e2ee_init') this.e2ee.handleInit(msg);
+        else if (msg.type === 'e2ee_msg') this.e2ee.handleRelayMsg(msg);
         else this.handleServerMessage(msg);
       } catch (e) {
         console.warn('Received unparseable text frame from server:', e);
@@ -317,11 +334,11 @@ export abstract class RelaySocket extends AdapterEvents {
       return;
     }
     if (event.data instanceof ArrayBuffer) {
-      this.emit('binaryData', new Uint8Array(event.data));
+      this.e2ee.handleRelayBinary(new Uint8Array(event.data));
       return;
     }
     const bytes = await readSocketBinary(event.data);
-    if (bytes) this.emit('binaryData', bytes);
+    if (bytes) this.e2ee.handleRelayBinary(bytes);
   }
 
   private handlePong(): void {
@@ -339,6 +356,7 @@ export abstract class RelaySocket extends AdapterEvents {
 
   private handleClose(event: CloseEvent): void {
     this.clearTimers();
+    this.e2ee.reset();
     this.p2p.stop();
     this.ws = null;
 
@@ -447,7 +465,7 @@ export abstract class RelaySocket extends AdapterEvents {
         bufferedAmount: this.p2p.getBufferedAmount(),
         send: (bytes) => {
           if (!this.p2p.sendBinary(bytes) && this.ws?.readyState === WebSocket.OPEN) {
-            this.ws.send(bytes);
+            this.e2ee.sendRelayBinary(bytes);
           }
         },
       };
@@ -457,7 +475,9 @@ export abstract class RelaySocket extends AdapterEvents {
     return {
       bufferedAmount: socket.bufferedAmount ?? 0,
       send: (bytes) => {
-        if (this.ws === socket && socket.readyState === WebSocket.OPEN) socket.send(bytes);
+        if (this.ws === socket && socket.readyState === WebSocket.OPEN) {
+          this.e2ee.sendRelayBinary(bytes);
+        }
       },
     };
   }
@@ -472,7 +492,7 @@ export abstract class RelaySocket extends AdapterEvents {
     // not interleave ahead of earlier keystrokes.
     this.flushInput();
     if (!RELAY_ONLY_CLIENT_TYPES.has(msg.type) && this.p2p.sendJson(msg)) return;
-    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
+    if (this.ws?.readyState === WebSocket.OPEN) this.e2ee.sendRelayJson(msg);
   }
 
   public sendInput(data: Uint8Array | ArrayBuffer): void {
@@ -486,7 +506,7 @@ export abstract class RelaySocket extends AdapterEvents {
   public sendBinary(data: Uint8Array | ArrayBuffer): void {
     const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
     if (this.p2p.sendBinary(bytes)) return;
-    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(data);
+    if (this.ws?.readyState === WebSocket.OPEN) this.e2ee.sendRelayBinary(bytes);
   }
 
   public sendText(text: string): void {

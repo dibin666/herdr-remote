@@ -206,7 +206,6 @@ export function disposeP2pAttempt<TSession extends { close(): void }>(
   attempt.session?.close();
   attempt.session = null;
 }
-
 export function createP2pAttemptState<TSession>(
   params: HostP2pSessionParams,
   ttlMs: number,

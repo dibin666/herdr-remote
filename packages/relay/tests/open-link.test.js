@@ -67,6 +67,7 @@ test('a link the host opens reaches only the window whose stream clicked it', as
   assert.deepEqual((await hostReady).value.capabilities, [
     'open_link',
     'clipboard_forward',
+    'relay_e2ee',
     'p2p_webrtc',
   ]);
 

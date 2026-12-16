@@ -261,6 +261,7 @@ export const TerminalProvider: React.FC<{ children: ReactNode }> = ({ children }
     },
     rttUpdate: (rttMs) => dispatch({ type: 'rtt', rttMs }),
     transportChange: (mode, details) => dispatch({ type: 'transport', mode, details }),
+    e2eeChange: (status) => dispatch({ type: 'e2ee', status }),
     peerCount: (count) => dispatch({ type: 'peerCount', count }),
     sessionReady: () => {
       dispatch({ type: 'sessionReady' });

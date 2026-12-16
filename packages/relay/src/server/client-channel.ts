@@ -15,6 +15,7 @@ import {
   sanitizeClipboardText,
   sanitizePaneReplyText,
 } from '../protocol/index.js';
+import { forwardClientE2eeAck, forwardClientE2eeMsg } from './e2ee-proxy.js';
 import { requestPasteFile, requestPasteFileBegin, requestPasteFileChunk } from './paste-proxy.js';
 import { handleClientP2pReport, handleClientP2pRetry, handleClientP2pSignal } from './p2p-proxy.js';
 import { updateWsRtt } from './p2p-strategy.js';
@@ -157,6 +158,9 @@ export function handleClientConnection(
         p2pWebrtc:
           Array.isArray(message.capabilities) &&
           message.capabilities.includes(CAPABILITY.p2pWebrtc),
+        relayE2ee:
+          Array.isArray(message.capabilities) &&
+          message.capabilities.includes(CAPABILITY.relayE2ee),
         transportMode: relay.relayMode === 'local' ? 'local' : 'relay',
         session: null,
         // Every paired window gets its own interactive PTY session. Pairing
@@ -229,6 +233,7 @@ export function handleClientConnection(
         ...(host.herdrPrefixKeys ? { herdrPrefixKeys: host.herdrPrefixKeys } : {}),
         relayMode: relay.relayMode,
         ...(p2p ? { p2p } : {}),
+        ...(client.session?.e2ee ? { e2eeSupported: true } : {}),
       });
       if (host.agentStatus) jsonSend(ws, host.agentStatus);
       if (host.updateStatus) jsonSend(ws, host.updateStatus);
@@ -485,5 +490,9 @@ function handleClientMessage(
     handleClientP2pSignal(relay, host, client, message);
   } else if (message.type === 'p2p_report') {
     handleClientP2pReport(relay, host, client, message);
+  } else if (message.type === 'e2ee_ack') {
+    forwardClientE2eeAck(host, client, message);
+  } else if (message.type === 'e2ee_msg') {
+    forwardClientE2eeMsg(relay, host, client, message);
   }
 }

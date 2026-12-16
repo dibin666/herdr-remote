@@ -62,6 +62,7 @@ export function useProfiles(onActiveProfileChanged: (next: StoredSettings) => vo
         wsUrl: profile.wsUrl,
         token: profile.token,
         pairCode: profile.pairCode || '',
+        e2eeKey: profile.e2eeKey || '',
         autoReconnect: profile.autoReconnect,
       });
       applySavedSettings(next);
@@ -80,6 +81,7 @@ export function useProfiles(onActiveProfileChanged: (next: StoredSettings) => vo
         wsUrl: target.wsUrl,
         token: target.token,
         pairCode: target.pairCode || '',
+        e2eeKey: target.e2eeKey || '',
         autoReconnect: target.autoReconnect,
         profiles: current.profiles.map((profile) =>
           profile.id === target.id ? { ...profile, lastUsedAt: Date.now() } : profile,
@@ -122,6 +124,7 @@ export function useProfiles(onActiveProfileChanged: (next: StoredSettings) => vo
             wsUrl: nextActive.wsUrl,
             token: nextActive.token,
             pairCode: nextActive.pairCode || '',
+            e2eeKey: nextActive.e2eeKey || '',
             autoReconnect: nextActive.autoReconnect,
           })
         : saveSettings({
@@ -130,6 +133,7 @@ export function useProfiles(onActiveProfileChanged: (next: StoredSettings) => vo
             wsUrl: WS_CLIENT_PATH,
             token: '',
             pairCode: '',
+            e2eeKey: '',
           });
       applySavedSettings(next);
       if (profileId === current.activeProfileId) onChangedRef.current(next);
@@ -167,10 +171,12 @@ export function useProfiles(onActiveProfileChanged: (next: StoredSettings) => vo
           },
           current.profiles.length,
         );
+      const e2eeKey = active?.e2eeKey || current.e2eeKey || base.e2eeKey || undefined;
       const updated: ConnectionProfile = {
         ...base,
         token: payload.token,
         pairCode: undefined,
+        ...(e2eeKey ? { e2eeKey } : {}),
         ...(payload.hostId ? { hostId: payload.hostId } : {}),
         ...(payload.deviceId ? { deviceId: payload.deviceId } : {}),
         lastUsedAt: Date.now(),
@@ -192,6 +198,7 @@ export function useProfiles(onActiveProfileChanged: (next: StoredSettings) => vo
         wsUrl: updated.wsUrl,
         token: updated.token,
         pairCode: '',
+        e2eeKey: updated.e2eeKey || '',
         autoReconnect: updated.autoReconnect,
       });
       applySavedSettings(next);

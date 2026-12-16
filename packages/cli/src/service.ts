@@ -5,14 +5,16 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import type {
-  HostDevicesResponse,
-  PairStartResponse,
-  RevokeAllHostDevicesResponse,
-  RevokeHostDeviceResponse,
+import {
+  appendE2eeFragment,
+  type HostDevicesResponse,
+  type PairStartResponse,
+  type RevokeAllHostDevicesResponse,
+  type RevokeHostDeviceResponse,
 } from 'herdr-remote-relay/protocol';
 import { ensureDir } from 'herdr-remote-relay/state';
 import { loadConfig } from './config.js';
+import { recordPairingE2eeKey } from './connector/e2ee-store.js';
 import {
   findHerdrCommand,
   herdrVersion,
@@ -303,8 +305,13 @@ export async function statusServices() {
   };
 }
 
-/** Start what pairing needs, then ask the relay for a code. */
-export async function pair(): Promise<PairStartResponse> {
+export type HostPairResult = PairStartResponse & {
+  /** True when an ephemeral `#e2ee=` verification key was attached to `pairUrl`. */
+  e2eeBound?: boolean;
+};
+
+/** Start what pairing needs, ask the relay for a code, and bind an ephemeral E2EE key. */
+export async function pair({ e2ee = true }: { e2ee?: boolean } = {}): Promise<HostPairResult> {
   const config = loadConfig();
   if (runsLocalRelay(config)) startServices();
   await waitForRelay(config);
@@ -312,11 +319,24 @@ export async function pair(): Promise<PairStartResponse> {
   // Authenticated with this workstation's own host token: on a shared relay
   // that is what proves the pairing code is being minted for our terminal and
   // nobody else's.
-  return requestJson(`${resolveAdminOrigin(config)}/api/pair/start`, {
-    method: 'POST',
-    headers: hostHeaders(),
-    timeout: 5000,
-  });
+  const response = await requestJson<PairStartResponse>(
+    `${resolveAdminOrigin(config)}/api/pair/start`,
+    {
+      method: 'POST',
+      headers: hostHeaders(),
+      timeout: 5000,
+    },
+  );
+  if (!e2ee) return response;
+  const { key } = await recordPairingE2eeKey({ expiresAt: response.expiresAt });
+  const baseUrl =
+    response.pairUrl ||
+    `${response.publicUrl.replace(/\/+$/, '')}/?pairCode=${encodeURIComponent(response.code)}`;
+  return {
+    ...response,
+    pairUrl: appendE2eeFragment(baseUrl, key),
+    e2eeBound: true,
+  };
 }
 
 /** List paired devices owned by this workstation on the configured relay. */

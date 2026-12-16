@@ -3,7 +3,7 @@
 
 import type React from 'react';
 import type { P2pCandidateType, P2pFallbackReason, P2pNatType, P2pScope } from '@protocol/p2p';
-import type { P2pTransportDetails, TransportMode } from '@/connection/types';
+import type { E2eeStatus, P2pTransportDetails, TransportMode } from '@/connection/types';
 import { useConnection, useSettings } from '@/context/TerminalContext';
 import type { Translate } from '@/shared/i18n';
 import { cn } from '@/shared/lib/cn';
@@ -15,6 +15,7 @@ export interface TransportPresentation {
   meta: string;
   toneClass: string;
   badgeTone: 'ok' | 'warn' | 'muted';
+  e2eeLock: boolean;
 }
 
 export function formatNatType(nat: P2pNatType, t: Translate): string {
@@ -127,11 +128,19 @@ function describeFallbackReason(
   }
 }
 
+function formatE2eeSummary(e2ee: E2eeStatus | undefined, t: Translate): string | null {
+  if (!e2ee?.active || !e2ee.fingerprint) return null;
+  return e2ee.pskBound
+    ? t('transport.e2eeActiveBound', { fingerprint: e2ee.fingerprint })
+    : t('transport.e2eeActive', { fingerprint: e2ee.fingerprint });
+}
+
 export function describeTransport(
   mode: TransportMode,
   details: P2pTransportDetails,
   t: Translate,
   canRetry = false,
+  e2ee?: E2eeStatus,
 ): TransportPresentation {
   if (mode === 'direct') {
     const meta = formatDirectMeta(details, t);
@@ -142,34 +151,63 @@ export function describeTransport(
       meta,
       toneClass: 'text-tui-ok',
       badgeTone: 'ok',
+      e2eeLock: false,
     };
   }
+  const e2eeActive = Boolean(e2ee?.active);
+  const e2eeSummary = formatE2eeSummary(e2ee, t);
   if (mode === 'negotiating' || mode === 'connecting') {
     const hostNat = formatHostNat(details, t);
+    const meta = [e2eeSummary, hostNat].filter(Boolean).join(' · ');
     const baseTitle = t('transport.connectingTitle');
     return {
       label: t('transport.connecting'),
       compactLabel: t('transport.connectingCompact'),
-      title: hostNat ? `${baseTitle} (${hostNat})` : baseTitle,
-      meta: hostNat ?? '',
+      title: meta ? `${baseTitle} (${meta})` : baseTitle,
+      meta,
       toneClass: 'text-tui-muted',
       badgeTone: 'muted',
+      e2eeLock: e2eeActive,
     };
   }
   if (mode === 'local') {
+    const baseTitle = t('transport.localTitle');
     return {
       label: t('transport.local'),
       compactLabel: t('transport.localCompact'),
-      title: t('transport.localTitle'),
-      meta: '',
+      title: e2eeSummary ? `${baseTitle} (${e2eeSummary})` : baseTitle,
+      meta: e2eeSummary ?? '',
       toneClass: 'text-tui-muted',
       badgeTone: 'ok',
+      e2eeLock: e2eeActive,
     };
   }
   const reasonText = describeFallbackReason(details.fallbackReason, t);
   const hostNat = formatHostNat(details, t);
   const browserNat = formatBrowserNat(details, t);
   const relayMeta = [reasonText, hostNat, browserNat].filter(Boolean).join(' · ');
+  if (e2eeActive && e2ee?.fingerprint) {
+    const fp = e2ee.fingerprint;
+    const baseTitle = canRetry
+      ? t('transport.relayE2eeRetryTitle', { fingerprint: fp })
+      : t('transport.relayE2eeTitle', { fingerprint: fp });
+    const extraParts = [
+      e2ee.pskBound ? t('transport.e2eeVerifiedShort') : null,
+      reasonText,
+      hostNat,
+      browserNat,
+    ].filter(Boolean);
+    const extraMeta = extraParts.join(' · ');
+    return {
+      label: t('transport.relayE2ee'),
+      compactLabel: t('transport.relayE2eeCompact'),
+      title: extraMeta ? `${baseTitle} (${extraMeta})` : baseTitle,
+      meta: [e2eeSummary, relayMeta].filter(Boolean).join(' · '),
+      toneClass: 'text-tui-warn',
+      badgeTone: 'warn',
+      e2eeLock: true,
+    };
+  }
   const baseTitle = canRetry ? t('transport.relayRetryTitle') : t('transport.relayTitle');
   const title = relayMeta ? `${baseTitle} (${relayMeta})` : baseTitle;
   return {
@@ -179,6 +217,7 @@ export function describeTransport(
     meta: relayMeta,
     toneClass: 'text-tui-warn',
     badgeTone: 'warn',
+    e2eeLock: false,
   };
 }
 
@@ -189,13 +228,19 @@ interface TransportBadgeProps {
 
 export const TransportBadge: React.FC<TransportBadgeProps> = ({ compact = false, className }) => {
   const { t } = useSettings();
-  const { connectionState, transportMode, transportDetails, p2pSupported, retryP2p } =
+  const { connectionState, transportMode, transportDetails, p2pSupported, e2ee, retryP2p } =
     useConnection();
   if (connectionState !== 'connected') return null;
 
   const canRetry = transportMode === 'relay' && p2pSupported;
-  const info = describeTransport(transportMode, transportDetails, t, canRetry);
+  const info = describeTransport(transportMode, transportDetails, t, canRetry, e2ee);
   const text = compact ? info.compactLabel : info.label;
+  const lockIcon = info.e2eeLock ? (
+    <span aria-hidden="true" data-testid="e2ee-lock-indicator" className="text-tui-ok">
+      🔒
+    </span>
+  ) : null;
+  const fingerprintAttr = info.e2eeLock && e2ee.fingerprint ? e2ee.fingerprint : undefined;
 
   if (canRetry) {
     return (
@@ -203,6 +248,8 @@ export const TransportBadge: React.FC<TransportBadgeProps> = ({ compact = false,
         type="button"
         data-testid="transport-mode-badge"
         data-transport-mode={transportMode}
+        data-e2ee={info.e2eeLock ? 'active' : 'off'}
+        data-e2ee-fingerprint={fingerprintAttr}
         onClick={retryP2p}
         title={info.title}
         aria-label={info.title}
@@ -212,6 +259,7 @@ export const TransportBadge: React.FC<TransportBadgeProps> = ({ compact = false,
           className,
         )}
       >
+        {lockIcon}
         <span>{text}</span>
       </button>
     );
@@ -221,6 +269,8 @@ export const TransportBadge: React.FC<TransportBadgeProps> = ({ compact = false,
     <span
       data-testid="transport-mode-badge"
       data-transport-mode={transportMode}
+      data-e2ee={info.e2eeLock ? 'active' : 'off'}
+      data-e2ee-fingerprint={fingerprintAttr}
       title={info.title}
       className={cn(
         'inline-flex items-center gap-1 whitespace-nowrap font-bold',
@@ -228,6 +278,7 @@ export const TransportBadge: React.FC<TransportBadgeProps> = ({ compact = false,
         className,
       )}
     >
+      {lockIcon}
       <span>{text}</span>
     </span>
   );

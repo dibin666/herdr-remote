@@ -5,6 +5,7 @@
 // exactly as `StreamAddressed` in ./messages declares.
 
 import type * as Clipboard from './clipboard.js';
+import type * as E2ee from './e2ee.js';
 import type * as Fs from './files.js';
 import type { ClientRole, PaneActionKind, StreamAddressed } from './messages.js';
 import type * as P2p from './p2p.js';
@@ -35,6 +36,8 @@ export interface RelaySessionStartMessage extends StreamAddressed {
   streamIndex?: number;
   /** Background WebRTC P2P negotiation parameters (WSS-first, never blocks PTY output). */
   p2p?: P2p.HostP2pSessionParams;
+  /** True when host and browser both support relay E2EE; host sends `e2ee_init`. */
+  e2ee?: boolean;
 }
 
 export interface RelaySessionStopMessage extends StreamAddressed {
@@ -134,4 +137,5 @@ export type RelayToHostMessage =
   | Fs.RelayFsRequestMessage
   | Clipboard.RelayClipboardReadReplyMessage
   | P2p.RelayP2pToHostMessage
+  | E2ee.RelayE2eeToHostMessage
   | RelayErrorMessage;

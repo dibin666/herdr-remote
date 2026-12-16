@@ -3,6 +3,7 @@
 // packages build against; nothing here may be copied into the CLI or the web.
 
 export * from './clipboard.js';
+export * from './e2ee.js';
 export * from './files.js';
 export * from './frames.js';
 export * from './terminal.js';

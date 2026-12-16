@@ -7,6 +7,7 @@
 // binary frames (see ./frames).
 
 import type * as Clipboard from './clipboard.js';
+import type * as E2ee from './e2ee.js';
 import type * as Fs from './files.js';
 import type * as P2p from './p2p.js';
 import type { ClientPaneActionMessage, PaneActionKind } from './pane-actions.js';
@@ -58,6 +59,8 @@ export const CAPABILITY = {
   p2pCompress: 'p2p_compress',
   /** Raw binary file/paste chunk frames (0x04) on WebRTC DataChannel. */
   p2pBinaryChunks: 'p2p_binary_chunks',
+  /** Optional end-to-end encryption over the relay using ECDH P-256 + AES-256-GCM. */
+  relayE2ee: 'relay_e2ee',
 } as const;
 
 export type ClientRole = 'controller' | 'viewer';
@@ -170,7 +173,8 @@ export type ClientJsonMessage =
   | ClientAdminTabOpenMessage
   | ClientPaneActionMessage
   | Fs.ClientFsMessage
-  | P2p.ClientP2pMessage;
+  | P2p.ClientP2pMessage
+  | E2ee.ClientE2eeMessage;
 
 // ---------------------------------------------------------------------------
 // Relay → browser
@@ -209,6 +213,8 @@ export interface ServerReadyMessage {
   relayMode?: 'local' | 'remote';
   /** WebRTC P2P bootstrap parameters when host, relay and browser support it. */
   p2p?: P2p.P2pBootstrapConfig;
+  /** True when host and browser both support relay E2EE and handshake will run. */
+  e2eeSupported?: boolean;
 }
 
 export interface ServerPairedMessage {
@@ -241,6 +247,7 @@ export interface ServerSessionReadyMessage {
   clientId?: string;
 }
 
+/** Capabilities/config fields repeat `ready`, since the host may return on another release. */
 export interface ServerSessionRestartedMessage {
   type: 'session_restarted';
   streamId?: string;
@@ -250,24 +257,20 @@ export interface ServerSessionRestartedMessage {
   platform?: string;
   shellProfile?: HostShellProfile;
   adminTerminalSupported?: boolean;
-  /** As in `ready`: the host may have come back on another release. */
   fileListSupported?: boolean;
   /** As in `ready`: the host may have come back on another release. */
   fileWriteSupported?: boolean;
-  /** As in `ready`: the host may have come back on another release. */
   pasteStreamSupported?: boolean;
-  /** As in `ready`: the host may have come back on another release. */
   paneActionsSupported?: boolean;
   /** As in `ready`: the host may have come back on another release. */
   paneReplySupported?: boolean;
   terminalPalette?: HostTerminalPalette | null;
   terminalFont?: HostTerminalFont | null;
-  /** As in `ready`: the host may have come back on another release. */
   hostVersion?: string | null;
-  /** As in `ready`: the host may have come back with another Herdr config. */
   herdrPrefixKeys?: string[];
   relayMode?: 'local' | 'remote';
   p2p?: P2p.P2pBootstrapConfig;
+  e2eeSupported?: boolean;
 }
 
 export interface ServerExitMessage {
@@ -357,7 +360,8 @@ export type ServerJsonMessage =
   | Clipboard.ServerClipboardReadMessage
   | Status.ServerAgentStatusMessage
   | Status.ServerUpdateStatusMessage
-  | P2p.ServerP2pMessage;
+  | P2p.ServerP2pMessage
+  | E2ee.ServerE2eeMessage;
 
 // ---------------------------------------------------------------------------
 // Host connector → relay
@@ -486,4 +490,5 @@ export type HostMessage =
   | Clipboard.HostClipboardWriteMessage
   | Clipboard.HostClipboardReadMessage
   | P2p.HostP2pMessage
+  | E2ee.HostE2eeMessage
   | HostErrorMessage;

@@ -7,6 +7,7 @@ export function buildConnectionConfig(source: StoredSettings): ConnectionConfig 
     wsUrl: source.wsUrl,
     token: source.token || undefined,
     pairCode: source.pairCode || undefined,
+    e2eeKey: source.e2eeKey || undefined,
     clientId: source.clientId,
     autoReconnect: source.autoReconnect,
     reconnectIntervalMs: 2000,

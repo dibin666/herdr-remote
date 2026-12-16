@@ -12,6 +12,7 @@ import type { KeyModifiers } from '@/shared/keys/keyEncoder';
 import type {
   ConnectionConfig,
   ConnectionState,
+  E2eeStatus,
   P2pTransportDetails,
   TransportMode,
 } from '@/connection/types';
@@ -91,6 +92,7 @@ export interface ConnectionContextValue {
   transportMode: TransportMode;
   transportDetails: P2pTransportDetails;
   p2pSupported: boolean;
+  e2ee: E2eeStatus;
   retryP2p: () => void;
   rttMs: number | null;
   /**

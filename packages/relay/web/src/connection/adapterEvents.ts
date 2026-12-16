@@ -19,7 +19,7 @@ import type {
   ServerFsUploadChunkRequestMessage,
 } from '@protocol/files';
 import type { HostTerminalFont } from '@protocol/terminal';
-import type { ConnectionState, P2pTransportDetails, TransportMode } from './types';
+import type { ConnectionState, E2eeStatus, P2pTransportDetails, TransportMode } from './types';
 
 type FsDownloadChunkEvent =
   | ServerFsDownloadChunkMessage
@@ -84,6 +84,8 @@ export type AdapterEventMap = {
   rttUpdate: (rttMs: number) => void;
   /** Active data path changed (local, negotiating P2P, direct P2P, or relay fallback). */
   transportChange: (mode: TransportMode, details: P2pTransportDetails) => void;
+  /** Relay end-to-end encryption status changed (active + 6-char fingerprint, or inactive). */
+  e2eeChange: (status: E2eeStatus) => void;
   pasteFileReady: (path: string, requestId?: string) => void;
   /** The workstation asks for one slice of an upload this window announced. */
   pasteFileChunkRequest: (requestId: string, index: number) => void;
@@ -139,6 +141,7 @@ export class AdapterEvents {
     binaryData: new Set(),
     rttUpdate: new Set(),
     transportChange: new Set(),
+    e2eeChange: new Set(),
     pasteFileReady: new Set(),
     pasteFileChunkRequest: new Set(),
     openLink: new Set(),

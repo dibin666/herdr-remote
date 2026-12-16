@@ -68,6 +68,7 @@ interface StreamPeer {
 export interface P2pPeersLink {
   sendRelayJson(payload: unknown): void;
   sendRelayFrame(frame: Buffer): void;
+  sendRelayOutput?(streamId: string, payload: Buffer, streamIndex: number | null): void;
   onClientBinary(streamId: string, bytes: Buffer): void;
   onClientJson(streamId: string, rawText: string): void;
   onClientBinaryChunk?(streamId: string, meta: P2pBinaryChunkMeta, data: Buffer): void;
@@ -194,13 +195,13 @@ export class P2pPeers {
   sendOutput(streamId: string, payload: Buffer, streamIndex: number | null): void {
     const peer = this.peers.get(streamId);
     if (!peer || peer.state === 'relay') {
-      this.link.sendRelayFrame(packRelayOutput(streamId, payload, streamIndex));
+      this.sendOutputViaRelay(streamId, payload, streamIndex);
       return;
     }
     if (peer.state === 'cutover') {
       if (peer.heldBytes + payload.length > MAX_HOLD_BUFFER_BYTES) {
         this.fallbackToRelay(peer, true, 'cutover_failed');
-        this.link.sendRelayFrame(packRelayOutput(streamId, payload, streamIndex));
+        this.sendOutputViaRelay(streamId, payload, streamIndex);
         return;
       }
       peer.heldOutput.push({ payload, streamIndex });
@@ -215,7 +216,7 @@ export class P2pPeers {
       )
     ) {
       this.fallbackToRelay(peer, true, 'disconnected');
-      this.link.sendRelayFrame(packRelayOutput(streamId, payload, streamIndex));
+      this.sendOutputViaRelay(streamId, payload, streamIndex);
     }
   }
 
@@ -415,9 +416,7 @@ export class P2pPeers {
       }
       this.fallbackToRelay(peer, true, 'disconnected');
       for (let j = i; j < buffered.length; j += 1) {
-        this.link.sendRelayFrame(
-          packRelayOutput(peer.streamId, buffered[j].payload, buffered[j].streamIndex),
-        );
+        this.sendOutputViaRelay(peer.streamId, buffered[j].payload, buffered[j].streamIndex);
       }
       return;
     }
@@ -454,7 +453,7 @@ export class P2pPeers {
     peer.state = 'relay';
     if (closeAttempt) this.closeAttempt(peer);
     for (const item of peer.heldOutput.splice(0)) {
-      this.link.sendRelayFrame(packRelayOutput(peer.streamId, item.payload, item.streamIndex));
+      this.sendOutputViaRelay(peer.streamId, item.payload, item.streamIndex);
     }
     peer.heldBytes = 0;
     if (reportReason && attempt) this.emitFallbackReport(peer.streamId, attempt, reportReason);
@@ -477,6 +476,10 @@ export class P2pPeers {
     );
   }
 
+  private sendOutputViaRelay(streamId: string, payload: Buffer, streamIndex: number | null): void {
+    if (this.link.sendRelayOutput) this.link.sendRelayOutput(streamId, payload, streamIndex);
+    else this.link.sendRelayFrame(packRelayOutput(streamId, payload, streamIndex));
+  }
   private closeAttempt(peer: StreamPeer): void {
     const attempt = peer.activeAttempt;
     if (!attempt) return;
@@ -485,8 +488,10 @@ export class P2pPeers {
   }
 
   private clearCutoverTimer(peer: StreamPeer): void {
-    if (peer.cutoverTimer) clearTimeout(peer.cutoverTimer);
-    peer.cutoverTimer = null;
+    if (peer.cutoverTimer) {
+      clearTimeout(peer.cutoverTimer);
+      peer.cutoverTimer = null;
+    }
   }
 
   private log(message: string): void {
