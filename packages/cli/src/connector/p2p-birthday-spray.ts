@@ -25,6 +25,7 @@ const DEFAULT_WAVE1_PORTS = 3_072;
 const DEFAULT_SPRAY_TTL = 4;
 const NORMAL_UDP_TTL = 64;
 const WAVE2_DELAY_MS = 1_400;
+const LOW_TTL_PROBE_TIMEOUT_MS = 220;
 const PBA_PRIORITY_BUDGET = 128;
 const SUBRANGE_PRIORITY_BUDGET = 768;
 const STUN_PROBE_RETRY_DELAYS_MS = [350, 700] as const;
@@ -130,7 +131,7 @@ export function randomIceToken(length: number): string {
   return crypto.randomBytes(length).toString('base64').replace(/[=]/g, '').slice(0, length);
 }
 
-export function bindUdpSocket(socket: dgram.Socket, ip: string): Promise<void> {
+function bindUdpSocket(socket: dgram.Socket, ip: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const onError = (err: Error) => {
       socket.off('listening', onListening);
@@ -179,7 +180,7 @@ async function resolveIpv4StunEndpoint(
 }
 
 /** Discover the external IPv4:port of `sock` via the fastest verified IPv4 STUN target. */
-export async function discoverSocketExternalIpv4(
+async function discoverSocketExternalIpv4(
   sock: dgram.Socket,
   params: {
     probedStunUrls: readonly string[];
@@ -187,7 +188,7 @@ export async function discoverSocketExternalIpv4(
     allowLoopback: boolean;
     isClosed: () => boolean;
   },
-): Promise<{ ip: string; port: number } | null> {
+): Promise<{ ip: string; port: number; stunIp: string; stunPort: number } | null> {
   const urls = [...params.probedStunUrls, ...extractStunUrls(params.iceServers)];
   const seen = new Set<string>();
   let tried = 0;
@@ -210,10 +211,81 @@ export async function discoverSocketExternalIpv4(
     if (params.isClosed()) return null;
     const mapped = res?.response.type === 'success' ? res.response.mappedAddress : undefined;
     if (mapped && getIpFamily(mapped.ip) === 'ipv4') {
-      return { ip: mapped.ip, port: mapped.port };
+      return { ip: mapped.ip, port: mapped.port, stunIp: ip, stunPort: parsed.port };
     }
   }
   return null;
+}
+
+/**
+ * Check whether low IP TTL actually expires before reaching the public STUN server.
+ * Local TUN proxies (e.g. Clash/mihomo utun) rewrite outbound UDP sockets to TTL=64,
+ * causing high-rate low-TTL pinhole sprays to leak straight into remote firewalls.
+ */
+async function isLowTtlStealthEffective(
+  sock: dgram.Socket,
+  stunIp: string,
+  stunPort: number,
+  ttl = DEFAULT_SPRAY_TTL,
+): Promise<boolean> {
+  setSocketTtlSafe(sock, ttl);
+  try {
+    const res = await sendStunRequest(sock, stunIp, stunPort, {
+      retryDelaysMs: [LOW_TTL_PROBE_TIMEOUT_MS],
+    });
+    return res?.response.type !== 'success';
+  } finally {
+    setSocketTtlSafe(sock, NORMAL_UDP_TTL);
+  }
+}
+
+/** Bind an ephemeral IPv4 UDP socket preferring `preferredIp` with wildcard fallback. */
+export async function createBoundIpv4Socket(preferredIp?: string): Promise<dgram.Socket> {
+  const sock = dgram.createSocket('udp4');
+  sock.on('error', () => {
+    // Ignore transient UDP socket errors during speculative NAT3 pinhole spraying.
+  });
+  try {
+    await bindUdpSocket(sock, preferredIp ?? '0.0.0.0');
+  } catch {
+    await bindUdpSocket(sock, '0.0.0.0');
+  }
+  return sock;
+}
+
+/**
+ * Discover the external IPv4:port of `sock` and verify whether low IP TTL expires
+ * before reaching the public STUN server (returns `stealthTtl: false` when a local
+ * TUN proxy rewrites outbound sockets to TTL=64).
+ */
+export async function probeHostBirthdayEndpoint(
+  sock: dgram.Socket,
+  params: {
+    probedStunUrls: readonly string[];
+    iceServers: readonly IceServerConfig[];
+    allowLoopback: boolean;
+    sprayTtl: number;
+    override?: { ip: string; port?: number };
+    isClosed: () => boolean;
+  },
+): Promise<{ ip: string; port: number; stealthTtl: boolean } | null> {
+  if (params.override) {
+    return {
+      ip: params.override.ip,
+      port: params.override.port ?? sock.address().port,
+      stealthTtl: true,
+    };
+  }
+  const mapped = await discoverSocketExternalIpv4(sock, params);
+  if (!mapped || params.isClosed()) return null;
+  const stealthTtl = await isLowTtlStealthEffective(
+    sock,
+    mapped.stunIp,
+    mapped.stunPort,
+    params.sprayTtl,
+  );
+  if (params.isClosed()) return null;
+  return { ip: mapped.ip, port: mapped.port, stealthTtl };
 }
 
 /** Bind a local 127.0.0.1 UDP socket forwarding outbound werift packets to `remoteIp:remotePort`. */
@@ -260,9 +332,10 @@ export interface BirthdaySprayScheduleOptions {
 }
 
 /**
- * Spray NAT3 pinholes in paced waves using low TTL (`ttl=4` by default) so probes
- * traverse home router + ONT + carrier CGNAT without hitting the remote peer's
- * firewall/IPS, restoring `ttl=64` immediately after every batch.
+ * Spray NAT3 pinholes in paced waves while keeping `sprayTtl` set across every
+ * awaited `dgram.send()` callback (Node defers `uv_udp_send` to nextTick, so
+ * restoring TTL synchronously would leak packets with TTL=64). Restores TTL=64
+ * once spraying completes or is stopped on winner collision.
  */
 export function startBirthdaySpraySchedule(options: BirthdaySprayScheduleOptions): () => void {
   const { socket, clientIp, ports, isAlive } = options;
@@ -282,41 +355,42 @@ export function startBirthdaySpraySchedule(options: BirthdaySprayScheduleOptions
     timers.add(timer);
   };
 
-  const sendSlice = (
-    slice: readonly number[],
-    ttl: number,
-    perBatch: number,
-    stepMs: number,
-    onDone?: () => void,
-  ) => {
+  const sendOne = (port: number): Promise<void> =>
+    new Promise((resolve) => {
+      try {
+        socket.send(PINHOLE_PROBE_PACKET, port, clientIp, () => resolve());
+      } catch {
+        resolve();
+      }
+    });
+
+  const sendSlice = (slice: readonly number[], onDone: () => void) => {
     let cursor = 0;
     const tick = () => {
       if (stopped || !isAlive()) return;
-      const end = Math.min(cursor + perBatch, slice.length);
-      if (ttl !== NORMAL_UDP_TTL) setSocketTtlSafe(socket, ttl);
-      for (let i = cursor; i < end; i += 1) {
-        try {
-          socket.send(PINHOLE_PROBE_PACKET, slice[i], clientIp);
-        } catch {
-          // Ignore individual send failures during speculative spraying.
-        }
-      }
-      if (ttl !== NORMAL_UDP_TTL) setSocketTtlSafe(socket, NORMAL_UDP_TTL);
-      cursor = end;
-      if (cursor < slice.length) schedule(tick, stepMs);
-      else onDone?.();
+      const batch = slice.slice(cursor, cursor + batchSize);
+      cursor += batch.length;
+      if (sprayTtl !== NORMAL_UDP_TTL) setSocketTtlSafe(socket, sprayTtl);
+      void Promise.all(batch.map(sendOne)).then(() => {
+        if (stopped || !isAlive()) return;
+        if (cursor < slice.length) schedule(tick, intervalMs);
+        else onDone();
+      });
     };
     tick();
+  };
+
+  const finishAll = () => {
+    if (!stopped) setSocketTtlSafe(socket, NORMAL_UDP_TTL);
   };
 
   const wave1End = Math.min(ports.length, DEFAULT_WAVE1_PORTS);
   const wave1 = ports.slice(0, wave1End);
   const wave2 = ports.slice(wave1End);
 
-  sendSlice(wave1, sprayTtl, batchSize, intervalMs, () => {
-    if (wave2.length > 0) {
-      schedule(() => sendSlice(wave2, sprayTtl, batchSize, intervalMs), WAVE2_DELAY_MS);
-    }
+  sendSlice(wave1, () => {
+    if (wave2.length > 0) schedule(() => sendSlice(wave2, finishAll), WAVE2_DELAY_MS);
+    else finishAll();
   });
 
   return () => {

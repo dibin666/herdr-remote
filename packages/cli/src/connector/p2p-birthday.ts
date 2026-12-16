@@ -2,7 +2,7 @@
 // Cone-NAT hosts (NAT2/NAT3) dialing Symmetric-Random NAT4 browsers without
 // requiring external VPN software.
 
-import dgram from 'node:dgram';
+import type dgram from 'node:dgram';
 import {
   type BirthdayOffersSignal,
   type HostP2pSessionParams,
@@ -18,11 +18,11 @@ import {
 import type { RTCPeerConnection as WeriftPc } from 'werift';
 import { closeSocketQuietly } from './nat/stun-transport.js';
 import {
-  bindUdpSocket,
+  createBoundIpv4Socket,
   createLoopbackBridgeSocket,
-  discoverSocketExternalIpv4,
   generateBirthdaySprayPorts,
   parseStunUsername,
+  probeHostBirthdayEndpoint,
   randomIceToken,
   startBirthdaySpraySchedule,
 } from './p2p-birthday-spray.js';
@@ -33,6 +33,9 @@ import type { WeriftModule } from './p2p-loader.js';
 import type { WebRtcHostCallbacks } from './p2p-webrtc.js';
 
 const DEFAULT_SPRAY_TOTAL_PORTS = 4_096;
+const GENTLE_SPRAY_TOTAL_PORTS = 512;
+const GENTLE_SPRAY_BATCH_SIZE = 4;
+const GENTLE_SPRAY_INTERVAL_MS = 100;
 const DEFAULT_SPRAY_TTL = 4;
 const WINNER_HANDOFF_TIMEOUT_MS = 8_000;
 const DISCONNECT_GRACE_MS = 3_000;
@@ -77,6 +80,7 @@ export class BirthdayHostSession {
   private hostPwd = '';
   private weriftPort = 0;
   private hostReady = false;
+  private lowTtlStealthEffective = true;
   private offersMeta: BirthdayOffersSignal | null = null;
   private peerPasswords = new Map<string, string>();
   private winner: BirthdayWinner | null = null;
@@ -187,49 +191,40 @@ export class BirthdayHostSession {
       this.hostUfrag = randomIceToken(8);
       this.hostPwd = randomIceToken(24);
 
-      const sock = dgram.createSocket('udp4');
-      sock.on('error', () => {
-        // Ignore transient UDP socket errors during speculative NAT3 pinhole spraying.
-      });
-      const preferredIp = this.options.bindIp ?? this.hostContext.preferredIpv4;
-      try {
-        await bindUdpSocket(sock, preferredIp ?? '0.0.0.0');
-      } catch {
-        await bindUdpSocket(sock, '0.0.0.0');
-      }
+      const sock = await createBoundIpv4Socket(
+        this.options.bindIp ?? this.hostContext.preferredIpv4,
+      );
       if (this.closed) {
         closeSocketQuietly(sock);
         return;
       }
       this.sHost = sock;
 
-      const mapped = this.options.overrideHostEndpoint
-        ? {
-            ip: this.options.overrideHostEndpoint.ip,
-            port: this.options.overrideHostEndpoint.port ?? sock.address().port,
-          }
-        : await discoverSocketExternalIpv4(sock, {
-            probedStunUrls: this.hostContext.probedStunUrls,
-            iceServers: this.params.iceServers,
-            allowLoopback: this.hostContext.allowLoopbackForTest,
-            isClosed: () => this.closed,
-          });
+      const probed = await probeHostBirthdayEndpoint(sock, {
+        probedStunUrls: this.hostContext.probedStunUrls,
+        iceServers: this.params.iceServers,
+        allowLoopback: this.hostContext.allowLoopbackForTest,
+        sprayTtl: this.options.sprayTtl ?? DEFAULT_SPRAY_TTL,
+        override: this.options.overrideHostEndpoint,
+        isClosed: () => this.closed,
+      });
       if (this.closed) return;
-      if (!mapped) {
+      if (!probed) {
         this.fail('stun_unreachable');
         return;
       }
+      this.lowTtlStealthEffective = probed.stealthTtl;
 
       sock.on('message', (msg, rinfo) => this.handleHostSocketMessage(msg, rinfo));
       this.hostReady = true;
       const local = sock.address();
       this.callbacks.log?.(
-        `Birthday punch host ready at ${mapped.ip}:${mapped.port} (local=${local.address}:${local.port}, ufrag=${this.hostUfrag})`,
+        `Birthday punch host ready at ${probed.ip}:${probed.port} (local=${local.address}:${local.port}, ufrag=${this.hostUfrag}, stealthTtl=${probed.stealthTtl})`,
       );
       this.callbacks.onLocalSignal({
         kind: 'birthday_host_ready',
-        hostIp: mapped.ip,
-        hostPort: mapped.port,
+        hostIp: probed.ip,
+        hostPort: probed.port,
         ufrag: this.hostUfrag,
         pwd: this.hostPwd,
         fingerprint: fpEntry.value.toUpperCase(),
@@ -245,24 +240,26 @@ export class BirthdayHostSession {
     const offers = this.offersMeta;
     const sock = this.sHost;
     if (this.closed || this.winner || !offers || !sock || this.stopSprayFn) return;
-
+    const stealth = this.lowTtlStealthEffective;
     const ports = generateBirthdaySprayPorts({
       observedPorts: offers.observedPorts,
-      totalPorts: this.options.sprayTotalPorts ?? DEFAULT_SPRAY_TOTAL_PORTS,
+      totalPorts:
+        this.options.sprayTotalPorts ??
+        (stealth ? DEFAULT_SPRAY_TOTAL_PORTS : GENTLE_SPRAY_TOTAL_PORTS),
     });
     if (ports.length === 0) return;
 
     const sprayTtl = this.options.sprayTtl ?? DEFAULT_SPRAY_TTL;
     this.callbacks.log?.(
-      `Birthday punch spraying ${ports.length} NAT3 pinholes (ttl=${sprayTtl}) -> ${offers.clientIp} (observed=${offers.observedPorts?.join(',') || 'none'}, probes=${offers.peers.length})`,
+      `Birthday punch spraying ${ports.length} NAT3 pinholes (ttl=${sprayTtl}, stealth=${stealth}) -> ${offers.clientIp} (observed=${offers.observedPorts?.join(',') || 'none'}, probes=${offers.peers.length})`,
     );
     this.stopSprayFn = startBirthdaySpraySchedule({
       socket: sock,
       clientIp: offers.clientIp,
       ports,
       sprayTtl,
-      batchSize: this.options.sprayBatchSize,
-      intervalMs: this.options.sprayIntervalMs,
+      batchSize: this.options.sprayBatchSize ?? (stealth ? undefined : GENTLE_SPRAY_BATCH_SIZE),
+      intervalMs: this.options.sprayIntervalMs ?? (stealth ? undefined : GENTLE_SPRAY_INTERVAL_MS),
       isAlive: () => !this.closed && !this.winner && this.sHost === sock,
     });
   }
