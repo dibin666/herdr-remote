@@ -34,17 +34,19 @@ test('parseStunUsername extracts STUN Binding Request USERNAME and ignores pinho
   assert.equal(parseStunUsername(Buffer.alloc(8)), null);
 });
 
-test('generateBirthdaySprayPorts prioritizes PBA neighborhood, inferred sub-range, and full space', () => {
+test('generateBirthdaySprayPorts prioritizes exact sniper ports, PBA neighborhood, inferred sub-range, and full space', () => {
   const highPorts = generateBirthdaySprayPorts({
     observedPorts: [52000, 58410],
     totalPorts: 600,
   });
   assert.equal(highPorts.length, 600);
   assert.equal(new Set(highPorts).size, 600);
-  // First 128 ports cover the PBA/sequential window around 52000..58410.
-  assert.ok(highPorts.slice(0, 128).some((p) => p === 58411));
+  // Phase 0: exact observed ports come first (port-preserving NAT4 sniper).
+  assert.deepEqual(highPorts.slice(0, 2), [52000, 58410]);
+  // Next 128 ports cover the PBA/sequential window around 52000..58410.
+  assert.ok(highPorts.slice(2, 130).some((p) => p === 58411));
   // Next slice prioritizes the >= 49152 ephemeral sub-range.
-  const subSlice = highPorts.slice(128, 600);
+  const subSlice = highPorts.slice(130, 600);
   assert.ok(subSlice.every((p) => p >= 49152 && p <= 65535));
 
   const midPorts = generateBirthdaySprayPorts({
@@ -53,10 +55,11 @@ test('generateBirthdaySprayPorts prioritizes PBA neighborhood, inferred sub-rang
   });
   assert.equal(midPorts.length, 1000);
   assert.equal(new Set(midPorts).size, 1000);
-  // After PBA (128) + subrange (768), the tail spills into full 1024..65535 space.
-  const subMid = midPorts.slice(128, 128 + 768);
+  assert.deepEqual(midPorts.slice(0, 2), [36000, 41200]);
+  // After sniper (2) + PBA (128) + subrange (768), the tail spills into full 1024..65535 space.
+  const subMid = midPorts.slice(130, 130 + 768);
   assert.ok(subMid.every((p) => p >= 32768 && p <= 65535));
-  assert.ok(midPorts.slice(128 + 768).some((p) => p < 32768));
+  assert.ok(midPorts.slice(130 + 768).some((p) => p < 32768));
 });
 
 test('BirthdayHostSession catches a colliding probe out of 8 sockets and opens real werift DataChannel', async (t) => {
@@ -165,11 +168,11 @@ test('BirthdayHostSession catches a colliding probe out of 8 sockets and opens r
   await hostReadyPromise;
   assert.equal(hostReadySignal.kind, 'birthday_host_ready');
 
-  // Give host all 8 browser probes + observedPort adjacent to natGatePort so spray hits natGate
+  // Give host all 8 browser probes + exact observedPort matching natGatePort (port-preserving sniper)
   session.handleRemoteSignal({
     kind: 'birthday_offers',
     clientIp: '127.0.0.1',
-    observedPorts: [natGatePort - 1],
+    observedPorts: [natGatePort],
     fingerprint: sharedFp.toUpperCase(),
     setup: 'actpass',
     mid: '0',

@@ -21,9 +21,15 @@ const STUN_ATTR_USERNAME = 0x0006;
 const MIN_EPHEMERAL_PORT = 1_024;
 const MAX_PORT = 65_535;
 const DEFAULT_SPRAY_TOTAL_PORTS = 4_096;
+const GENTLE_SPRAY_TOTAL_PORTS = 384;
+const GENTLE_SPRAY_BATCH_SIZE = 4;
+const GENTLE_SPRAY_INTERVAL_MS = 110;
 const DEFAULT_WAVE1_PORTS = 3_072;
 const DEFAULT_SPRAY_TTL = 4;
 const NORMAL_UDP_TTL = 64;
+const SNIPER_BATCH_SIZE = 8;
+const SNIPER_INTERVAL_MS = 25;
+const DEFAULT_SNIPER_PAUSE_MS = 650;
 const WAVE2_DELAY_MS = 1_400;
 const LOW_TTL_PROBE_TIMEOUT_MS = 220;
 const PBA_PRIORITY_BUDGET = 128;
@@ -88,7 +94,8 @@ function appendRandomUniquePorts(
 
 /**
  * Generate a range-aware Birthday Paradox pinhole spray schedule:
- * 1) tight sequential/PBA window around observed STUN ports,
+ * 0) exact observed ports (Wave-0 local UDP ports for port-preserving NAT4 + STUN srflx ports),
+ * 1) tight sequential/PBA window around observed ports,
  * 2) uniformly random ports inside the inferred NAT4 ephemeral sub-range,
  * 3) uniformly random ports across the full 1024..65535 space.
  */
@@ -105,10 +112,19 @@ export function generateBirthdaySprayPorts(options: {
   const ports: number[] = [];
   const seen = new Set<number>();
 
-  if (observed.length > 0) {
+  // Phase 0: spray exact observed ports first (hits port-preserving corporate NAT4
+  // in ~12 packets before any speculative sweep ever runs).
+  for (const port of observed) {
+    if (ports.length >= total) break;
+    if (seen.has(port)) continue;
+    seen.add(port);
+    ports.push(port);
+  }
+
+  if (observed.length > 0 && ports.length < total) {
     for (const port of generatePinholeWarmingPorts({
       observedPorts: observed,
-      maxCount: Math.min(PBA_PRIORITY_BUDGET, total),
+      maxCount: Math.min(PBA_PRIORITY_BUDGET, total - ports.length),
     })) {
       if (ports.length >= total) break;
       if (seen.has(port)) continue;
@@ -125,6 +141,33 @@ export function generateBirthdaySprayPorts(options: {
 
   appendRandomUniquePorts(ports, seen, MIN_EPHEMERAL_PORT, MAX_PORT, total);
   return ports;
+}
+
+/** Build spray port list and stealth-aware pacing options for one birthday attempt. */
+export function buildBirthdaySprayPlan(options: {
+  observedPorts?: readonly number[];
+  stealthTtl: boolean;
+  totalPorts?: number;
+  batchSize?: number;
+  intervalMs?: number;
+}): { ports: number[]; sniperCount: number; batchSize?: number; intervalMs?: number } {
+  const ports = generateBirthdaySprayPorts({
+    observedPorts: options.observedPorts,
+    totalPorts:
+      options.totalPorts ??
+      (options.stealthTtl ? DEFAULT_SPRAY_TOTAL_PORTS : GENTLE_SPRAY_TOTAL_PORTS),
+  });
+  const uniqueObserved = new Set(
+    (options.observedPorts ?? []).filter(
+      (p) => Number.isInteger(p) && p >= MIN_EPHEMERAL_PORT && p <= MAX_PORT,
+    ),
+  );
+  return {
+    ports,
+    sniperCount: Math.min(uniqueObserved.size, ports.length),
+    batchSize: options.batchSize ?? (options.stealthTtl ? undefined : GENTLE_SPRAY_BATCH_SIZE),
+    intervalMs: options.intervalMs ?? (options.stealthTtl ? undefined : GENTLE_SPRAY_INTERVAL_MS),
+  };
 }
 
 export function randomIceToken(length: number): string {
@@ -325,6 +368,8 @@ export interface BirthdaySprayScheduleOptions {
   socket: dgram.Socket;
   clientIp: string;
   ports: readonly number[];
+  sniperCount?: number;
+  sniperPauseMs?: number;
   sprayTtl?: number;
   batchSize?: number;
   intervalMs?: number;
@@ -334,14 +379,17 @@ export interface BirthdaySprayScheduleOptions {
 /**
  * Spray NAT3 pinholes in paced waves while keeping `sprayTtl` set across every
  * awaited `dgram.send()` callback (Node defers `uv_udp_send` to nextTick, so
- * restoring TTL synchronously would leak packets with TTL=64). Restores TTL=64
- * once spraying completes or is stopped on winner collision.
+ * restoring TTL synchronously would leak packets with TTL=64). Starts with a
+ * short exact-port sniper burst + pause so port-preserving NAT4 peers collide
+ * in ~12 packets without triggering remote IPS port-scan blacklists.
  */
 export function startBirthdaySpraySchedule(options: BirthdaySprayScheduleOptions): () => void {
   const { socket, clientIp, ports, isAlive } = options;
   const sprayTtl = Math.max(1, Math.min(255, Math.floor(options.sprayTtl ?? DEFAULT_SPRAY_TTL)));
   const batchSize = Math.max(1, Math.floor(options.batchSize ?? 32));
   const intervalMs = Math.max(5, Math.floor(options.intervalMs ?? 10));
+  const sniperCount = Math.max(0, Math.min(ports.length, Math.floor(options.sniperCount ?? 0)));
+  const sniperPauseMs = Math.max(0, Math.floor(options.sniperPauseMs ?? DEFAULT_SNIPER_PAUSE_MS));
   const timers = new Set<NodeJS.Timeout>();
   let stopped = false;
 
@@ -364,16 +412,25 @@ export function startBirthdaySpraySchedule(options: BirthdaySprayScheduleOptions
       }
     });
 
-  const sendSlice = (slice: readonly number[], onDone: () => void) => {
+  const sendSlice = (
+    slice: readonly number[],
+    perBatch: number,
+    stepMs: number,
+    onDone: () => void,
+  ) => {
+    if (slice.length === 0) {
+      onDone();
+      return;
+    }
     let cursor = 0;
     const tick = () => {
       if (stopped || !isAlive()) return;
-      const batch = slice.slice(cursor, cursor + batchSize);
+      const batch = slice.slice(cursor, cursor + perBatch);
       cursor += batch.length;
       if (sprayTtl !== NORMAL_UDP_TTL) setSocketTtlSafe(socket, sprayTtl);
       void Promise.all(batch.map(sendOne)).then(() => {
         if (stopped || !isAlive()) return;
-        if (cursor < slice.length) schedule(tick, intervalMs);
+        if (cursor < slice.length) schedule(tick, stepMs);
         else onDone();
       });
     };
@@ -384,14 +441,32 @@ export function startBirthdaySpraySchedule(options: BirthdaySprayScheduleOptions
     if (!stopped) setSocketTtlSafe(socket, NORMAL_UDP_TTL);
   };
 
-  const wave1End = Math.min(ports.length, DEFAULT_WAVE1_PORTS);
-  const wave1 = ports.slice(0, wave1End);
-  const wave2 = ports.slice(wave1End);
+  const sniper = ports.slice(0, sniperCount);
+  const rest = ports.slice(sniperCount);
+  const wave1End = Math.min(rest.length, DEFAULT_WAVE1_PORTS);
+  const wave1 = rest.slice(0, wave1End);
+  const wave2 = rest.slice(wave1End);
 
-  sendSlice(wave1, () => {
-    if (wave2.length > 0) schedule(() => sendSlice(wave2, finishAll), WAVE2_DELAY_MS);
-    else finishAll();
-  });
+  const launchMainWaves = () => {
+    sendSlice(wave1, batchSize, intervalMs, () => {
+      if (wave2.length > 0) {
+        schedule(() => sendSlice(wave2, batchSize, intervalMs, finishAll), WAVE2_DELAY_MS);
+      } else {
+        finishAll();
+      }
+    });
+  };
+
+  if (sniper.length > 0) {
+    sendSlice(sniper, SNIPER_BATCH_SIZE, SNIPER_INTERVAL_MS, () => {
+      setSocketTtlSafe(socket, NORMAL_UDP_TTL);
+      if (rest.length === 0) return;
+      if (sniperPauseMs > 0) schedule(launchMainWaves, sniperPauseMs);
+      else launchMainWaves();
+    });
+  } else {
+    launchMainWaves();
+  }
 
   return () => {
     stopped = true;

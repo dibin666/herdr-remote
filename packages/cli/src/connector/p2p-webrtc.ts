@@ -112,6 +112,7 @@ export class WebRtcHostSession {
         if (!this.closed) this.callbacks.onLocalSignal(signal);
       },
       onBrowserNatDetected: (natType, stride) => {
+        if (natType === 'symmetric_random') this.warmer.stop();
         this.callbacks.onBrowserNatDetected?.(natType, stride);
       },
     });

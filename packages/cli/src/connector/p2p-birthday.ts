@@ -18,9 +18,9 @@ import {
 import type { RTCPeerConnection as WeriftPc } from 'werift';
 import { closeSocketQuietly } from './nat/stun-transport.js';
 import {
+  buildBirthdaySprayPlan,
   createBoundIpv4Socket,
   createLoopbackBridgeSocket,
-  generateBirthdaySprayPorts,
   parseStunUsername,
   probeHostBirthdayEndpoint,
   randomIceToken,
@@ -32,10 +32,6 @@ import { extractHostWebRtcStats } from './p2p-ice-helpers.js';
 import type { WeriftModule } from './p2p-loader.js';
 import type { WebRtcHostCallbacks } from './p2p-webrtc.js';
 
-const DEFAULT_SPRAY_TOTAL_PORTS = 4_096;
-const GENTLE_SPRAY_TOTAL_PORTS = 512;
-const GENTLE_SPRAY_BATCH_SIZE = 4;
-const GENTLE_SPRAY_INTERVAL_MS = 100;
 const DEFAULT_SPRAY_TTL = 4;
 const WINNER_HANDOFF_TIMEOUT_MS = 8_000;
 const DISCONNECT_GRACE_MS = 3_000;
@@ -48,6 +44,7 @@ export interface BirthdayHostSessionOptions {
   sprayBatchSize?: number;
   sprayIntervalMs?: number;
   sprayTtl?: number;
+  sniperPauseMs?: number;
   bindIp?: string;
   overrideHostEndpoint?: { ip: string; port?: number };
 }
@@ -241,25 +238,28 @@ export class BirthdayHostSession {
     const sock = this.sHost;
     if (this.closed || this.winner || !offers || !sock || this.stopSprayFn) return;
     const stealth = this.lowTtlStealthEffective;
-    const ports = generateBirthdaySprayPorts({
+    const plan = buildBirthdaySprayPlan({
       observedPorts: offers.observedPorts,
-      totalPorts:
-        this.options.sprayTotalPorts ??
-        (stealth ? DEFAULT_SPRAY_TOTAL_PORTS : GENTLE_SPRAY_TOTAL_PORTS),
+      stealthTtl: stealth,
+      totalPorts: this.options.sprayTotalPorts,
+      batchSize: this.options.sprayBatchSize,
+      intervalMs: this.options.sprayIntervalMs,
     });
-    if (ports.length === 0) return;
+    if (plan.ports.length === 0) return;
 
     const sprayTtl = this.options.sprayTtl ?? DEFAULT_SPRAY_TTL;
     this.callbacks.log?.(
-      `Birthday punch spraying ${ports.length} NAT3 pinholes (ttl=${sprayTtl}, stealth=${stealth}) -> ${offers.clientIp} (observed=${offers.observedPorts?.join(',') || 'none'}, probes=${offers.peers.length})`,
+      `Birthday punch spraying ${plan.ports.length} NAT3 pinholes (sniper=${plan.sniperCount}, ttl=${sprayTtl}, stealth=${stealth}) -> ${offers.clientIp} (observed=${offers.observedPorts?.slice(0, 8).join(',') || 'none'}, probes=${offers.peers.length})`,
     );
     this.stopSprayFn = startBirthdaySpraySchedule({
       socket: sock,
       clientIp: offers.clientIp,
-      ports,
+      ports: plan.ports,
+      sniperCount: plan.sniperCount,
+      sniperPauseMs: this.options.sniperPauseMs,
       sprayTtl,
-      batchSize: this.options.sprayBatchSize ?? (stealth ? undefined : GENTLE_SPRAY_BATCH_SIZE),
-      intervalMs: this.options.sprayIntervalMs ?? (stealth ? undefined : GENTLE_SPRAY_INTERVAL_MS),
+      batchSize: plan.batchSize,
+      intervalMs: plan.intervalMs,
       isAlive: () => !this.closed && !this.winner && this.sHost === sock,
     });
   }

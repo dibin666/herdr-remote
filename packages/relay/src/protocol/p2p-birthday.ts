@@ -16,7 +16,7 @@ import {
 } from './p2p-ip.js';
 
 export const P2P_BIRTHDAY_MAX_PEERS = 128;
-export const P2P_BIRTHDAY_MAX_OBSERVED_PORTS = 16;
+export const P2P_BIRTHDAY_MAX_OBSERVED_PORTS = 32;
 
 const UFRAG_PATTERN = /^[A-Za-z0-9+/]{4,32}$/;
 const PWD_PATTERN = /^[A-Za-z0-9+/]{22,128}$/;

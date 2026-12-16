@@ -189,9 +189,10 @@ export class HostCandidateEnhancer {
 
   /** Return the primary remote IPv4 srflx peer target for Wave 2 sequential pinhole warming. */
   getPinholeWarmingTarget(): PinholeWarmingTarget | null {
-    // Random-port symmetric NAT4 is handled by birthday_punch; spraying 384
-    // sequential ports on a regular WebRTC attempt only risks remote IPS blacklisting.
-    if (this.lastBrowserNat === 'symmetric_random') return null;
+    // Only warm once the remote NAT is confirmed symmetric_sequential: Cone peers
+    // do not need speculative bursts, and arming before NAT classification completes
+    // leaks 256-port bursts at symmetric_random corporate firewalls before birthday_punch.
+    if (this.lastBrowserNat !== 'symmetric_sequential') return null;
     const byIp = new Map<string, number[]>();
     for (const cand of this.observedRemoteSrflx) {
       if (getIpFamily(cand.ip) !== 'ipv4') continue;

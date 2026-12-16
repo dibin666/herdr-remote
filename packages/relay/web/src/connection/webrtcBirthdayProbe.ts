@@ -16,13 +16,16 @@ const PROBE_CREATE_BATCH_SIZE = 16;
 const STUN_DISCOVERY_MAX_MS = 900;
 const STUN_DISCOVERY_FIRST_SETTLE_MS = 320;
 const STUN_DISCOVERY_SETTLE_MS = 120;
+const MAX_LOCAL_PORTS_PER_PROBE = 2;
 const SRFLX_UDP_RE = /^candidate:\S+\s+1\s+udp\s+\d+\s+(\S+)\s+(\d+)\s+typ\s+srflx\b/i;
+const HOST_UDP_RE = /^candidate:\S+\s+1\s+udp\s+\d+\s+\S+\s+(\d+)\s+typ\s+host\b/i;
 
 export interface BirthdayProbeEntry {
   pc: RTCPeerConnection;
   dc: RTCDataChannel;
   ufrag: string;
   pwd: string;
+  localPorts: number[];
 }
 
 export interface ParsedOfferMeta {
@@ -162,6 +165,7 @@ export async function discoverBrowserDirectIpv4(params: {
 export async function createBirthdayProbePool(params: {
   ctor: BrowserRtcPeerConnectionCtor;
   probeCount: number;
+  sniperProbeCount?: number;
   isClosed: () => boolean;
   onEntryOpen: (entry: BirthdayProbeEntry) => void;
 }): Promise<{ probes: BirthdayProbeEntry[]; meta: ParsedOfferMeta } | null> {
@@ -181,13 +185,30 @@ export async function createBirthdayProbePool(params: {
   if (params.isClosed()) return null;
 
   const targetCount = Math.max(1, Math.min(params.probeCount, P2P_BIRTHDAY_MAX_PEERS));
+  const sniperCount = Math.max(0, Math.min(params.sniperProbeCount ?? 0, targetCount));
   const probes: BirthdayProbeEntry[] = [];
   let meta: ParsedOfferMeta | null = null;
   const config: RTCConfiguration = cert
     ? { iceServers: [], certificates: [cert] }
     : { iceServers: [] };
 
-  const initOne = async (pc: RTCPeerConnection, dc: RTCDataChannel) => {
+  const initOne = async (pc: RTCPeerConnection, dc: RTCDataChannel, captureLocalPort: boolean) => {
+    const localPorts: number[] = [];
+    if (captureLocalPort) {
+      // Capture each Wave-0 probe's exact local UDP port (exposed even with mDNS).
+      // Port-preserving corporate NAT4 firewalls map these exact ports 1:1, letting
+      // the host hit Wave 0 in ~12 packets without triggering UDP scan IPS bans.
+      pc.onicecandidate = (ev) => {
+        const line = ev.candidate?.candidate;
+        if (!line || localPorts.length >= MAX_LOCAL_PORTS_PER_PROBE) return;
+        const m = HOST_UDP_RE.exec(line.trim());
+        if (!m) return;
+        const port = Number.parseInt(m[1], 10);
+        if (port >= 1_024 && port <= 65_535 && !localPorts.includes(port)) {
+          localPorts.push(port);
+        }
+      };
+    }
     try {
       const offer = await pc.createOffer();
       if (params.isClosed()) return closePcQuietly(pc, dc);
@@ -200,7 +221,7 @@ export async function createBirthdayProbePool(params: {
       if (!ufrag || !pwd || !parsed) return closePcQuietly(pc, dc);
       if (!meta) meta = parsed;
       if (parsed.fingerprint !== meta.fingerprint) return closePcQuietly(pc, dc);
-      const entry: BirthdayProbeEntry = { pc, dc, ufrag, pwd };
+      const entry: BirthdayProbeEntry = { pc, dc, ufrag, pwd, localPorts };
       dc.onopen = () => {
         if (!params.isClosed()) params.onEntryOpen(entry);
       };
@@ -219,7 +240,7 @@ export async function createBirthdayProbePool(params: {
         const pc = new params.ctor(config);
         const dc = pc.createDataChannel(P2P_DC_LABEL, { ordered: true });
         dc.binaryType = 'arraybuffer';
-        tasks.push(initOne(pc, dc));
+        tasks.push(initOne(pc, dc, i < sniperCount));
       } catch {
         quotaHit = true;
         break;
@@ -234,4 +255,28 @@ export async function createBirthdayProbePool(params: {
     return null;
   }
   return { probes, meta };
+}
+
+/** Merge Wave-0 local UDP ports (primary adapter first) with STUN srflx ports. */
+export function collectPriorityObservedPorts(
+  probes: readonly BirthdayProbeEntry[],
+  stunObservedPorts: readonly number[],
+  sniperProbeCount: number,
+): number[] {
+  const result: number[] = [];
+  const push = (port: number) => {
+    if (result.length >= P2P_BIRTHDAY_MAX_OBSERVED_PORTS) return;
+    if (Number.isInteger(port) && port >= 1_024 && port <= 65_535 && !result.includes(port)) {
+      result.push(port);
+    }
+  };
+  const wave0 = probes.slice(0, sniperProbeCount);
+  for (let pass = 0; pass < MAX_LOCAL_PORTS_PER_PROBE; pass += 1) {
+    for (const entry of wave0) {
+      const port = entry.localPorts[pass];
+      if (port !== undefined) push(port);
+    }
+  }
+  for (const port of stunObservedPorts) push(port);
+  return result;
 }

@@ -291,10 +291,15 @@ export function selectP2pStrategy({
       browserSuspectedSymmetric ||
       browserNatType === 'symmetric_sequential' ||
       browserNatType === 'symmetric_random';
-    // Once standard dual-stack WebRTC fails against a Symmetric NAT4 browser,
-    // escalate to Tailscale-style IPv4 Birthday Paradox punching for up to two
-    // attempts before cycling back to dual-stack (in case IPv6 becomes available).
-    if (browserSymmetric && failureCount >= 1 && birthdayFailures < 2) {
+    const hostHasOpenIpv6 = hostProfile.ipv6Status === 'open';
+    // Known symmetric_random browsers cannot punch through via standard ICE or
+    // sequential port prediction over IPv4; go straight to birthday_punch when
+    // host IPv6 is unavailable, and keep using birthday_punch on retries instead
+    // of wasting cycles on predict_browser_ports.
+    if (browserNatType === 'symmetric_random' && !hostHasOpenIpv6) {
+      return 'birthday_punch';
+    }
+    if (browserSymmetric && failureCount >= 1 && birthdayFailures % 3 !== 2) {
       return 'birthday_punch';
     }
     return browserSymmetric ? 'predict_browser_ports' : 'standard';
