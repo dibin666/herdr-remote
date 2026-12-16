@@ -174,8 +174,9 @@ export function buildPeerIceServers(
   const configuredStuns = configured.filter((entry) => !isTurnEntry(entry));
 
   // When using the default 6-server pool alongside reachable built-in STUN,
-  // pick 2 domestic IPv4 + 2 dual-stack IPv6 companions so multi-sample NAT
-  // classification and IPv6 srflx discovery both work inside and outside CN.
+  // pick 2 domestic dual-stack (IPv4+IPv6) + 2 global dual-stack companions so
+  // browsers in China discover direct domestic IPv6/IPv4 srflx without
+  // detouring through rule-mode overseas proxies, while global peers get low-RTT STUN.
   const orderedCompanions =
     relayStuns.length > 0 && isDefaultCompanionPool(configuredStuns)
       ? [configuredStuns[0], configuredStuns[1], configuredStuns[3], configuredStuns[4]]

@@ -221,71 +221,91 @@ export async function classifyNatBehavior(
     const hasLocalPublicMatch = localPublicIps.includes(mapped1.ip) && localPort === mapped1.port;
 
     let changeIpRejectedByFirewall = false;
-    if (otherAddress) {
-      const changeBoth = await sendStunRequest(
-        socket,
-        options.primaryStun.ip,
-        options.primaryStun.port,
-        { changeIp: true, changePort: true, retryDelaysMs },
-      );
-      const validChangeBoth =
-        changeBoth?.response.type === 'success' &&
-        (changeBoth.fromIp !== options.primaryStun.ip ||
-          (otherAddress.ip === options.primaryStun.ip &&
-            changeBoth.fromPort !== options.primaryStun.port));
-      if (validChangeBoth) {
+    // RFC 5780 §4.4: run filtering tests from a fresh local socket when earlier
+    // mapping probes contacted alternate ports/IPs on `socket`, so those probes
+    // cannot pre-open a NAT3 pinhole and misclassify Port-Restricted as Cone.
+    const needsFreshFilterSocket = ownsSocket && extraTargets.length > 0;
+    const filterSocket = needsFreshFilterSocket ? await bindEphemeralUdpSocket('udp4') : socket;
+    try {
+      let filterReady = true;
+      if (needsFreshFilterSocket) {
+        const primeRes = await sendStunRequest(
+          filterSocket,
+          options.primaryStun.ip,
+          options.primaryStun.port,
+          { retryDelaysMs },
+        );
+        filterReady = primeRes?.response.type === 'success';
+      }
+
+      if (filterReady && otherAddress) {
+        const changeBoth = await sendStunRequest(
+          filterSocket,
+          options.primaryStun.ip,
+          options.primaryStun.port,
+          { changeIp: true, changePort: true, retryDelaysMs },
+        );
+        const validChangeBoth =
+          changeBoth?.response.type === 'success' &&
+          (changeBoth.fromIp !== options.primaryStun.ip ||
+            (otherAddress.ip === options.primaryStun.ip &&
+              changeBoth.fromPort !== options.primaryStun.port));
+        if (validChangeBoth) {
+          return {
+            natType: hasLocalPublicMatch ? 'open' : 'full_cone',
+            mappedIp: mapped1.ip,
+            mappedPort: mapped1.port,
+            samples,
+            filtering: 'open',
+            mapping,
+            otherAddress,
+          };
+        }
+        if (!changeBoth) {
+          changeIpRejectedByFirewall = true;
+        }
+      }
+
+      const changePort = filterReady
+        ? await sendStunRequest(filterSocket, options.primaryStun.ip, options.primaryStun.port, {
+            changePort: true,
+            retryDelaysMs,
+          })
+        : null;
+
+      // RFC 5780: a reply from the SAME port means the server ignored CHANGE-REQUEST.
+      if (
+        changePort?.response.type === 'success' &&
+        changePort.fromPort !== options.primaryStun.port
+      ) {
+        const isOpen = hasLocalPublicMatch && !changeIpRejectedByFirewall;
         return {
-          natType: hasLocalPublicMatch ? 'open' : 'full_cone',
+          natType: isOpen ? 'open' : eimProven ? 'address_restricted' : 'unknown',
           mappedIp: mapped1.ip,
           mappedPort: mapped1.port,
           samples,
-          filtering: 'open',
+          filtering: isOpen ? 'open' : 'address_restricted',
           mapping,
           otherAddress,
         };
       }
-      if (!changeBoth) {
-        changeIpRejectedByFirewall = true;
+
+      const changePortIgnored =
+        changePort?.response.type === 'success' && changePort.fromPort === options.primaryStun.port;
+      if (changePort?.response.type === 'error' || changePortIgnored) {
+        return {
+          natType:
+            hasLocalPublicMatch && eimProven ? 'open' : eimProven ? 'port_restricted' : 'unknown',
+          mappedIp: mapped1.ip,
+          mappedPort: mapped1.port,
+          samples,
+          filtering: 'unknown',
+          mapping,
+          otherAddress,
+        };
       }
-    }
-
-    const changePort = await sendStunRequest(
-      socket,
-      options.primaryStun.ip,
-      options.primaryStun.port,
-      { changePort: true, retryDelaysMs },
-    );
-
-    // RFC 5780: a reply from the SAME port means the server ignored CHANGE-REQUEST.
-    if (
-      changePort?.response.type === 'success' &&
-      changePort.fromPort !== options.primaryStun.port
-    ) {
-      const isOpen = hasLocalPublicMatch && !changeIpRejectedByFirewall;
-      return {
-        natType: isOpen ? 'open' : eimProven ? 'address_restricted' : 'unknown',
-        mappedIp: mapped1.ip,
-        mappedPort: mapped1.port,
-        samples,
-        filtering: isOpen ? 'open' : 'address_restricted',
-        mapping,
-        otherAddress,
-      };
-    }
-
-    const changePortIgnored =
-      changePort?.response.type === 'success' && changePort.fromPort === options.primaryStun.port;
-    if (changePort?.response.type === 'error' || changePortIgnored) {
-      return {
-        natType:
-          hasLocalPublicMatch && eimProven ? 'open' : eimProven ? 'port_restricted' : 'unknown',
-        mappedIp: mapped1.ip,
-        mappedPort: mapped1.port,
-        samples,
-        filtering: 'unknown',
-        mapping,
-        otherAddress,
-      };
+    } finally {
+      if (needsFreshFilterSocket) closeSocketQuietly(filterSocket);
     }
 
     return {

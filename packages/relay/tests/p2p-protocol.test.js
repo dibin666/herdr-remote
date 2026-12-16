@@ -66,8 +66,8 @@ test('WebRTC P2P capability, constants, and curated companion STUN defaults', ()
   assert.equal(P2P_FRAME_HEADER_BYTES, 5);
 
   assert.deepEqual(DEFAULT_COMPANION_STUN_SERVERS, [
-    'stun:stun.chat.bilibili.com:3478',
-    'stun:stun.miwifi.com:3478',
+    'stun:stun.biliapi.net:3478',
+    'stun:stun.pinduoduo.com:3478',
     'stun:stun.douyucdn.cn:18002',
     'stun:stun.cloudflare.com:3478',
     'stun:stun.nextcloud.com:443',

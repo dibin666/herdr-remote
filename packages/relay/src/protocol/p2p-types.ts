@@ -37,14 +37,15 @@ export interface IceServerConfig {
 }
 
 /**
- * Curated domestic + global dual-stack companion STUN pool paired with the
- * relay's built-in RFC 5780 STUN server so NAT detection, multi-sample
- * symmetric stride analysis, and IPv6 srflx gathering work reliably both inside
- * and outside mainland China.
+ * Curated domestic dual-stack + global dual-stack companion STUN pool paired
+ * with the relay's built-in RFC 5780 STUN server so NAT detection, multi-sample
+ * symmetric stride analysis, and direct low-latency IPv6/IPv4 srflx gathering
+ * work reliably both inside and outside mainland China (including under
+ * split-tunnel / rule-mode proxies where overseas STUN would return a proxied IP).
  */
 export const DEFAULT_COMPANION_STUN_SERVERS: readonly string[] = [
-  'stun:stun.chat.bilibili.com:3478',
-  'stun:stun.miwifi.com:3478',
+  'stun:stun.biliapi.net:3478',
+  'stun:stun.pinduoduo.com:3478',
   'stun:stun.douyucdn.cn:18002',
   'stun:stun.cloudflare.com:3478',
   'stun:stun.nextcloud.com:443',

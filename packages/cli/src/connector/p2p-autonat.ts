@@ -32,8 +32,11 @@ const DEFAULT_PROBE_RESPONDER_TTL_MS = 15_000;
 const DEFAULT_STUN_PORT = 3478;
 const MAX_IPV6_PROBE_TARGETS = 10;
 
-// Last-resort IPv6 anycast STUN literals used only if hostname AAAA lookups fail (e.g. Fake-IP DNS).
+// Last-resort IPv6 STUN literals (domestic CN first, then global anycast) used
+// only when hostname AAAA lookups fail (e.g. Fake-IP DNS stripping AAAA records).
 export const FALLBACK_IPV6_STUN_TARGETS: readonly { host: string; port: number }[] = [
+  { host: '2402:4e00:140c:a000:0:9e09:4847:20f3', port: 3478 },
+  { host: '2409:8c20:5022:2000:0:4:0:28', port: 3478 },
   { host: '2606:4700:49::', port: 3478 },
   { host: '2001:4860:4864:5:8000::1', port: 19_302 },
 ];

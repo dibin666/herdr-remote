@@ -303,6 +303,44 @@ test('classifyNatBehavior detects open, full_cone, address_restricted, and port_
   });
   assert.equal(ignoreChangeRes.natType, 'port_restricted');
   assert.equal(ignoreChangeRes.filtering, 'unknown');
+
+  // 6. Stateful Port-Restricted NAT3 firewall: altPort only passes replies back to local ports
+  // that already sent an outbound packet to altPort. Filtering tests MUST use a fresh local
+  // socket (RFC 5780 §4.4) so earlier mapping probes to altPort do not open a pinhole and
+  // falsely classify NAT3 as address_restricted or full_cone.
+  const altPinholedClientPorts = new Set();
+  const statefulAlt = await createMockStunServer(t, ({ sock, txId, rinfo }) => {
+    altPinholedClientPorts.add(rinfo.port);
+    sock.send(
+      buildMockStunSuccess(txId, { mappedIp: '203.0.113.23', mappedPort: 46200 }),
+      rinfo.port,
+      rinfo.address,
+    );
+  });
+  const statefulPrimary = await createMockStunServer(t, ({ sock, txId, changeFlags, rinfo }) => {
+    const reply = buildMockStunSuccess(txId, {
+      mappedIp: '203.0.113.23',
+      mappedPort: 46200,
+      otherAddress: { ip: '127.0.0.1', port: statefulAlt.port },
+    });
+    if (changeFlags !== 0) {
+      // Only deliver CHANGE-REQUEST replies from statefulAlt if the NAT3 firewall already
+      // saw an outbound packet from this exact client socket to statefulAlt.
+      if (altPinholedClientPorts.has(rinfo.port)) {
+        statefulAlt.sock.send(reply, rinfo.port, rinfo.address);
+      }
+      return;
+    }
+    sock.send(reply, rinfo.port, rinfo.address);
+  });
+  const statefulRes = await classifyNatBehavior({
+    primaryStun: { ip: '127.0.0.1', port: statefulPrimary.port },
+    altPortStun: { ip: '127.0.0.1', port: statefulAlt.port },
+    localPublicIps: [],
+    retryDelaysMs: [60, 80],
+  });
+  assert.equal(statefulRes.natType, 'port_restricted');
+  assert.equal(statefulRes.filtering, 'port_restricted');
 });
 
 test('classifyNatBehavior detects symmetric_sequential (+1, +2, -1), symmetric_random, udp_blocked, and unknown', async (t) => {

@@ -956,8 +956,8 @@ On host authentication, the relay attaches a `p2p` configuration object
     "stunAltHost": "203.0.113.11",
     "iceServers": [{ "urls": "stun:herdr.example.com:3478" }],
     "companionStunServers": [
-      "stun:stun.chat.bilibili.com:3478",
-      "stun:stun.miwifi.com:3478",
+      "stun:stun.biliapi.net:3478",
+      "stun:stun.pinduoduo.com:3478",
       "stun:stun.douyucdn.cn:18002",
       "stun:stun.cloudflare.com:3478",
       "stun:stun.nextcloud.com:443",
