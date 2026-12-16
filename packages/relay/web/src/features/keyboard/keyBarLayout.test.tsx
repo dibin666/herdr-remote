@@ -42,6 +42,7 @@ describe('Touch key bar layout', () => {
       'right',
       'drawer_symbols',
       'drawer_fn',
+      'drawer_snippets',
       'enter',
     ]);
   });
@@ -109,6 +110,23 @@ describe('Touch key bar layout', () => {
       'drawer_fn',
     ].map((id) => byId.get(id)!);
     expect(sanitizeVirtualKeys(oldestLegacy).map((key) => key.id)).toEqual(
+      DEFAULT_TOOLBAR_KEYS.map((key) => key.id),
+    );
+
+    const preSnippetsDefault = [
+      'esc',
+      'tab',
+      'ctrl',
+      'alt',
+      'left',
+      'up',
+      'down',
+      'right',
+      'drawer_symbols',
+      'drawer_fn',
+      'enter',
+    ].map((id) => byId.get(id)!);
+    expect(sanitizeVirtualKeys(preSnippetsDefault).map((key) => key.id)).toEqual(
       DEFAULT_TOOLBAR_KEYS.map((key) => key.id),
     );
 

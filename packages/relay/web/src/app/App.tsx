@@ -32,9 +32,14 @@ function AppContent() {
   const [draftText, setDraftText] = useState('');
   const [draftEnterToSend, setDraftEnterToSend] = useState(true);
   const [draftAppendEnter, setDraftAppendEnter] = useState(false);
+  const [findTrigger, setFindTrigger] = useState(0);
   const openSettings = (tab?: SettingsTab) => {
     setSettingsTab(tab);
     setIsSettingsOpen(true);
+  };
+  const openTerminalFind = () => {
+    setCurrentView('terminal');
+    setFindTrigger((count) => count + 1);
   };
 
   const { updateSettings, addProfileAndConnect, settings } = useSettings();
@@ -212,7 +217,7 @@ function AppContent() {
             style={layerVisibilityStyle(isTerminalActive)}
             aria-hidden={!isTerminalActive}
           >
-            <TerminalView isActive={isTerminalActive} />
+            <TerminalView isActive={isTerminalActive} findTrigger={findTrigger} />
             {isDraftOpen && (
               <DraftInputBar
                 value={draftText}
@@ -228,6 +233,7 @@ function AppContent() {
             <KeyToolbar
               compact={isMobileShell}
               onCustomize={() => openSettings('keyBar')}
+              onManageSnippets={() => openSettings('snippets')}
               draftOpen={isDraftOpen}
               hasDraft={draftText.trim().length > 0}
               onToggleDraft={() => setIsDraftOpen((open) => !open)}
@@ -270,6 +276,7 @@ function AppContent() {
             onToggleDraft={() => setIsDraftOpen((open) => !open)}
             wakeLockSupported={wakeLock.supported}
             wakeLockActive={wakeLock.active}
+            onOpenFind={openTerminalFind}
           />
         )}
       </div>
@@ -280,6 +287,8 @@ function AppContent() {
         <SessionStatusLine
           onAddProfile={openAddHost}
           onOpenSettings={() => openSettings()}
+          onOpenSnippetsSettings={() => openSettings('snippets')}
+          onOpenFind={openTerminalFind}
           onOpenAdmin={() => handleNavigate('admin')}
         />
       )}

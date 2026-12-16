@@ -18,6 +18,8 @@ import { TerminalCopySurface } from './TerminalCopySurface';
 import { nativeCopyPane } from './nativeCopy';
 import { hostPaletteToTheme } from './theme';
 import { ImageLightbox } from './images/ImageLightbox';
+import { TerminalFindBar } from './find/TerminalFindBar';
+import { useTerminalFind } from './find/useTerminalFind';
 import {
   INITIAL_TOUCH_DEBUG,
   isTouchDebugEnabled,
@@ -46,9 +48,15 @@ interface TerminalViewProps {
    * so no xterm state, buffer or WebSocket session is torn down.
    */
   isActive?: boolean;
+  /** Incrementing this opens and focuses the terminal Find bar. */
+  findTrigger?: number;
 }
 
-export const TerminalView: React.FC<TerminalViewProps> = ({ onTerminalFocus, isActive = true }) => {
+export const TerminalView: React.FC<TerminalViewProps> = ({
+  onTerminalFocus,
+  isActive = true,
+  findTrigger = 0,
+}) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
   const surfaceRef = useRef<HTMLDivElement>(null);
@@ -218,6 +226,14 @@ export const TerminalView: React.FC<TerminalViewProps> = ({ onTerminalFocus, isA
     onRendererKind: setRendererKind,
   });
 
+  const find = useTerminalFind({
+    termRef,
+    rendererRef,
+    isActive,
+    terminalResetVersion,
+    findTrigger,
+  });
+
   const activeProfileName = React.useMemo(
     () => profiles.find((profile) => profile.id === activeProfileId)?.displayName ?? null,
     [profiles, activeProfileId],
@@ -370,6 +386,23 @@ export const TerminalView: React.FC<TerminalViewProps> = ({ onTerminalFocus, isA
           </div>
         </div>
       ) : null}
+
+      <TerminalFindBar
+        isOpen={find.isOpen}
+        focusToken={find.focusToken}
+        query={find.query}
+        caseSensitive={find.caseSensitive}
+        regex={find.regex}
+        matchCount={find.matches.length}
+        activeIndex={find.activeIndex}
+        error={find.error}
+        onQueryChange={find.setQuery}
+        onToggleCaseSensitive={find.toggleCaseSensitive}
+        onToggleRegex={find.toggleRegex}
+        onNext={find.next}
+        onPrev={find.prev}
+        onClose={find.close}
+      />
 
       {previewImage ? (
         <ImageLightbox image={previewImage} onClose={() => setPreviewImage(null)} />

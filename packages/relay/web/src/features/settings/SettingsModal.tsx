@@ -5,6 +5,7 @@ import type { AgentProfileId } from '@/features/agents/agentKeymaps';
 import { getDefaultSettings } from './storage';
 import { AgentKeymapsTab } from './AgentKeymapsTab';
 import { GeneralTab } from './GeneralTab';
+import { SnippetsTab } from './SnippetsTab';
 import { DANGER_GHOST } from './styles';
 import { useArmedAction } from './useArmedAction';
 import { VirtualKeysTab } from './VirtualKeysTab';
@@ -13,7 +14,7 @@ import { Button, Modal, Tabs } from '@/shared/ui';
 /* The key bar's two halves — its base keys and its agent shortcuts — are one
    tab because they draw the same row of caps; two tabs for one bar made the
    dialog promise a split the bar does not have. */
-export type SettingsTab = 'general' | 'keyBar';
+export type SettingsTab = 'general' | 'keyBar' | 'snippets';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -65,6 +66,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       agentAlertNotify: defaults.agentAlertNotify,
       virtualKeys: defaults.virtualKeys,
       agentKeymaps: defaults.agentKeymaps,
+      snippets: defaults.snippets,
     });
     addToast('info', t('settings.resetDefaultsToast'));
   });
@@ -114,6 +116,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         tabs={[
           { id: 'general', label: t('settings.tabGeneral'), index: 1 },
           { id: 'keyBar', label: t('settings.tabKeyBar'), index: 2 },
+          { id: 'snippets', label: t('settings.tabSnippets'), index: 3 },
         ]}
         activeId={activeTab}
         onSelect={(id) => setActiveTab(id as SettingsTab)}
@@ -130,6 +133,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <VirtualKeysTab />
         </div>
       )}
+      {activeTab === 'snippets' && <SnippetsTab />}
     </Modal>
   );
 };

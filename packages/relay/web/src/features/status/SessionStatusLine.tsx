@@ -20,6 +20,8 @@ const actionClass =
 interface SessionStatusLineProps {
   onAddProfile?: () => void;
   onOpenSettings?: () => void;
+  onOpenSnippetsSettings?: () => void;
+  onOpenFind?: () => void;
   onOpenAdmin?: () => void;
 }
 
@@ -32,6 +34,8 @@ interface SessionStatusLineProps {
 export const SessionStatusLine: React.FC<SessionStatusLineProps> = ({
   onAddProfile = () => {},
   onOpenSettings,
+  onOpenSnippetsSettings,
+  onOpenFind,
   onOpenAdmin,
 }) => {
   const { settings, t } = useSettings();
@@ -112,7 +116,11 @@ export const SessionStatusLine: React.FC<SessionStatusLineProps> = ({
                 <span className="text-tui-text">{rttMs}ms</span>
               </span>
             ) : null,
-            <ToolsMenu key="tools" />,
+            <ToolsMenu
+              key="tools"
+              onOpenFind={onOpenFind}
+              onOpenSnippetsSettings={onOpenSnippetsSettings}
+            />,
             onOpenSettings ? (
               <button
                 key="settings"

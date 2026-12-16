@@ -10,7 +10,7 @@ export interface ToolbarKeyDef {
   enabled: boolean;
   title?: string;
   modifierType?: 'ctrl' | 'alt' | 'shift' | 'meta';
-  drawerType?: 'fn' | 'chords' | 'symbols';
+  drawerType?: 'fn' | 'chords' | 'symbols' | 'snippets';
   isPlainChar?: boolean;
 }
 
@@ -71,6 +71,15 @@ export const DEFAULT_TOOLBAR_KEYS: ToolbarKeyDef[] = [
     enabled: true,
     drawerType: 'fn',
     title: 'Function Keys (F1-F12)',
+  },
+  {
+    id: 'drawer_snippets',
+    label: 'Snippets',
+    code: '',
+    type: 'drawer',
+    enabled: true,
+    drawerType: 'snippets',
+    title: 'Snippets & Macros',
   },
   {
     id: 'enter',
@@ -301,6 +310,15 @@ export const ALL_AVAILABLE_KEYS: ToolbarKeyDef[] = [
     enabled: true,
     drawerType: 'fn',
     title: 'Function Keys (F1-F12)',
+  },
+  {
+    id: 'drawer_snippets',
+    label: 'Snippets',
+    code: '',
+    type: 'drawer',
+    enabled: true,
+    drawerType: 'snippets',
+    title: 'Snippets & Macros',
   },
 
   // Frequent Terminal Symbols

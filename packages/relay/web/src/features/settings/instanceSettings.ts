@@ -31,7 +31,9 @@ const VIEW_KEYS = [
  * Per instance, the same in every window: a rebound agent shortcut is a fact
  * about the workstation's agents, not about one window's view of them.
  */
-const SHARED_KEYS = ['agentKeymaps'] as const satisfies ReadonlyArray<keyof StoredSettings>;
+const SHARED_KEYS = ['agentKeymaps', 'snippets'] as const satisfies ReadonlyArray<
+  keyof StoredSettings
+>;
 
 type ViewKey = (typeof VIEW_KEYS)[number];
 type SharedKey = (typeof SHARED_KEYS)[number];

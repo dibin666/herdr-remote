@@ -347,6 +347,7 @@ export interface MockTerminalInstance {
   oscHandlers: Map<number, (data: string) => boolean>;
   registerMarker?: ReturnType<typeof vi.fn>;
   registerDecoration?: ReturnType<typeof vi.fn>;
+  scrollToLine?: ReturnType<typeof vi.fn>;
   [key: string]: unknown;
 }
 
@@ -413,6 +414,7 @@ vi.mock('@xterm/xterm', () => ({
         instance.resizeCalls.push({ cols, rows });
       }),
       scrollLines: vi.fn(),
+      scrollToLine: vi.fn(),
       focus: vi.fn(() => {
         instance.focusCount += 1;
       }),
@@ -543,6 +545,8 @@ export interface MockHerdrRenderer {
   textCanvas: HTMLCanvasElement;
   overlayProvider: (() => unknown) | null;
   typingZoneProvider: (() => unknown) | null;
+  searchMatches: readonly unknown[];
+  activeSearchIndex: number;
   overlayInvalidations: number;
   flushes: number;
   uninstalled: boolean;
@@ -578,6 +582,8 @@ vi.mock('@/features/terminal/render/HerdrRenderer', () => {
     textCanvas = Object.assign(document.createElement('canvas'), { width: 0, height: 0 });
     overlayProvider: (() => unknown) | null = null;
     typingZoneProvider: (() => unknown) | null = null;
+    searchMatches: readonly unknown[] = [];
+    activeSearchIndex = -1;
     overlayInvalidations = 0;
     flushes = 0;
     uninstalled = false;
@@ -591,6 +597,10 @@ vi.mock('@/features/terminal/render/HerdrRenderer', () => {
     }
     setTypingZoneProvider(provider: (() => unknown) | null) {
       this.typingZoneProvider = provider;
+    }
+    setSearchMatches(matches: readonly unknown[], activeIndex: number) {
+      this.searchMatches = matches;
+      this.activeSearchIndex = activeIndex;
     }
     invalidateOverlay() {
       this.overlayInvalidations += 1;

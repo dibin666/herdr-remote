@@ -2,6 +2,7 @@ import { Unicode11Addon } from '@xterm/addon-unicode11';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { type ITheme, Terminal } from '@xterm/xterm';
 import { openTerminalLink } from './terminalLinks';
+import { isMacPlatform } from './find/terminalSearch';
 
 /**
  * The xterm instance, with wide-character widths and links. The only palette
@@ -56,11 +57,27 @@ export function createTerminal({
     console.debug('Unicode11 addon unavailable, using default width table:', e);
   }
 
-  // xterm otherwise turns Ctrl/Cmd+V into C0.SYN and cancels browser paste.
-  // Let the browser event carry the controller's clipboard to the PTY.
+  // xterm otherwise turns Ctrl/Cmd+V into C0.SYN and cancels browser paste,
+  // and sends Ctrl+Shift+F / macOS Cmd+F into the PTY instead of opening Find.
   term.attachCustomKeyEventHandler((event) => {
-    const isPasteKey = event.code === 'KeyV' || event.key.toLowerCase() === 'v';
-    return !(isPasteKey && (event.ctrlKey || event.metaKey) && !event.altKey);
+    const key = event.key.toLowerCase();
+    const isPasteKey = event.code === 'KeyV' || key === 'v';
+    if (isPasteKey && (event.ctrlKey || event.metaKey) && !event.altKey) return false;
+    const isFindKey = event.code === 'KeyF' || key === 'f';
+    if (isFindKey && event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey) {
+      return false;
+    }
+    if (
+      isFindKey &&
+      isMacPlatform() &&
+      event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.shiftKey
+    ) {
+      return false;
+    }
+    return true;
   });
 
   try {

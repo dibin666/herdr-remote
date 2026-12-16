@@ -14,13 +14,14 @@ import { isWakeLockSupported } from './useWakeLock';
 export interface MobileControlSheetProps {
   onClose: () => void;
   onOpenSettings: () => void;
-  /** Open the paste box / the file list. Both outlive the sheet, so the shell owns them. */
+  /** Open the paste box / the file list / terminal find. They outlive the sheet, so the shell owns them. */
   onOpenPaste: () => void;
   onOpenFiles: () => void;
   draftOpen?: boolean;
   onToggleDraft?: () => void;
   wakeLockSupported?: boolean;
   wakeLockActive?: boolean;
+  onOpenFind?: () => void;
 }
 
 /**
@@ -49,6 +50,7 @@ export const MobileControlSheet: React.FC<MobileControlSheetProps> = ({
   onToggleDraft,
   wakeLockSupported,
   wakeLockActive = false,
+  onOpenFind,
 }) => {
   const { settings, updateSettings, language, setLanguage, t } = useSettings();
   const wakeLockAvailable = wakeLockSupported ?? isWakeLockSupported();
@@ -267,6 +269,21 @@ export const MobileControlSheet: React.FC<MobileControlSheetProps> = ({
             </span>
           </button>
         )}
+
+        {onOpenFind ? (
+          <button
+            type="button"
+            data-testid="mobile-find-in-terminal"
+            onClick={() => onOpenFind()}
+            className={cn(actionRowClass, idleRowClass)}
+            aria-label={t('find.menuLabel')}
+          >
+            <span className="truncate">{t('find.menuLabel')}</span>
+            <span aria-hidden="true" className="ml-auto shrink-0 text-tui-faint">
+              {GLYPH.chevronRight}
+            </span>
+          </button>
+        ) : null}
 
         <button
           type="button"

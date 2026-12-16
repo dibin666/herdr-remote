@@ -14,6 +14,7 @@ export interface MobileTerminalShellProps {
   onToggleDraft?: () => void;
   wakeLockSupported?: boolean;
   wakeLockActive?: boolean;
+  onOpenFind?: () => void;
 }
 
 /**
@@ -28,6 +29,7 @@ export const MobileTerminalShell: React.FC<MobileTerminalShellProps> = ({
   onToggleDraft,
   wakeLockSupported,
   wakeLockActive = false,
+  onOpenFind,
 }) => {
   const { t } = useSettings();
   const { sendKey } = useTerminalIO();
@@ -128,6 +130,14 @@ export const MobileTerminalShell: React.FC<MobileTerminalShellProps> = ({
               onToggleDraft={onToggleDraft}
               wakeLockSupported={wakeLockSupported}
               wakeLockActive={wakeLockActive}
+              onOpenFind={
+                onOpenFind
+                  ? () => {
+                      close();
+                      onOpenFind();
+                    }
+                  : undefined
+              }
             />
           </div>
         </>

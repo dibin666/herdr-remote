@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef } from 'react';
 import { useConnection, useSettings, useTerminalIO } from '@/context/TerminalContext';
 import { parseKeyCombo } from '@/shared/keys/keyCombo';
 import { encodeKeyWithModifiers } from '@/shared/keys/keyEncoder';
+import { formatSnippetPayload, type UserSnippet } from './snippets';
 
 export function useKeySender() {
   const { settings } = useSettings();
@@ -86,5 +87,20 @@ export function useKeySender() {
     [consumeModifierLatch, isController, sendKey, vibrate, warnViewerMode],
   );
 
-  return { vibrate, pressKey, sendCombo };
+  /** Sends a custom snippet's text (plus Enter when `submit` is true). */
+  const sendSnippet = useCallback(
+    (snippet: Pick<UserSnippet, 'text' | 'submit'>) => {
+      vibrate();
+      if (!isController) {
+        warnViewerMode();
+        return;
+      }
+      // Snippets send literal text; drop any latched modifier so it does not corrupt them.
+      consumeModifierLatch();
+      sendKey(formatSnippetPayload(snippet));
+    },
+    [consumeModifierLatch, isController, sendKey, vibrate, warnViewerMode],
+  );
+
+  return { vibrate, pressKey, sendCombo, sendSnippet };
 }

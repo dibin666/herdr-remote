@@ -1,4 +1,5 @@
 import type { Terminal } from '@xterm/xterm';
+import type { TerminalSearchMatch } from '@/features/terminal/find/terminalSearch';
 import { CaretGlide, caretTarget, type SlidingCaret } from './caretGlide';
 import { CellPainter } from './cellPainter';
 import type { ThemeColors } from './colors';
@@ -182,6 +183,13 @@ export class HerdrRenderer implements XtermRenderer {
   /** Where the user types, read on every frame; text appearing or clearing there fades. */
   setTypingZoneProvider(provider: (() => TypingZone | null) | null): void {
     this.typingZoneProvider = provider;
+  }
+
+  /** Highlights terminal search matches on the decoration layer. */
+  setSearchMatches(matches: readonly TerminalSearchMatch[], activeIndex: number): void {
+    if (this.disposed) return;
+    this.surface.decor.setSearchMatches(matches, activeIndex);
+    this.redrawDecor();
   }
 
   /** The overlay changed: repaint the rows it touched and touches now. */

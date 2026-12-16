@@ -77,6 +77,19 @@ const LEGACY_DEFAULT_KEY_ORDERS = [
     'drawer_fn',
     'enter',
   ],
+  [
+    'esc',
+    'tab',
+    'ctrl',
+    'alt',
+    'left',
+    'up',
+    'down',
+    'right',
+    'drawer_symbols',
+    'drawer_fn',
+    'enter',
+  ],
 ];
 
 function isUntouchedLegacyLayout(keys: ToolbarKeyDef[]): boolean {

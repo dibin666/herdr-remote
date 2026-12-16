@@ -21,6 +21,7 @@ import {
   isCoarsePointerDevice,
 } from '@/features/terminal/terminalLayout';
 import { DEFAULT_TERMINAL_FONT, migrateFontFamily } from '@/features/terminal/theme';
+import { sanitizeSnippets, type UserSnippet } from '@/features/keyboard/snippets';
 import {
   getDefaultVirtualKeys,
   sanitizeVirtualKeys,
@@ -63,6 +64,8 @@ export interface StoredSettings {
   virtualKeys: ToolbarKeyDef[];
   /** Agent shortcut overrides for the active instance, the same in every window. */
   agentKeymaps: AgentKeymapsSettings;
+  /** User-defined snippets / prompt macros for the active instance. */
+  snippets: UserSnippet[];
   /**
    * When an agent is blocked or done: count it in the tab title and badge the
    * icon (on by default, since both simply sit there), and optionally chime,
@@ -147,6 +150,7 @@ export function getDefaultSettings(): StoredSettings {
     keepScreenAwake: false,
     virtualKeys: getDefaultVirtualKeys(),
     agentKeymaps: {},
+    snippets: [],
     observerMode: false,
     adminToken: '',
     adminTokens: {},
@@ -336,6 +340,7 @@ export function loadSettings(): StoredSettings {
     predictiveEcho,
     virtualKeys,
     agentKeymaps: sanitizeAgentKeymaps(view.agentKeymaps),
+    snippets: sanitizeSnippets(view.snippets),
     agentAlertBadge: booleanSetting('agentAlertBadge'),
     agentAlertSound: booleanSetting('agentAlertSound'),
     agentAlertVibrate: booleanSetting('agentAlertVibrate'),
@@ -374,6 +379,7 @@ export function saveSettings(updates: Partial<StoredSettings>): StoredSettings {
   const current = loadSettings();
   const next: StoredSettings = { ...current, ...updates };
   next.agentKeymaps = sanitizeAgentKeymaps(next.agentKeymaps);
+  next.snippets = sanitizeSnippets(next.snippets);
   next.adminTokens = sanitizeAdminTokens(next.adminTokens);
   if (typeof next.adminToken === 'string')
     next.adminToken = next.adminToken.slice(0, MAX_PROFILE_TOKEN_LENGTH);

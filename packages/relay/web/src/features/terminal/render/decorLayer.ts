@@ -1,6 +1,8 @@
-// The layer above the text: the selection highlight and the underline of a
-// hovered link. It is redrawn whole, and only when either changes.
+// The layer above the text: search match highlights, the selection highlight,
+// the underline of a hovered link, and the sliding caret. Redrawn whole, and
+// only when one of them changes or the viewport moves.
 
+import type { SearchMatchSpan, TerminalSearchMatch } from '@/features/terminal/find/terminalSearch';
 import type { SlidingCaret } from './caretGlide';
 import type { ThemeColors } from './colors';
 import { CursorShape, paintCursorShape } from './cursor';
@@ -25,10 +27,36 @@ export interface DecorView {
   caret?: SlidingCaret | null;
 }
 
+/** Translucent warm highlight for non-active matches; text underneath stays legible. */
+const SEARCH_MATCH_FILL = 'rgba(249, 226, 175, 0.26)';
+/** Stronger accent highlight and outline for the currently focused match. */
+const SEARCH_ACTIVE_FILL = 'rgba(250, 179, 135, 0.48)';
+const SEARCH_ACTIVE_STROKE = 'rgba(250, 179, 135, 0.95)';
+
+function expandMatchSpans(match: TerminalSearchMatch, cols: number): readonly SearchMatchSpan[] {
+  if (match.segments && match.segments.length > 0) return match.segments;
+  if (match.length <= 0 || cols <= 0 || match.col >= cols) return [];
+  if (match.col + match.length <= cols) return [match];
+  const spans: SearchMatchSpan[] = [];
+  let row = match.row;
+  let col = Math.max(0, match.col);
+  let remaining = match.length;
+  while (remaining > 0) {
+    const take = Math.min(remaining, cols - col);
+    spans.push({ row, col, length: take });
+    remaining -= take;
+    row += 1;
+    col = 0;
+  }
+  return spans;
+}
+
 export class DecorLayer {
   readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D;
   private selection: SelectionRange | null = null;
+  private searchMatches: readonly TerminalSearchMatch[] = [];
+  private activeSearchIndex = -1;
   /** The hovered link, while xterm shows its underline. */
   link: LinkEvent | null = null;
 
@@ -53,6 +81,12 @@ export class DecorLayer {
         : null;
   }
 
+  /** Stores buffer-absolute search matches and the currently active index. */
+  setSearchMatches(matches: readonly TerminalSearchMatch[], activeIndex: number): void {
+    this.searchMatches = matches;
+    this.activeSearchIndex = activeIndex;
+  }
+
   paint({ dims, rows, cols, ydisp, colors, focused, dpr, cursorWidth, caret }: DecorView): void {
     const ctx = this.ctx;
     ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
@@ -65,6 +99,44 @@ export class DecorLayer {
         w * dims.cell.width,
         h * dims.cell.height,
       );
+
+    if (this.searchMatches.length > 0) {
+      const activeSpans: Array<{ x: number; y: number; w: number }> = [];
+      ctx.fillStyle = SEARCH_MATCH_FILL;
+      for (let i = 0; i < this.searchMatches.length; i++) {
+        const match = this.searchMatches[i];
+        const isActive = i === this.activeSearchIndex;
+        for (const span of expandMatchSpans(match, cols)) {
+          const viewRow = span.row - ydisp;
+          if (viewRow < 0 || viewRow >= rows) continue;
+          const startCol = Math.max(0, span.col);
+          const endCol = Math.min(cols, span.col + span.length);
+          if (endCol <= startCol) continue;
+          const width = endCol - startCol;
+          if (isActive) {
+            activeSpans.push({ x: startCol, y: viewRow, w: width });
+          } else {
+            fill(startCol, viewRow, width, 1);
+          }
+        }
+      }
+      if (activeSpans.length > 0) {
+        const strokeWidth = Math.max(1, dpr);
+        const inset = strokeWidth / 2;
+        ctx.fillStyle = SEARCH_ACTIVE_FILL;
+        ctx.strokeStyle = SEARCH_ACTIVE_STROKE;
+        ctx.lineWidth = strokeWidth;
+        for (const span of activeSpans) {
+          fill(span.x, span.y, span.w, 1);
+          ctx.strokeRect(
+            span.x * dims.cell.width + inset,
+            span.y * dims.cell.height + inset,
+            Math.max(0, span.w * dims.cell.width - strokeWidth),
+            Math.max(0, dims.cell.height - strokeWidth),
+          );
+        }
+      }
+    }
 
     if (selection) {
       const startRow = selection.start[1] - ydisp;

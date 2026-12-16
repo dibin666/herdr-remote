@@ -7,6 +7,7 @@ import { DEFAULT_TOOLBAR_KEYS, getLocalizedKeyTitle, type ToolbarKeyDef } from '
 import { AgentKeyActions } from './AgentKeyActions';
 import { CAP_ACTIVE, CAP_BASE, CAP_COMMIT, CAP_IDLE, capSizes } from './caps';
 import { ChordsDrawer, FnKeysDrawer, SymbolsDrawer } from './KeyDrawers';
+import { SnippetsDrawer } from './SnippetsDrawer';
 import { FileListButton } from '@/features/files/FileListButton';
 import { PasteButton } from './PasteButton';
 import { UploadButton, UploadFileInputs, UploadProgressBar } from './UploadControls';
@@ -32,6 +33,8 @@ interface KeyToolbarProps {
   hasDraft?: boolean;
   /** Toggles the native draft input bar above this toolbar. */
   onToggleDraft?: () => void;
+  /** Opens settings on the Snippets tab. */
+  onManageSnippets?: () => void;
 }
 
 /** The touch key bar; see `keyToolbar/caps.ts` for how its keys are drawn. */
@@ -41,10 +44,11 @@ export const KeyToolbar: React.FC<KeyToolbarProps> = ({
   draftOpen = false,
   hasDraft = false,
   onToggleDraft,
+  onManageSnippets,
 }) => {
   const { settings, updateSettings, t } = useSettings();
   const { modifierLatch, toggleModifierLatch } = useTerminalIO();
-  const { vibrate, pressKey: handleKeyPress, sendCombo } = useKeySender();
+  const { vibrate, pressKey: handleKeyPress, sendCombo, sendSnippet } = useKeySender();
   const { capHeight, keyClass, squareKeyClass, drawerToggleClass } = capSizes(compact);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -65,10 +69,10 @@ export const KeyToolbar: React.FC<KeyToolbarProps> = ({
     },
     [],
   );
-  // Expandable drawers
-  const [showFnKeys, setShowFnKeys] = useState(false);
-  const [showSymbols, setShowSymbols] = useState(false);
-  const [showQuickChords, setShowQuickChords] = useState(false);
+  // Expandable drawers (only one open at a time)
+  const [activeDrawer, setActiveDrawer] = useState<'fn' | 'chords' | 'symbols' | 'snippets' | null>(
+    null,
+  );
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
@@ -210,7 +214,16 @@ export const KeyToolbar: React.FC<KeyToolbarProps> = ({
       return (
         <>
           <span>Fn</span>
-          <KeyIcon name={showFnKeys ? 'close' : 'open'} />
+          <KeyIcon name={activeDrawer === 'fn' ? 'close' : 'open'} />
+        </>
+      );
+    }
+    if (keyDef.id === 'drawer_snippets') {
+      return (
+        <>
+          <KeyIcon name="snippets" />
+          <span>{t('snippets.drawerButton')}</span>
+          <KeyIcon name={activeDrawer === 'snippets' ? 'close' : 'open'} />
         </>
       );
     }
@@ -235,20 +248,8 @@ export const KeyToolbar: React.FC<KeyToolbarProps> = ({
     }
 
     // Drawer toggles
-    if (keyDef.type === 'drawer') {
-      if (keyDef.drawerType === 'fn') {
-        setShowFnKeys(!showFnKeys);
-        setShowSymbols(false);
-        setShowQuickChords(false);
-      } else if (keyDef.drawerType === 'chords') {
-        setShowQuickChords(!showQuickChords);
-        setShowFnKeys(false);
-        setShowSymbols(false);
-      } else if (keyDef.drawerType === 'symbols') {
-        setShowSymbols(!showSymbols);
-        setShowFnKeys(false);
-        setShowQuickChords(false);
-      }
+    if (keyDef.type === 'drawer' && keyDef.drawerType) {
+      setActiveDrawer((current) => (current === keyDef.drawerType ? null : keyDef.drawerType!));
       return;
     }
 
@@ -262,10 +263,8 @@ export const KeyToolbar: React.FC<KeyToolbarProps> = ({
       if (keyDef.modifierType === 'alt') return modifierLatch.alt;
       if (keyDef.modifierType === 'shift') return modifierLatch.shift;
     }
-    if (keyDef.type === 'drawer') {
-      if (keyDef.drawerType === 'fn') return showFnKeys;
-      if (keyDef.drawerType === 'chords') return showQuickChords;
-      if (keyDef.drawerType === 'symbols') return showSymbols;
+    if (keyDef.type === 'drawer' && keyDef.drawerType) {
+      return activeDrawer === keyDef.drawerType;
     }
     return false;
   };
@@ -322,9 +321,14 @@ export const KeyToolbar: React.FC<KeyToolbarProps> = ({
     >
       <UploadFileInputs fileInputRef={fileInputRef} anyFileInputRef={anyFileInputRef} />
       <UploadProgressBar collapsed={false} />
-      {showFnKeys && <FnKeysDrawer capHeight={capHeight} onKey={handleKeyPress} />}
-      {showQuickChords && <ChordsDrawer capHeight={capHeight} onKey={handleKeyPress} />}
-      {showSymbols && <SymbolsDrawer squareKeyClass={squareKeyClass} onKey={handleKeyPress} />}
+      {activeDrawer === 'fn' && <FnKeysDrawer capHeight={capHeight} onKey={handleKeyPress} />}
+      {activeDrawer === 'chords' && <ChordsDrawer capHeight={capHeight} onKey={handleKeyPress} />}
+      {activeDrawer === 'symbols' && (
+        <SymbolsDrawer squareKeyClass={squareKeyClass} onKey={handleKeyPress} />
+      )}
+      {activeDrawer === 'snippets' && (
+        <SnippetsDrawer capHeight={capHeight} onSend={sendSnippet} onManage={onManageSnippets} />
+      )}
 
       {/* Native scrolling lets a drag cross every key group without replacing
           the content. Paste, image and Enter stay pinned so the frequent
