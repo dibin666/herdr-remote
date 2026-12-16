@@ -6,7 +6,7 @@ import { StatusBanner } from '@/features/status/StatusBanner';
 import { TerminalView } from '@/features/terminal/TerminalView';
 import { OnboardingView } from '@/features/pairing/OnboardingView';
 import { KeyToolbar } from '@/features/keyboard/KeyToolbar';
-import { nativeCopyField } from '@/features/terminal/nativeCopy';
+import { nativeCopyPane } from '@/features/terminal/nativeCopy';
 import { isEventFromFormInput } from '@/shared/keys/dialogEscape';
 import { AddHostModal } from '@/features/pairing/AddHostModal';
 import { SettingsModal, type SettingsTab } from '@/features/settings/SettingsModal';
@@ -187,7 +187,7 @@ function AppContent() {
         // A field someone types into keeps the browser's menu — it is how a
         // mouse pastes a token and how a long press pastes on a phone. Dialogs
         // are portalled out of this element but still bubble through it.
-        if (nativeCopyField(e.target) || isEventFromFormInput(e.nativeEvent)) return;
+        if (nativeCopyPane(e.target) || isEventFromFormInput(e.nativeEvent)) return;
         e.preventDefault();
         e.stopPropagation();
       }}

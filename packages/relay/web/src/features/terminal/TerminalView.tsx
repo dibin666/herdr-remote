@@ -14,7 +14,7 @@ import { KeyboardOfferButton, useKeyboardOffer } from './KeyboardOfferButton';
 import { isCoarsePointerDevice } from './terminalLayout';
 import type { AttachedRenderer } from './terminalRenderer';
 import { TerminalCopySurface } from './TerminalCopySurface';
-import { nativeCopyField } from './nativeCopy';
+import { nativeCopyPane } from './nativeCopy';
 import { hostPaletteToTheme } from './theme';
 import { ImageLightbox } from './images/ImageLightbox';
 import {
@@ -257,7 +257,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({ onTerminalFocus, isA
    * makes Herdr's own menu appear, at the cell the user actually clicked.
    */
   const suppressBrowserMenu = (e: React.MouseEvent) => {
-    if (!nativeCopyField(e.target)) e.preventDefault();
+    if (!nativeCopyPane(e.target)) e.preventDefault();
   };
 
   return (

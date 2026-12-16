@@ -1,7 +1,8 @@
 // Taps and swipes drive the terminal; native copy controls own text selection.
 import type { Terminal } from '@xterm/xterm';
 import {
-  nativeCopyField,
+  clearNativeCopySelection,
+  nativeCopyPane,
   nativeCopySelection,
   TERMINAL_TOUCH_DRAG_THRESHOLD_PX,
 } from './nativeCopy';
@@ -47,7 +48,7 @@ export function attachGestureInput({
     getSurfaceElement,
     // Compatibility mousedown would focus xterm before a swipe is classified.
     allowSyntheticMouseFallback: false,
-    isNativeSelectionTarget: (target) => nativeCopyField(target) !== null,
+    isNativeSelectionTarget: (target) => nativeCopyPane(target) !== null,
     onImageTap: getImageAt
       ? (point) => {
           const image = getImageAt(point);
@@ -161,12 +162,12 @@ export function attachGestureInput({
       if (!eventIsInTerminal(event)) return;
       countEvent('pointerEvents', 'pointerdown');
       nativeTapEnded = false;
-      const field = nativeCopyField(event.target);
+      const pane = nativeCopyPane(event.target);
       const selected = nativeCopySelection(container);
       if (selected) {
         pointerController.handlePointerCancel();
-        if (!field) {
-          selected.blur();
+        if (!pane || pane !== selected) {
+          clearNativeCopySelection(container);
           if (event.cancelable) event.preventDefault();
           event.stopPropagation();
         }
@@ -188,7 +189,7 @@ export function attachGestureInput({
         }
       }
       const handled = pointerController.handlePointerDown(event, container);
-      if (handled && !field) event.stopPropagation();
+      if (handled && !pane) event.stopPropagation();
     });
     listen('pointermove', (event) => {
       if (!eventIsInTerminal(event, true)) return;
@@ -206,7 +207,7 @@ export function attachGestureInput({
         return;
       }
       pointerController.handlePointerMove(event);
-      if (event.pointerType !== 'mouse' && !nativeCopyField(event.target)) event.stopPropagation();
+      if (event.pointerType !== 'mouse' && !nativeCopyPane(event.target)) event.stopPropagation();
     });
     listen('pointerup', (event) => {
       if (!eventIsInTerminal(event, true)) return;
@@ -221,10 +222,10 @@ export function attachGestureInput({
         }
         return;
       }
-      const field = nativeCopyField(event.target);
-      nativeTapEnded = Boolean(field) && pointerController.getState() === 'pending';
+      const pane = nativeCopyPane(event.target);
+      nativeTapEnded = Boolean(pane) && pointerController.getState() === 'pending';
       pointerController.handlePointerUp(event);
-      if (event.pointerType !== 'mouse' && !field) event.stopPropagation();
+      if (event.pointerType !== 'mouse' && !pane) event.stopPropagation();
     });
     listen('pointercancel', (event) => {
       if (!eventIsInTerminal(event, true)) return;
@@ -232,15 +233,15 @@ export function attachGestureInput({
       if (mouseImagePress?.pointerId === event.pointerId) mouseImagePress = null;
       pointerController.handlePointerCancel(event);
       // Native selection commonly cancels the pointer stream when handles open.
-      if (event.pointerType !== 'mouse' && !nativeCopyField(event.target)) event.stopPropagation();
+      if (event.pointerType !== 'mouse' && !nativeCopyPane(event.target)) event.stopPropagation();
     });
 
     if (hasTouchEvents) {
       const suppressNativeTouch = (event: TouchEvent) => {
         if (!eventIsInTerminal(event, true)) return;
         debug?.((previous) => ({ ...previous, touchEvents: previous.touchEvents + 1 }));
-        if (nativeCopyField(event.target)) {
-          // A completed tap must not refocus the read-only field after xterm.
+        if (nativeCopyPane(event.target)) {
+          // Suppress the compatibility click after a completed tap on a copy pane.
           if (
             event.type === 'touchend' &&
             nativeTapEnded &&
@@ -262,34 +263,44 @@ export function attachGestureInput({
     listen('touchstart', (event) => {
       if (!eventIsInTerminal(event)) return;
       countEvent('touchEvents', 'touchstart');
-      if (selectionOwnsGesture()) return;
-      if (event.touches.length === 1 && !nativeCopyField(event.target)) event.stopPropagation();
+      const pane = nativeCopyPane(event.target);
+      const selected = nativeCopySelection(container);
+      if (selected) {
+        pointerController.handleTouchCancel();
+        if (!pane || pane !== selected) {
+          clearNativeCopySelection(container);
+          if (event.cancelable) event.preventDefault();
+          event.stopPropagation();
+        }
+        return;
+      }
+      if (event.touches.length === 1 && !pane) event.stopPropagation();
       pointerController.handleTouchStart(event, container);
     });
     listen('touchmove', (event) => {
       if (!eventIsInTerminal(event, true)) return;
       countEvent('touchEvents', 'touchmove');
       if (selectionOwnsGesture()) return;
-      if (event.touches.length === 1 && !nativeCopyField(event.target)) event.stopPropagation();
+      if (event.touches.length === 1 && !nativeCopyPane(event.target)) event.stopPropagation();
       pointerController.handleTouchMove(event);
     });
     listen('touchend', (event) => {
       if (!eventIsInTerminal(event, true)) return;
       countEvent('touchEvents', 'touchend');
       if (selectionOwnsGesture()) return;
-      if (!nativeCopyField(event.target)) event.stopPropagation();
+      if (!nativeCopyPane(event.target)) event.stopPropagation();
       pointerController.handleTouchEnd(event);
     });
     listen('touchcancel', (event) => {
       if (!eventIsInTerminal(event, true)) return;
       countEvent('touchEvents', 'touchcancel');
       pointerController.handleTouchCancel();
-      if (!nativeCopyField(event.target)) event.stopPropagation();
+      if (!nativeCopyPane(event.target)) event.stopPropagation();
     });
   }
 
   const onContextMenu = (event: MouseEvent) => {
-    if (!nativeCopyField(event.target)) event.preventDefault();
+    if (!nativeCopyPane(event.target)) event.preventDefault();
   };
   container.addEventListener('contextmenu', onContextMenu);
   detachInput.push(() => container.removeEventListener('contextmenu', onContextMenu));

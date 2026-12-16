@@ -289,7 +289,7 @@ select.tui-input option {
 
 /* A narrow mouse-driven window still sends its clicks to xterm. */
 @media (pointer: fine) {
-  .terminal-copy-field {
+  .terminal-copy-pane {
     pointer-events: none;
   }
 }
@@ -398,4 +398,49 @@ select.tui-input option {
 ::selection {
   background: var(--tui-accent);
   color: var(--tui-crust);
+}
+
+/* Transparent text overlay for seamless mobile selection: the live terminal
+   canvas stays visible underneath, tinted only by a translucent selection
+   highlight instead of swapping in an opaque monochrome text box. */
+.terminal-copy-pane {
+  -webkit-text-size-adjust: none;
+  text-size-adjust: none;
+  font-variant-ligatures: none;
+  font-kerning: none;
+  font-feature-settings:
+    'liga' 0,
+    'calt' 0;
+  text-spacing-trim: space-all;
+}
+
+.terminal-copy-pane,
+.terminal-copy-row,
+.terminal-copy-run {
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  background: transparent;
+}
+
+.terminal-copy-row,
+.terminal-copy-run {
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: default;
+}
+
+.terminal-copy-pane[data-copy-locked='true'],
+.terminal-copy-pane[data-copy-locked='true'] .terminal-copy-row,
+.terminal-copy-pane[data-copy-locked='true'] .terminal-copy-run {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.terminal-copy-pane::selection,
+.terminal-copy-row::selection,
+.terminal-copy-run::selection {
+  background: var(--terminal-copy-selection-bg, rgba(137, 180, 250, 0.35));
+  color: transparent;
+  -webkit-text-fill-color: transparent;
 }

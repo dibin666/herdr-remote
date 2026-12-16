@@ -1,14 +1,22 @@
 /**
- * The text mirror behind copy mode: the visible buffer rendered as ordinary
- * DOM text so the browser's own selection — touch handles, native menus —
- * works where xterm's canvas gives none.
+ * The text mirror behind seamless mobile copy: the visible buffer rendered as
+ * transparent grid-aligned DOM text so the browser's own selection handles and
+ * copy menu work directly over the full-color terminal canvas.
  */
 
 import type { Terminal } from '@xterm/xterm';
 import type { FlowRange } from './flowSelection';
 import type { PaneRegion } from './paneSelection';
 
-/** One mirrored row: its buffer row and a char-index map per column. */
+/** One visible terminal cell inside a mirrored row (continuation cells omitted). */
+export interface MirrorCell {
+  chars: string;
+  width: 1 | 2;
+  /** False when the buffer cell was never written (empty padding space). */
+  written: boolean;
+}
+
+/** One mirrored row: its buffer row, cell list, and char-index map per column. */
 interface MirrorRow {
   bufferRow: number;
   text: string;
@@ -20,6 +28,7 @@ interface MirrorRow {
    * naive col == charIndex alignment silently breaks on wide glyphs.
    */
   colCharStart: number[];
+  cells: MirrorCell[];
 }
 
 /** A pane region rendered for the mirror, with its rows in buffer order. */
@@ -29,9 +38,9 @@ export interface MirrorRegion {
 }
 
 /**
- * Read the region's visible rows verbatim — including trailing spaces, which
- * keep every column's char offset stable for both rendering alignment and
- * selection mapping.
+ * Read the region's visible rows verbatim — including trailing spaces in
+ * `text` for stable column offsets, while `cells` preserves each cell's grid
+ * width and written flag for exact DOM alignment.
  */
 export function mirrorRegion(term: Terminal, region: PaneRegion): MirrorRegion {
   const active = term?.buffer?.active;
@@ -42,6 +51,7 @@ export function mirrorRegion(term: Terminal, region: PaneRegion): MirrorRegion {
   for (let row = region.startRow; row <= region.endRow; row++) {
     const line = active.getLine(row);
     const colCharStart = new Array<number>(width + 1).fill(0);
+    const cells: MirrorCell[] = [];
     let text = '';
     if (line) {
       for (let c = region.startCol; c <= region.endCol; c++) {
@@ -53,45 +63,81 @@ export function mirrorRegion(term: Terminal, region: PaneRegion): MirrorRegion {
             // A continuation cell (width 0) carries no glyph of its own —
             // appending a space would push the wide char's DOM twin out of
             // its two-column span. Skip it so offsets stay on cells.
-            if (cell.getWidth?.() === 0) continue;
+            const cellWidth = cell.getWidth?.() ?? 1;
+            if (cellWidth === 0) continue;
             const chars = cell.getChars();
-            text += chars || ' ';
+            const display = chars || ' ';
+            text += display;
+            cells.push({
+              chars: display,
+              width: cellWidth === 2 ? 2 : 1,
+              written: chars !== '',
+            });
             continue;
           }
         }
         text += ' ';
+        cells.push({ chars: ' ', width: 1, written: false });
       }
     } else {
       text = ' '.repeat(width);
+      for (let i = 0; i < width; i++) cells.push({ chars: ' ', width: 1, written: false });
     }
     colCharStart[width] = text.length;
-    rows.push({ bufferRow: row, text, colCharStart, isWrapped: line?.isWrapped === true });
+    rows.push({ bufferRow: row, text, colCharStart, isWrapped: line?.isWrapped === true, cells });
   }
   return { region, rows };
 }
 
-/** Native control offsets include visual newlines; wrapped rows are one logical line. */
-export function mirrorSelectionText(mirror: MirrorRegion, start: number, end: number): string {
-  const from = Math.max(0, Math.min(start, end));
-  const to = Math.max(from, Math.max(start, end));
-  let offset = 0;
-  let text = '';
-  for (let index = 0; index < mirror.rows.length; index++) {
-    const row = mirror.rows[index];
-    const rowEnd = offset + row.text.length;
-    const sliceStart = Math.max(0, from - offset);
-    const sliceEnd = Math.min(row.text.length, to - offset);
-    if (sliceEnd > sliceStart) text += row.text.slice(sliceStart, sliceEnd).trimEnd();
-    if (
-      index < mirror.rows.length - 1 &&
-      from <= rowEnd &&
-      to > rowEnd &&
-      !mirror.rows[index + 1].isWrapped
-    )
-      text += '\n';
-    offset = rowEnd + 1;
+/**
+ * Extract cleaned terminal text for a DOM `Range` inside one copy pane.
+ *
+ * Reads only the rows belonging to `paneEl`, joins soft-wrapped rows without
+ * inserting spurious newlines, and preserves real line breaks and blank lines.
+ */
+export function extractPaneSelectionText(
+  paneEl: HTMLElement,
+  mirror: MirrorRegion,
+  range: Range,
+): string {
+  if (range.collapsed || mirror.rows.length === 0) return '';
+
+  const doc = paneEl.ownerDocument;
+  const rowEls = paneEl.querySelectorAll<HTMLElement>('[data-copy-row]');
+  const rowRange = doc.createRange();
+  const selected: Array<{ index: number; text: string }> = [];
+
+  for (const rowEl of rowEls) {
+    const index = Number(rowEl.dataset.copyRow);
+    if (!Number.isInteger(index) || index < 0 || index >= mirror.rows.length) continue;
+
+    rowRange.selectNodeContents(rowEl);
+    // W3C compareBoundaryPoints: START_TO_END compares range.end vs rowRange.start;
+    // END_TO_START compares range.start vs rowRange.end.
+    if (range.compareBoundaryPoints(Range.START_TO_END, rowRange) <= 0) break;
+    if (range.compareBoundaryPoints(Range.END_TO_START, rowRange) >= 0) continue;
+
+    if (range.compareBoundaryPoints(Range.START_TO_START, rowRange) > 0) {
+      rowRange.setStart(range.startContainer, range.startOffset);
+    }
+    if (range.compareBoundaryPoints(Range.END_TO_END, rowRange) < 0) {
+      rowRange.setEnd(range.endContainer, range.endOffset);
+    }
+    selected.push({ index, text: rowRange.toString() });
   }
-  return text.replace(/\u00a0/g, ' ').replace(/^\n+|\n+$/g, '');
+
+  let out = '';
+  for (let i = 0; i < selected.length; i++) {
+    const current = selected[i];
+    if (i > 0) {
+      const prev = selected[i - 1];
+      const continues =
+        current.index === prev.index + 1 && mirror.rows[current.index]?.isWrapped === true;
+      if (!continues) out += '\n'.repeat(Math.max(1, current.index - prev.index));
+    }
+    out += current.text;
+  }
+  return out.replace(/\u00a0/g, ' ').replace(/^\n+|\n+$/g, '');
 }
 
 /**

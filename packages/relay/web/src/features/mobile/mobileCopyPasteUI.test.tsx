@@ -151,11 +151,11 @@ describe('Mobile key-bar paste alongside native copying', () => {
     expect(sendInput).toHaveBeenCalledWith(new TextEncoder().encode('git pull origin main'));
   });
 
-  it('keeps paste disabled for a viewer while native copy fields remain available', async () => {
+  it('keeps paste disabled for a viewer while native copy panes remain available', async () => {
     const sendInput = await mount(false);
     fireEvent.click(screen.getByTestId('paste-btn'));
     expect(sendInput).not.toHaveBeenCalled();
     expect(screen.queryByPlaceholderText('长按此处粘贴，然后按发送')).toBeNull();
-    expect(screen.getAllByTestId('terminal-copy-field').length).toBeGreaterThan(0);
+    expect(screen.getAllByTestId('terminal-copy-pane').length).toBeGreaterThan(0);
   });
 });
