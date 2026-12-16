@@ -1,5 +1,6 @@
-// Bodies of the relay's HTTP API: GET /api/info, /api/status and
-// /api/admin/status, and POST /api/pair/start. Browser-safe: types only.
+// Bodies of the relay's HTTP API: GET /api/info, /api/status, /api/admin/status,
+// /api/host/devices, POST /api/pair/start, and DELETE /api/host/devices[/:id].
+// Browser-safe: types only.
 
 import type {
   P2pCandidateType,
@@ -78,8 +79,9 @@ export interface ConnectedClientInfo {
 }
 
 /**
- * A device that completed pairing and holds a long-lived token. Served only on
- * `/api/admin/status`, never on `/api/status`.
+ * A device that completed pairing and holds a long-lived token. Served on
+ * `/api/admin/status` (all hosts) and `/api/host/devices` (one host's own
+ * devices), never on `/api/status`.
  */
 export interface PairedDeviceInfo {
   deviceId: string;
@@ -90,6 +92,12 @@ export interface PairedDeviceInfo {
   expiresAtIso: string;
   userAgent?: string | null;
   lastIp?: string | null;
+}
+
+/** A paired device enriched with its live session state for its owning host. */
+export interface HostDeviceInfo extends PairedDeviceInfo {
+  online: boolean;
+  activeWindows: number;
 }
 
 export type HostStatus = 'online' | 'busy' | 'reconnecting' | 'offline';
@@ -217,4 +225,25 @@ export interface PairStartResponse {
   expiresAtIso: string;
   /** The web app's address with the code filled in. */
   pairUrl: string;
+}
+
+/** GET /api/host/devices, answered to a workstation's own host token. */
+export interface HostDevicesResponse {
+  ok: true;
+  hostId: string;
+  devices: HostDeviceInfo[];
+}
+
+/** DELETE /api/host/devices/:deviceId, answered to a workstation's own host token. */
+export interface RevokeHostDeviceResponse {
+  ok: true;
+  deviceId: string;
+  disconnected: number;
+}
+
+/** DELETE /api/host/devices, answered to a workstation's own host token. */
+export interface RevokeAllHostDevicesResponse {
+  ok: true;
+  revokedCount: number;
+  disconnected: number;
 }

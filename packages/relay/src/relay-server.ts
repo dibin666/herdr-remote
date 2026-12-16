@@ -74,6 +74,7 @@ class RelayServer implements RelayContext {
   pairFailures: AttemptWindow = { startedAt: 0, count: 0 };
   clientHandshakeAttempts = new Map<string, AttemptWindow>();
   hostHandshakeAttempts = new Map<string, AttemptWindow>();
+  hostApiAttempts = new Map<string, AttemptWindow>();
   /** Sockets that are upgraded but have not finished their hello. */
   pendingHandshakes = new Set<RelaySocket>();
   startedAt = Date.now();
@@ -247,6 +248,7 @@ class RelayServer implements RelayContext {
     this.pairAttempts.clear();
     this.clientHandshakeAttempts.clear();
     this.hostHandshakeAttempts.clear();
+    this.hostApiAttempts.clear();
     this.pendingHandshakes.clear();
     this.p2pObservations.clear();
     this.metrics.close();

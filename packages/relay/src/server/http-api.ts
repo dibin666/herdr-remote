@@ -5,11 +5,18 @@ import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { URL } from 'node:url';
-import type { PairStartResponse } from '../protocol/http.js';
+import type {
+  HostDeviceInfo,
+  HostDevicesResponse,
+  PairStartResponse,
+  RevokeAllHostDevicesResponse,
+  RevokeHostDeviceResponse,
+} from '../protocol/http.js';
 import { PROTOCOL_VERSION } from '../protocol/index.js';
 import { PACKAGE_ROOT } from '../relay-config.js';
 import { isTurnConfigured } from './p2p-strategy.js';
 import {
+  allowHostApiAttempt,
   allowPairAttempt,
   authorizedAdmin,
   authorizedHost,
@@ -179,6 +186,106 @@ const startPairing: Handler = (relay, req, res) => {
   }
 };
 
+/** Authenticate and rate-limit a workstation calling its own `/api/host/*` routes. */
+function hostAllowed(
+  relay: RelayContext,
+  req: IncomingMessage,
+  res: ServerResponse,
+): string | null {
+  if (!allowHostApiAttempt(relay, req)) {
+    sendError(res, 429, 'rate_limited', 'too many requests');
+    return null;
+  }
+  const hostId = authorizedHost(relay, req);
+  if (!hostId) {
+    sendError(res, 401, 'host_auth_required', 'a valid host id and token are required');
+    return null;
+  }
+  return hostId;
+}
+
+const listHostDevices: Handler = (relay, req, res) => {
+  const hostId = hostAllowed(relay, req, res);
+  if (!hostId) return;
+  const activeWindowsByDevice = new Map<string, number>();
+  for (const client of relay.clients.values()) {
+    if (client.hostId !== hostId) continue;
+    activeWindowsByDevice.set(
+      client.deviceId,
+      (activeWindowsByDevice.get(client.deviceId) || 0) + 1,
+    );
+  }
+  const devices: HostDeviceInfo[] = relay.auth
+    .listDevicesForHost(hostId)
+    .map((device) => {
+      const activeWindows = activeWindowsByDevice.get(device.deviceId) || 0;
+      return {
+        ...device,
+        online: activeWindows > 0,
+        activeWindows,
+      };
+    })
+    .sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return String(b.lastSeenAt || '').localeCompare(String(a.lastSeenAt || ''));
+    });
+  const answer: HostDevicesResponse = { ok: true, hostId, devices };
+  sendJsonResponse(res, 200, answer);
+};
+
+const revokeHostDevice: Handler = (relay, req, res, url) => {
+  const hostId = hostAllowed(relay, req, res);
+  if (!hostId) return;
+  const rawDeviceId = url.pathname.slice('/api/host/devices/'.length);
+  let deviceId: string;
+  try {
+    deviceId = decodeURIComponent(rawDeviceId);
+  } catch {
+    sendError(res, 400, 'bad_request', 'invalid device id');
+    return;
+  }
+  if (!deviceId || deviceId.includes('/')) {
+    sendError(res, 404, 'device_not_found', 'no such paired device');
+    return;
+  }
+  const revoked = relay.auth.revokeDeviceForHost(hostId, deviceId);
+  if (!revoked) {
+    sendError(res, 404, 'device_not_found', 'no such paired device');
+    return;
+  }
+  const disconnected = detachDeviceSessions(relay, revoked.deviceId);
+  const answer: RevokeHostDeviceResponse = {
+    ok: true,
+    deviceId: revoked.deviceId,
+    disconnected,
+  };
+  sendJsonResponse(res, 200, answer);
+};
+
+const revokeAllHostDevices: Handler = (relay, req, res) => {
+  const hostId = hostAllowed(relay, req, res);
+  if (!hostId) return;
+  const revoked = relay.auth.revokeDevicesForHost(hostId);
+  let disconnected = 0;
+  const detachedIds = new Set<string>();
+  for (const device of revoked) {
+    disconnected += detachDeviceSessions(relay, device.deviceId);
+    detachedIds.add(device.deviceId);
+  }
+  // Drop any live socket on this host whose device record had already expired.
+  for (const client of [...relay.clients.values()]) {
+    if (client.hostId !== hostId || detachedIds.has(client.deviceId)) continue;
+    disconnected += detachDeviceSessions(relay, client.deviceId);
+    detachedIds.add(client.deviceId);
+  }
+  const answer: RevokeAllHostDevicesResponse = {
+    ok: true,
+    revokedCount: revoked.length,
+    disconnected,
+  };
+  sendJsonResponse(res, 200, answer);
+};
+
 const ROUTES: Route[] = [
   { method: 'GET', path: '/healthz', handle: healthz },
   { method: 'GET', path: '/api/info', handle: info },
@@ -186,6 +293,9 @@ const ROUTES: Route[] = [
   { method: 'GET', path: '/api/admin/status', handle: adminStatus },
   { method: 'DELETE', path: '/api/admin/devices/', prefix: true, handle: revokeDevice },
   { method: 'POST', path: '/api/pair/start', handle: startPairing },
+  { method: 'GET', path: '/api/host/devices', handle: listHostDevices },
+  { method: 'DELETE', path: '/api/host/devices', handle: revokeAllHostDevices },
+  { method: 'DELETE', path: '/api/host/devices/', prefix: true, handle: revokeHostDevice },
 ];
 
 export function handleHttp(relay: RelayContext, req: IncomingMessage, res: ServerResponse): void {

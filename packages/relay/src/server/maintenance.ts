@@ -43,6 +43,7 @@ export function sweep(relay: RelayContext): void {
   forgetExpiredAttempts(relay.pairAttempts, now);
   forgetExpiredAttempts(relay.clientHandshakeAttempts, now);
   forgetExpiredAttempts(relay.hostHandshakeAttempts, now);
+  forgetExpiredAttempts(relay.hostApiAttempts, now);
   relay.p2pObservations.prune(now);
   for (const client of [...relay.clients.values()]) {
     if (now - client.lastSeenAt > staleAfter) {

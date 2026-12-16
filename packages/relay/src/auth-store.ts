@@ -333,6 +333,15 @@ class AuthStore {
   }
 
   /**
+   * Devices paired to one workstation, newest first. Never returns another
+   * host's devices or token hashes.
+   */
+  listDevicesForHost(hostId: unknown, now = Date.now()): PairedDeviceInfo[] {
+    if (!validHostId(hostId)) return [];
+    return this.listDevices(now).filter((device) => device.hostId === hostId);
+  }
+
+  /**
    * Permanently invalidate a paired device. The stored hash is dropped, so the
    * token it was derived from can never authenticate again. Returns the removed
    * record so the caller can also close whatever sockets it still holds.
@@ -350,6 +359,44 @@ class AuthStore {
       userAgent: device.userAgent || null,
       lastIp: device.lastIp || null,
     };
+  }
+
+  /**
+   * Revoke one paired device only if it belongs to `hostId`. Returns null both
+   * when absent and when owned by another host, so callers never leak whether
+   * another tenant holds that device id.
+   */
+  revokeDeviceForHost(hostId: unknown, deviceId: unknown): RevokedDevice | null {
+    if (!validHostId(hostId) || typeof deviceId !== 'string' || !deviceId) return null;
+    const device = this.state.devices[deviceId];
+    if (!device || device.hostId !== hostId) return null;
+    return this.revokeDevice(deviceId);
+  }
+
+  /**
+   * Revoke every paired device belonging to `hostId` without touching any
+   * other host's devices. Returns the active devices that were removed.
+   */
+  revokeDevicesForHost(hostId: unknown, now = Date.now()): RevokedDevice[] {
+    if (!validHostId(hostId)) return [];
+    let changed = false;
+    const revoked: RevokedDevice[] = [];
+    for (const [deviceId, device] of Object.entries(this.state.devices)) {
+      if (!device || device.hostId !== hostId) continue;
+      delete this.state.devices[deviceId];
+      this.lastDeviceSaveAt.delete(deviceId);
+      changed = true;
+      if (device.expiresAt > now) {
+        revoked.push({
+          deviceId: device.deviceId,
+          hostId: device.hostId,
+          userAgent: device.userAgent || null,
+          lastIp: device.lastIp || null,
+        });
+      }
+    }
+    if (changed) this.save();
+    return revoked;
   }
 
   authenticateDevice(token: unknown, now = Date.now()): DeviceRecord | null {

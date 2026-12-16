@@ -31,6 +31,7 @@ const en = {
 
   'nav.overview': 'Overview',
   'nav.pair': 'Pair a device',
+  'nav.devices': 'Devices',
   'nav.services': 'Services',
   'nav.relay': 'Relay',
   'nav.keepalive': 'Keep-alive',
@@ -75,6 +76,51 @@ const en = {
   'pair.qrUnavailable': 'Terminal too narrow for QR code; use URL above.',
   'pair.failed': 'Could not create pairing code: {message}',
   'pair.hostOffline': 'Relay has no workstation connected. Start services first.',
+
+  'devices.title': 'Paired devices',
+  'devices.titleCount': 'Paired devices ({count})',
+  'devices.listHeader': 'Paired devices for {hostId} ({count}):',
+  'devices.loading': 'Loading paired devices…',
+  'devices.empty': 'No paired devices for this workstation.',
+  'devices.emptyHint': 'Open "Pair a device" to link a browser.',
+  'devices.online': 'online',
+  'devices.onlineWindows': 'online ({count})',
+  'devices.offline': 'offline',
+  'devices.unknownClient': 'Unknown device',
+  'devices.ip': 'IP',
+  'devices.lastSeen': 'Last seen',
+  'devices.expires': 'Expires',
+  'devices.expired': 'expired',
+  'devices.relJustNow': 'just now',
+  'devices.relMinutesAgo': '{count}m ago',
+  'devices.relHoursAgo': '{count}h ago',
+  'devices.relDaysAgo': '{count}d ago',
+  'devices.expiresMinutes': 'in {count}m',
+  'devices.expiresHours': 'in {count}h',
+  'devices.expiresDays': 'in {count}d',
+  'devices.refresh': 'Refresh list',
+  'devices.revokeAll': 'Revoke all devices',
+  'devices.confirmRevoke':
+    'Revoke "{label}" ({deviceId})? Active sessions will be disconnected. Press Enter or y to confirm, Esc or n to cancel.',
+  'devices.confirmRevokeAll':
+    'Revoke all {count} paired device(s)? All active sessions will be disconnected. Press Enter or y to confirm, Esc or n to cancel.',
+  'devices.revoked': 'Revoked device {deviceId} (disconnected {disconnected} active session(s)).',
+  'devices.revokedAll':
+    'Revoked {revokedCount} device(s) (disconnected {disconnected} active session(s)).',
+  'devices.revokeAllEmpty': 'No paired devices to revoke.',
+  'devices.deviceIdRequired':
+    'device id is required (usage: herdr-remote devices revoke <deviceId>)',
+  'devices.keysHint': '↵/d revoke · a revoke all · r refresh',
+  'devices.keysHintEmpty': 'r refresh',
+  'devices.errorNotFound': 'Paired device not found for this workstation.',
+  'devices.errorUnenrolled':
+    'This workstation is not enrolled on the relay yet. Start services first.',
+  'devices.errorRateLimited': 'Too many requests to the relay. Try again in a moment.',
+  'devices.errorUnsupported':
+    'The relay does not support host device management yet. Upgrade the relay.',
+  'devices.errorFailed': 'Could not reach the relay: {message}',
+  'devices.retryHint': 'Press r to retry.',
+  'devices.range': 'Showing {start}–{end} of {total}',
 
   'services.title': 'Services',
   'services.start': 'Start services',
@@ -261,7 +307,7 @@ const en = {
   'hint.editing': '↵ confirm · esc cancel',
   'update.title': 'Updates',
   'update.banner':
-    'herdr-remote {latest} is out (running {current}). Press 7 and Enter on the update row to install.',
+    'herdr-remote {latest} is out (running {current}). Press 8 and Enter on the update row to install.',
   'update.check': 'Check for updates',
   'update.checking': 'Checking GitHub Releases…',
   'update.upToDate': 'Up to date ({version})',

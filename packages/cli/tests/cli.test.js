@@ -49,6 +49,7 @@ test('--help exits cleanly and names the commands', () => {
   assert.equal(result.status, 0);
   assert.match(result.stdout, /herdr-remote/);
   assert.match(result.stdout, /Open the configuration TUI/);
+  assert.match(result.stdout, /devices \[action\]/);
   assert.match(result.stdout, /keepalive <action>/);
 });
 

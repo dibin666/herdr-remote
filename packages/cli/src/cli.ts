@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { LANGUAGES, loadConfig, migrateLegacyConfig } from './config.js';
+import { describeDevices, formatDeviceError } from './device-format.js';
 import { PACKAGE_ROOT, configPath, stateDir } from './paths.js';
 import { extractPairingCode } from './relay-client.js';
 import { resolvePublicUrl } from './relay-urls.js';
@@ -31,6 +32,7 @@ Commands:
   restart              Restart services
   status [--json]      Show service status
   pair [--json]        Create pairing code
+  devices [action]     list | revoke <id> | revoke-all  [--json]
   url                  Print browser access URL
   run [--daemon]       Run services in foreground (keep-alive)
   update [--json]      Install the latest release and restart services
@@ -265,6 +267,58 @@ async function main(argv = process.argv.slice(2)) {
       process.stdout.write(
         `${t('pair.code')}: ${code}\n${t('pair.url')}: ${url}\n${t('pair.expires', { minutes, time: new Date(pairing.expiresAt).toLocaleTimeString() })}\n`,
       );
+      return;
+    }
+    case 'devices': {
+      const action = positional[1] || 'list';
+      if (action === 'list') {
+        try {
+          const result = await service.listDevices(config);
+          if (flags.json) printJson(result);
+          else process.stdout.write(`${describeDevices(result, t)}\n`);
+        } catch (error) {
+          throw new Error(formatDeviceError(error, t));
+        }
+        return;
+      }
+      if (action === 'revoke') {
+        const deviceId = positional[2];
+        if (!deviceId) {
+          process.stderr.write(`herdr-remote: ${t('devices.deviceIdRequired')}\n`);
+          process.exitCode = 2;
+          return;
+        }
+        try {
+          const result = await service.revokeDevice(deviceId, config);
+          if (flags.json) printJson(result);
+          else {
+            process.stdout.write(
+              `${t('devices.revoked', { deviceId: result.deviceId, disconnected: result.disconnected })}\n`,
+            );
+          }
+        } catch (error) {
+          throw new Error(formatDeviceError(error, t));
+        }
+        return;
+      }
+      if (action === 'revoke-all') {
+        try {
+          const result = await service.revokeAllDevices(config);
+          if (flags.json) printJson(result);
+          else if (result.revokedCount === 0 && result.disconnected === 0) {
+            process.stdout.write(`${t('devices.revokeAllEmpty')}\n`);
+          } else {
+            process.stdout.write(
+              `${t('devices.revokedAll', { revokedCount: result.revokedCount, disconnected: result.disconnected })}\n`,
+            );
+          }
+        } catch (error) {
+          throw new Error(formatDeviceError(error, t));
+        }
+        return;
+      }
+      process.stderr.write(`herdr-remote: unknown devices action "${action}"\n\n${USAGE}`);
+      process.exitCode = 2;
       return;
     }
     case 'url': {

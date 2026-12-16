@@ -5,7 +5,12 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import type { PairStartResponse } from 'herdr-remote-relay/protocol';
+import type {
+  HostDevicesResponse,
+  PairStartResponse,
+  RevokeAllHostDevicesResponse,
+  RevokeHostDeviceResponse,
+} from 'herdr-remote-relay/protocol';
 import { ensureDir } from 'herdr-remote-relay/state';
 import { loadConfig } from './config.js';
 import {
@@ -16,7 +21,16 @@ import {
 } from './herdr-command.js';
 import { preferredLanAddress } from './net-interfaces.js';
 import { logPath, PACKAGE_ROOT, stateDir } from './paths.js';
-import { healthUrl, hostHeaders, requestJson, waitForHost, waitForRelay } from './relay-client.js';
+import {
+  healthUrl,
+  hostHeaders,
+  listHostDevices,
+  requestJson,
+  revokeAllHostDevices,
+  revokeHostDevice,
+  waitForHost,
+  waitForRelay,
+} from './relay-client.js';
 import {
   bindAddress,
   resolveAdminOrigin,
@@ -303,6 +317,26 @@ export async function pair(): Promise<PairStartResponse> {
     headers: hostHeaders(),
     timeout: 5000,
   });
+}
+
+/** List paired devices owned by this workstation on the configured relay. */
+export function listDevices(config = loadConfig()): Promise<HostDevicesResponse> {
+  return listHostDevices(config);
+}
+
+/** Revoke one paired device owned by this workstation on the configured relay. */
+export function revokeDevice(
+  deviceId: string,
+  config = loadConfig(),
+): Promise<RevokeHostDeviceResponse> {
+  const trimmed = deviceId.trim();
+  if (!trimmed) return Promise.reject(new Error('device id is required'));
+  return revokeHostDevice(config, trimmed);
+}
+
+/** Revoke all paired devices owned by this workstation on the configured relay. */
+export function revokeAllDevices(config = loadConfig()): Promise<RevokeAllHostDevicesResponse> {
+  return revokeAllHostDevices(config);
 }
 
 export function readLogTail(name: string, lines = 40): string[] {

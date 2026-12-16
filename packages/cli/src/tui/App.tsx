@@ -20,6 +20,7 @@ import {
 } from './api.js';
 import { Overview } from './screens/Overview.js';
 import { PairScreen } from './screens/Pair.js';
+import { DevicesScreen } from './screens/Devices.js';
 import { Services } from './screens/Services.js';
 import { RelayScreen } from './screens/Relay.js';
 import { Keepalive } from './screens/Keepalive.js';
@@ -60,11 +61,20 @@ export type AppContext = {
   setUpdateCheck: (next: UpdateCheck | null) => void;
 };
 
-type TabId = 'overview' | 'pair' | 'services' | 'relay' | 'keepalive' | 'herdr' | 'about';
+type TabId =
+  | 'overview'
+  | 'pair'
+  | 'devices'
+  | 'services'
+  | 'relay'
+  | 'keepalive'
+  | 'herdr'
+  | 'about';
 
 const TABS: { id: TabId; labelKey: string }[] = [
   { id: 'overview', labelKey: 'nav.overview' },
   { id: 'pair', labelKey: 'nav.pair' },
+  { id: 'devices', labelKey: 'nav.devices' },
   { id: 'services', labelKey: 'nav.services' },
   { id: 'relay', labelKey: 'nav.relay' },
   { id: 'keepalive', labelKey: 'nav.keepalive' },
@@ -84,7 +94,7 @@ function Tab({
   const ref = useRef<DOMElement>(null);
   const hovered = useMouseTarget(ref, { onClick: onSelect });
   return (
-    <Box ref={ref} marginRight={2}>
+    <Box ref={ref} marginRight={2} flexShrink={0}>
       <Text
         color={active || hovered ? theme.accent : theme.muted}
         bold={active}
@@ -317,7 +327,7 @@ export function App({
         ) : null}
       </Box>
 
-      <Box marginBottom={1}>
+      <Box marginBottom={1} flexWrap="wrap">
         {TABS.map((entry, entryIndex) => (
           <Tab
             key={entry.id}
@@ -330,6 +340,7 @@ export function App({
 
       {tab === 'overview' ? <Overview ctx={context} /> : null}
       {tab === 'pair' ? <PairScreen ctx={context} /> : null}
+      {tab === 'devices' ? <DevicesScreen ctx={context} /> : null}
       {tab === 'services' ? <Services ctx={context} /> : null}
       {tab === 'relay' ? <RelayScreen ctx={context} /> : null}
       {tab === 'keepalive' ? <Keepalive ctx={context} /> : null}

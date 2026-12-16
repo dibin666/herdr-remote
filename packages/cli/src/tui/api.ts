@@ -23,8 +23,15 @@ import {
   setField,
 } from '../settings-model.js';
 import { extractPairingCode, requestJson } from '../relay-client.js';
+import {
+  deviceLabel,
+  formatDeviceError,
+  formatDeviceStatus,
+  formatExpiry,
+  formatRelativePast,
+} from '../device-format.js';
 import { ensureRuntime, regenerateHostIdentity, setRelayPassword } from '../runtime.js';
-import { pair, readLogTail } from '../service.js';
+import { listDevices, pair, readLogTail, revokeAllDevices, revokeDevice } from '../service.js';
 import { fullStatus, restartAll, startAll, stopAll, whileServicesStopped } from '../lifecycle.js';
 import * as keepalive from '../keepalive/index.js';
 import {
@@ -82,7 +89,13 @@ export type Status = {
 export type Pairing = { code: string; pairUrl: string; expiresAt: number; hostId: string };
 
 export type { UpdateCheck } from '../updater.js';
-export { cliTarballUrl } from 'herdr-remote-relay/protocol';
+export {
+  cliTarballUrl,
+  type HostDeviceInfo,
+  type HostDevicesResponse,
+  type RevokeAllHostDevicesResponse,
+  type RevokeHostDeviceResponse,
+} from 'herdr-remote-relay/protocol';
 
 export {
   detectLocale,
@@ -104,20 +117,28 @@ export {
   configPath,
   createDraft,
   createTranslator,
+  deviceLabel,
   ensureRuntime,
   extractPairingCode,
   fieldsForMode,
+  formatDeviceError,
+  formatDeviceStatus,
+  formatExpiry,
+  formatRelativePast,
   fullStatus,
   getField,
   getFieldPlaceholder,
   herdrVersion,
   keepalive,
+  listDevices,
   loadConfig,
   pair,
   readLogTail,
   regenerateHostIdentity,
   requiresRestart,
   restartAll,
+  revokeAllDevices,
+  revokeDevice,
   saveDraft,
   setField,
   setRelayPassword,

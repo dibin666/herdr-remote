@@ -143,3 +143,50 @@ test('one host pairing past the device cap only evicts its own oldest devices', 
   assert.equal(store.authenticateDevice(mallory[32].token, now + 100)?.hostId, 'host-mallory');
   assert.equal(store.deviceCount(), 33);
 });
+
+test('host-scoped device listing and revocation strictly isolate tenants', (t) => {
+  const { store, directory } = makeStore({ maxDevices: 8, deviceTtlMs: 60_000 });
+  t.onTestFinished(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const now = 5_000_000;
+  store.registerHost('host-alice', 'alice-secret-123456789', null, now);
+  store.registerHost('host-bob', 'bob-secret-1234567890', null, now);
+  const pairDevice = (hostId, at) =>
+    store.completePairing(store.startPairing(hostId, 'http://localhost', at).code, at);
+
+  const alice1 = pairDevice('host-alice', now);
+  const alice2 = pairDevice('host-alice', now + 10);
+  const bob1 = pairDevice('host-bob', now + 20);
+
+  const aliceList = store.listDevicesForHost('host-alice', now + 30);
+  assert.deepEqual(
+    aliceList.map((d) => d.deviceId),
+    [alice2.deviceId, alice1.deviceId],
+  );
+  assert.equal(Object.hasOwn(aliceList[0], 'tokenHash'), false);
+  assert.deepEqual(
+    store.listDevicesForHost('host-bob', now + 30).map((d) => d.deviceId),
+    [bob1.deviceId],
+  );
+  assert.deepEqual(store.listDevicesForHost('host-missing', now + 30), []);
+
+  // Host A cannot revoke host B's device.
+  assert.equal(store.revokeDeviceForHost('host-alice', bob1.deviceId), null);
+  assert.equal(store.authenticateDevice(bob1.token, now + 40)?.deviceId, bob1.deviceId);
+
+  // Host A can revoke its own device.
+  assert.equal(store.revokeDeviceForHost('host-alice', alice1.deviceId)?.deviceId, alice1.deviceId);
+  assert.equal(store.authenticateDevice(alice1.token, now + 40), null);
+  assert.equal(store.authenticateDevice(alice2.token, now + 40)?.deviceId, alice2.deviceId);
+
+  // Revoking all for host A leaves host B untouched.
+  const alice3 = pairDevice('host-alice', now + 50);
+  const revokedAll = store.revokeDevicesForHost('host-alice', now + 60);
+  assert.deepEqual(
+    revokedAll.map((d) => d.deviceId).sort(),
+    [alice2.deviceId, alice3.deviceId].sort(),
+  );
+  assert.deepEqual(store.listDevicesForHost('host-alice', now + 70), []);
+  assert.equal(store.authenticateDevice(alice2.token, now + 70), null);
+  assert.equal(store.authenticateDevice(alice3.token, now + 70), null);
+  assert.equal(store.authenticateDevice(bob1.token, now + 70)?.deviceId, bob1.deviceId);
+});

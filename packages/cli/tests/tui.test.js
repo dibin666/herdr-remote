@@ -132,6 +132,7 @@ test('every tab is reachable and titled', async (t) => {
   for (const label of [
     'Overview',
     'Pair a device',
+    'Devices',
     'Services',
     'Relay',
     'Keep-alive',
@@ -230,7 +231,7 @@ test('the Herdr screen shows the installed version and offers no plugin registra
   );
   t.onTestFinished(() => instance.unmount());
 
-  instance.stdin.write('6'); // Herdr tab
+  instance.stdin.write('7'); // Herdr tab
   await new Promise((resolve) => setTimeout(resolve, 60));
 
   const output = instance.lastFrame();
@@ -253,7 +254,7 @@ test('the Herdr screen switches starting Herdr with herdr-remote, off by default
   t.onTestFinished(() => instance.unmount());
 
   const settle = () => new Promise((resolve) => setTimeout(resolve, 40));
-  instance.stdin.write('6'); // Herdr tab
+  instance.stdin.write('7'); // Herdr tab
   await settle();
   assert.match(instance.lastFrame(), /随服务启动 Herdr\s+\[ \] 关/);
 
@@ -283,7 +284,7 @@ test('the relay screen offers a password only for a self-hosted relay', async (t
   );
   t.onTestFinished(() => instance.unmount());
 
-  instance.stdin.write('4'); // jump to the Relay tab
+  instance.stdin.write('5'); // jump to the Relay tab
   await new Promise((resolve) => setTimeout(resolve, 40));
 
   const output = instance.lastFrame();
@@ -305,7 +306,7 @@ test('a local relay needs no password, so the field is not offered', async (t) =
   );
   t.onTestFinished(() => instance.unmount());
 
-  instance.stdin.write('4');
+  instance.stdin.write('5');
   await new Promise((resolve) => setTimeout(resolve, 40));
 
   const output = instance.lastFrame();
@@ -331,7 +332,7 @@ test('the relay screen commits an access-mode change to disk from its own row', 
 
   const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
 
-  instance.stdin.write('4'); // Relay tab
+  instance.stdin.write('5'); // Relay tab
   await settle();
   assert.match(instance.lastFrame(), /Save settings/);
 
@@ -373,7 +374,7 @@ test('the services screen refuses to restart onto a stale configuration', async 
 
   const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
 
-  instance.stdin.write('4');
+  instance.stdin.write('5');
   await settle();
   instance.stdin.write('\r');
   await settle();
@@ -382,7 +383,7 @@ test('the services screen refuses to restart onto a stale configuration', async 
   instance.stdin.write('\r');
   await settle();
 
-  instance.stdin.write('3'); // Services, with the draft still uncommitted
+  instance.stdin.write('4'); // Services, with the draft still uncommitted
   await settle();
   assert.match(instance.lastFrame(), /unsaved changes/i);
 });
@@ -441,7 +442,7 @@ test('choosing the official relay sets both the mode and the URL', async (t) => 
 
   const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
 
-  instance.stdin.write('4'); // Relay tab
+  instance.stdin.write('5'); // Relay tab
   await settle();
   instance.stdin.write('\r'); // open the access-mode chooser
   await settle();
@@ -479,7 +480,7 @@ test('the official relay is shown as itself, with a fixed address and no passwor
 
   const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
 
-  instance.stdin.write('4'); // Relay tab
+  instance.stdin.write('5'); // Relay tab
   await settle();
 
   const frame = instance.lastFrame();
@@ -509,7 +510,7 @@ test('switching from the official relay to a self-hosted one clears the address'
 
   const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
 
-  instance.stdin.write('4'); // Relay tab
+  instance.stdin.write('5'); // Relay tab
   await settle();
   instance.stdin.write('\r'); // open the access-mode chooser
   await settle();
@@ -548,7 +549,7 @@ test('choosing the official relay drops the password typed for a self-hosted one
 
   const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
 
-  instance.stdin.write('4'); // Relay tab
+  instance.stdin.write('5'); // Relay tab
   await settle();
   instance.stdin.write('\r'); // open the access-mode chooser
   await settle();
@@ -591,7 +592,7 @@ test('opening the TUI checks for a newer release and says so where it opens', as
   assert.match(instance.lastFrame(), /herdr-remote 0\.3\.0 已发布（当前 0\.2\.16）/);
 
   // The About tab starts from that answer instead of asking the user to check.
-  instance.stdin.write('7');
+  instance.stdin.write('8');
   await new Promise((resolve) => setTimeout(resolve, 60));
   assert.match(instance.lastFrame(), /新版本 0\.3\.0 可用（按 Enter 安装）/);
 });
@@ -626,7 +627,7 @@ test('a notice already on screen changes language with the interface', async (t)
   t.onTestFinished(() => instance.unmount());
   const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
 
-  instance.stdin.write('7');
+  instance.stdin.write('8');
   await settle();
   instance.stdin.write('\u001b[B'); // 中文
   await settle();

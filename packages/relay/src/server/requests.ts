@@ -190,3 +190,7 @@ export function allowClientHandshake(relay: RelayContext, req: IncomingMessage):
 export function allowHostHandshake(relay: RelayContext, req: IncomingMessage): boolean {
   return allowAttempt(relay, relay.hostHandshakeAttempts, req, 60);
 }
+
+export function allowHostApiAttempt(relay: RelayContext, req: IncomingMessage): boolean {
+  return allowAttempt(relay, relay.hostApiAttempts, req, 60);
+}

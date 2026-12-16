@@ -2,9 +2,16 @@
 
 import http from 'node:http';
 import https from 'node:https';
+import type {
+  HostDevicesResponse,
+  RevokeAllHostDevicesResponse,
+  RevokeHostDeviceResponse,
+} from 'herdr-remote-relay/protocol';
 import type { Config } from './config.js';
 import { resolveAdminOrigin } from './relay-urls.js';
 import { ensureRuntime } from './runtime.js';
+
+const HOST_API_TIMEOUT_MS = 5_000;
 
 export interface RequestOptions {
   method?: string;
@@ -136,4 +143,40 @@ export function extractPairingCode(response: unknown): string {
     throw new Error('the relay response did not contain a valid pairing code');
   }
   return code;
+}
+
+/** List paired devices belonging to this workstation on the active relay. */
+export function listHostDevices(config: Config): Promise<HostDevicesResponse> {
+  return requestJson<HostDevicesResponse>(`${resolveAdminOrigin(config)}/api/host/devices`, {
+    method: 'GET',
+    headers: hostHeaders(),
+    timeout: HOST_API_TIMEOUT_MS,
+  });
+}
+
+/** Revoke one paired device belonging to this workstation and drop its live sessions. */
+export function revokeHostDevice(
+  config: Config,
+  deviceId: string,
+): Promise<RevokeHostDeviceResponse> {
+  return requestJson<RevokeHostDeviceResponse>(
+    `${resolveAdminOrigin(config)}/api/host/devices/${encodeURIComponent(deviceId)}`,
+    {
+      method: 'DELETE',
+      headers: hostHeaders(),
+      timeout: HOST_API_TIMEOUT_MS,
+    },
+  );
+}
+
+/** Revoke all paired devices belonging to this workstation and drop their live sessions. */
+export function revokeAllHostDevices(config: Config): Promise<RevokeAllHostDevicesResponse> {
+  return requestJson<RevokeAllHostDevicesResponse>(
+    `${resolveAdminOrigin(config)}/api/host/devices`,
+    {
+      method: 'DELETE',
+      headers: hostHeaders(),
+      timeout: HOST_API_TIMEOUT_MS,
+    },
+  );
 }

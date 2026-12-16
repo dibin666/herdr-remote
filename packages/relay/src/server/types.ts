@@ -187,6 +187,7 @@ export interface RelayContext {
   pairFailures: AttemptWindow;
   clientHandshakeAttempts: Map<string, AttemptWindow>;
   hostHandshakeAttempts: Map<string, AttemptWindow>;
+  hostApiAttempts: Map<string, AttemptWindow>;
   startedAt: number;
   metrics: RelayMetrics;
   auth: AuthStore;
