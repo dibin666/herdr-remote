@@ -37,6 +37,12 @@ import type {
   SendQueue,
 } from './server/types.js';
 import { VERSION } from './server/version.js';
+import {
+  type PushRequestSender,
+  WebPushService,
+  pushStatePath,
+  resolvePushEnabled,
+} from './server/web-push.js';
 import { ensureDir } from './state.js';
 
 /** A configuration with any field left out; the defaults fill the rest. */
@@ -57,6 +63,12 @@ export interface RelayServerOptions {
   publicDir?: string;
   /** Test-only override permitting loopback/private AutoNAT probes; never set in production. */
   allowPrivateP2pProbeForTest?: boolean;
+  /** Test-only override permitting HTTP/loopback Web Push endpoints; never set in production. */
+  allowPrivatePushForTest?: boolean;
+  /** Test-only transport hook capturing outbound encrypted Web Push requests. */
+  pushSender?: PushRequestSender;
+  /** Test-only per-host push cooldown override in milliseconds. */
+  pushCooldownMs?: number;
 }
 
 export type RelayAddress = { host: string; port: number } | { path: string };
@@ -91,6 +103,7 @@ class RelayServer implements RelayContext {
   sendQueues = new WeakMap<RelaySocket, SendQueue>();
   activeDelayTimers = new Set<NodeJS.Timeout>();
   auth: AuthStore;
+  webPush: WebPushService;
   server: http.Server;
   wss: WebSocketServer;
   heartbeatTimer: NodeJS.Timeout | null = null;
@@ -140,6 +153,18 @@ class RelayServer implements RelayContext {
         maxDevices: auth.maxDevices,
         password: this.password,
       });
+    const pushEnabled = resolvePushEnabled(this.relayMode, relay.publicUrl, relay.pushEnabled);
+    this.webPush = new WebPushService({
+      enabled: pushEnabled,
+      stateFile: pushStatePath(this.stateFile),
+      publicUrl: relay.publicUrl,
+      vapidPublicKey: relay.vapidPublicKey,
+      vapidPrivateKey: relay.vapidPrivateKey,
+      vapidSubject: relay.vapidSubject,
+      cooldownMs: options.pushCooldownMs,
+      allowPrivateForTest: options.allowPrivatePushForTest,
+      sendRequest: options.pushSender,
+    });
     this.server = http.createServer((req, res) => handleHttp(this, req, res));
     this.wss = new WebSocketServer({
       noServer: true,
@@ -254,6 +279,7 @@ class RelayServer implements RelayContext {
     this.hostApiAttempts.clear();
     this.pendingHandshakes.clear();
     this.p2pObservations.clear();
+    this.webPush.close();
     this.metrics.close();
     if (this.stunServer) {
       await this.stunServer.close();

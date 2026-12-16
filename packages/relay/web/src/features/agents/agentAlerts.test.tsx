@@ -134,4 +134,89 @@ describe('Agent alerts', () => {
       link.remove();
     }
   });
+
+  it('prefers ServiceWorkerRegistration.showNotification when available in a secure context', async () => {
+    const prevSecure = Object.getOwnPropertyDescriptor(window, 'isSecureContext');
+    const prevNotification = Object.getOwnPropertyDescriptor(window, 'Notification');
+    const prevSw = Object.getOwnPropertyDescriptor(navigator, 'serviceWorker');
+
+    const showNotification = vi.fn(async () => undefined);
+    const notificationCtor = vi.fn();
+    Object.assign(notificationCtor, { permission: 'granted' });
+
+    Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true });
+    Object.defineProperty(window, 'Notification', { value: notificationCtor, configurable: true });
+    Object.defineProperty(navigator, 'serviceWorker', {
+      value: { getRegistration: vi.fn(async () => ({ showNotification })) },
+      configurable: true,
+    });
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+    saveSettings({ agentAlertNotify: true });
+
+    try {
+      const alerts = mount();
+      alerts.push({ p1: 'working' });
+      alerts.push({ p1: 'blocked' });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(showNotification).toHaveBeenCalledTimes(1);
+      expect(showNotification).toHaveBeenCalledWith(
+        'Herdr Remote',
+        expect.objectContaining({
+          tag: 'herdr-agents',
+          icon: '/icons/icon-192.png',
+        }),
+      );
+      expect(notificationCtor).not.toHaveBeenCalled();
+    } finally {
+      if (prevSecure) Object.defineProperty(window, 'isSecureContext', prevSecure);
+      if (prevNotification) Object.defineProperty(window, 'Notification', prevNotification);
+      else delete (window as unknown as Record<string, unknown>).Notification;
+      if (prevSw) Object.defineProperty(navigator, 'serviceWorker', prevSw);
+      else delete (navigator as unknown as Record<string, unknown>).serviceWorker;
+    }
+  });
+
+  it('falls back to window.Notification when no Service Worker registration is active', async () => {
+    const prevSecure = Object.getOwnPropertyDescriptor(window, 'isSecureContext');
+    const prevNotification = Object.getOwnPropertyDescriptor(window, 'Notification');
+    const prevSw = Object.getOwnPropertyDescriptor(navigator, 'serviceWorker');
+
+    const notificationCtor = vi.fn();
+    Object.assign(notificationCtor, { permission: 'granted' });
+
+    Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true });
+    Object.defineProperty(window, 'Notification', { value: notificationCtor, configurable: true });
+    Object.defineProperty(navigator, 'serviceWorker', {
+      value: { getRegistration: vi.fn(async () => undefined) },
+      configurable: true,
+    });
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+    saveSettings({ agentAlertNotify: true });
+
+    try {
+      const alerts = mount();
+      alerts.push({ p1: 'working' });
+      alerts.push({ p1: 'done' });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(notificationCtor).toHaveBeenCalledTimes(1);
+      expect(notificationCtor).toHaveBeenCalledWith(
+        'Herdr Remote',
+        expect.objectContaining({
+          tag: 'herdr-agents',
+        }),
+      );
+    } finally {
+      if (prevSecure) Object.defineProperty(window, 'isSecureContext', prevSecure);
+      if (prevNotification) Object.defineProperty(window, 'Notification', prevNotification);
+      else delete (window as unknown as Record<string, unknown>).Notification;
+      if (prevSw) Object.defineProperty(navigator, 'serviceWorker', prevSw);
+      else delete (navigator as unknown as Record<string, unknown>).serviceWorker;
+    }
+  });
 });

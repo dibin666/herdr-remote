@@ -67,7 +67,7 @@ export function authorizedHost(relay: RelayContext, req: IncomingMessage): strin
   return relay.auth.authenticateHost(hostId, token) ? hostId : null;
 }
 
-function authorizedDevice(relay: RelayContext, req: IncomingMessage): DeviceRecord | null {
+export function authorizedDevice(relay: RelayContext, req: IncomingMessage): DeviceRecord | null {
   const token = bearerToken(req);
   return token ? relay.auth.authenticateDevice(token) : null;
 }

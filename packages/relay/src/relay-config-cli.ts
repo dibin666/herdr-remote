@@ -151,6 +151,9 @@ const ENV_BINDINGS: readonly FieldBinding[] = [
   { key: 'RELAY_STUN_ALT_HOST', section: 'relay', field: 'stunAltHost', allowEmpty: true },
   { key: 'RELAY_TURN_SECRET', section: 'relay', field: 'turnSecret', allowEmpty: true },
   { key: 'RELAY_TURN_TTL_SEC', section: 'relay', field: 'turnTtlSec', allowEmpty: true },
+  { key: 'RELAY_VAPID_PUBLIC_KEY', section: 'relay', field: 'vapidPublicKey', allowEmpty: true },
+  { key: 'RELAY_VAPID_PRIVATE_KEY', section: 'relay', field: 'vapidPrivateKey', allowEmpty: true },
+  { key: 'RELAY_VAPID_SUBJECT', section: 'relay', field: 'vapidSubject', allowEmpty: true },
   { key: 'RELAY_PASSWORD', section: 'auth', field: 'password' },
   { key: 'RELAY_ADMIN_TOKEN', section: 'auth', field: 'adminToken' },
   { key: 'RELAY_AUTH_STATE_FILE', section: 'auth', field: 'stateFile' },
@@ -179,6 +182,9 @@ const OPTION_BINDINGS: readonly FieldBinding[] = [
   { key: 'stun-alt-host', section: 'relay', field: 'stunAltHost', allowEmpty: true },
   { key: 'turn-secret', section: 'relay', field: 'turnSecret', allowEmpty: true },
   { key: 'turn-ttl-sec', section: 'relay', field: 'turnTtlSec', allowEmpty: true },
+  { key: 'vapid-public-key', section: 'relay', field: 'vapidPublicKey', allowEmpty: true },
+  { key: 'vapid-private-key', section: 'relay', field: 'vapidPrivateKey', allowEmpty: true },
+  { key: 'vapid-subject', section: 'relay', field: 'vapidSubject', allowEmpty: true },
 ];
 
 function applyMappedFields(
@@ -200,6 +206,7 @@ function applyStructuredFields(
     origins: string;
     trustProxy: string;
     p2pEnabled: string;
+    pushEnabled: string;
     iceServers: string;
     turnUrls: string;
     metricsEnabled: string;
@@ -216,6 +223,9 @@ function applyStructuredFields(
   }
   if (source[keys.p2pEnabled] !== undefined) {
     config.relay.p2pEnabled = parseBoolean(source[keys.p2pEnabled], config.relay.p2pEnabled);
+  }
+  if (source[keys.pushEnabled] !== undefined) {
+    config.relay.pushEnabled = parseBoolean(source[keys.pushEnabled], config.relay.pushEnabled);
   }
   if (source[keys.iceServers] !== undefined) {
     const parsed = parseIceServers(source[keys.iceServers]);
@@ -240,6 +250,7 @@ export function applyEnvironment(config: RelayConfigDraft, env: NodeJS.ProcessEn
     origins: 'RELAY_ALLOWED_ORIGINS',
     trustProxy: 'RELAY_TRUST_PROXY',
     p2pEnabled: 'RELAY_P2P_ENABLED',
+    pushEnabled: 'RELAY_PUSH_ENABLED',
     iceServers: 'RELAY_ICE_SERVERS',
     turnUrls: 'RELAY_TURN_URLS',
     metricsEnabled: 'RELAY_METRICS_ENABLED',
@@ -253,6 +264,7 @@ export function applyOptions(config: RelayConfigDraft, options: RelayOptions): v
     origins: 'allowed-origins',
     trustProxy: 'trust-proxy',
     p2pEnabled: 'p2p-enabled',
+    pushEnabled: 'push-enabled',
     iceServers: 'ice-servers',
     turnUrls: 'turn-urls',
     metricsEnabled: 'metrics-enabled',

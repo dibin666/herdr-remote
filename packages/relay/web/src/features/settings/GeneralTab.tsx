@@ -1,6 +1,7 @@
 import type React from 'react';
 import { useConnection, useSettings, useToasts } from '@/context/TerminalContext';
 import { playAlertChime, unlockAlertChime } from '@/features/agents/alertChime';
+import { useWebPush } from '@/features/agents/useWebPush';
 import { cn } from '@/shared/lib/cn';
 import { clampFontSize } from '@/features/terminal/terminalLayout';
 import { FONT_PRESETS } from '@/features/terminal/theme';
@@ -32,6 +33,7 @@ export const GeneralTab: React.FC<{ onOpenAdmin?: () => void }> = ({ onOpenAdmin
   } = useSettings();
   const { connectionState } = useConnection();
   const { addToast } = useToasts();
+  const webPush = useWebPush();
 
   /** A legacy/custom stack keeps its own option so the select never lies. */
   const activeFontPreset = FONT_PRESETS.find((preset) => preset.id === settings.fontFamily);
@@ -345,6 +347,31 @@ export const GeneralTab: React.FC<{ onOpenAdmin?: () => void }> = ({ onOpenAdmin
                     return;
                   }
                   updateSettings({ agentAlertNotify: checked });
+                }}
+              />
+            }
+          />
+        )}
+        {webPush.supported && (
+          <SettingRow
+            label={t('settings.agentAlertPush')}
+            hint={
+              webPush.relayEnabled === false
+                ? t('settings.agentAlertPushDisabledHint')
+                : t('settings.agentAlertPushDesc')
+            }
+            control={
+              <Toggle
+                label={t('settings.agentAlertPush')}
+                {...toggles}
+                checked={webPush.subscribed}
+                disabled={
+                  webPush.busy ||
+                  !settings.token ||
+                  (!webPush.subscribed && webPush.relayEnabled === false)
+                }
+                onChange={(checked) => {
+                  void webPush.setEnabled(checked);
                 }}
               />
             }

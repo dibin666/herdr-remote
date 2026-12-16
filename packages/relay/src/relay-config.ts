@@ -65,6 +65,14 @@ export interface RelayConfig {
     turnTtlSec: number;
     /** Expose Prometheus text metrics on `GET /metrics` (default false). */
     metricsEnabled: boolean;
+    /** Null means automatic: enabled in remote mode when publicUrl uses HTTPS. */
+    pushEnabled: boolean | null;
+    /** Optional pre-configured VAPID P-256 public key (base64url uncompressed). */
+    vapidPublicKey: string | null;
+    /** Optional pre-configured VAPID P-256 private key (base64url raw scalar). */
+    vapidPrivateKey: string | null;
+    /** Optional RFC 8292 VAPID subject (`mailto:` or `https:` URI). */
+    vapidSubject: string | null;
     /** Development only: simulated round-trip latency. */
     devLatencyMs?: number;
   };
@@ -126,6 +134,10 @@ const DEFAULTS: RelayConfig = {
     turnSecret: null,
     turnTtlSec: TURN_TTL_DEFAULT_SEC,
     metricsEnabled: false,
+    pushEnabled: null,
+    vapidPublicKey: null,
+    vapidPrivateKey: null,
+    vapidSubject: null,
   },
   auth: {
     pairingTtlMs: 10 * 60 * 1_000,
@@ -242,6 +254,22 @@ function validate(config: RelayConfigDraft): RelayConfig {
     TURN_TTL_MAX_SEC,
   );
   r.metricsEnabled = parseBoolean(r.metricsEnabled, dr.metricsEnabled);
+  r.pushEnabled =
+    r.pushEnabled === null || r.pushEnabled === undefined
+      ? null
+      : parseBoolean(r.pushEnabled, null);
+  r.vapidPublicKey =
+    typeof r.vapidPublicKey === 'string' && r.vapidPublicKey.trim().length > 0
+      ? r.vapidPublicKey.trim()
+      : null;
+  r.vapidPrivateKey =
+    typeof r.vapidPrivateKey === 'string' && r.vapidPrivateKey.trim().length > 0
+      ? r.vapidPrivateKey.trim()
+      : null;
+  r.vapidSubject =
+    typeof r.vapidSubject === 'string' && r.vapidSubject.trim().length > 0
+      ? r.vapidSubject.trim()
+      : null;
 
   a.pairingTtlMs = parseInteger(a.pairingTtlMs, da.pairingTtlMs, 30_000, 24 * 60 * 60 * 1_000);
   a.deviceTtlMs = parseInteger(a.deviceTtlMs, da.deviceTtlMs, 60_000, 365 * 24 * 60 * 60 * 1_000);
@@ -319,6 +347,11 @@ function configWarnings(config: RelayConfig): string[] {
   if (config.relay.metricsEnabled && !config.auth.adminToken && !isLoopbackBind) {
     warnings.push(
       'metricsEnabled is true without adminToken (RELAY_ADMIN_TOKEN): /metrics is unauthenticated on a non-loopback address',
+    );
+  }
+  if (Boolean(config.relay.vapidPublicKey) !== Boolean(config.relay.vapidPrivateKey)) {
+    warnings.push(
+      'both RELAY_VAPID_PUBLIC_KEY and RELAY_VAPID_PRIVATE_KEY must be set together for custom VAPID keys',
     );
   }
   return warnings;

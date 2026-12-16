@@ -61,5 +61,6 @@ export function sweep(relay: RelayContext): void {
   const authCleanup = relay.auth.cleanup(now);
   if (authCleanup.removedDevices || authCleanup.removedPairings)
     relay.metrics.recordCleanup('staleClientsPurged', authCleanup.removedDevices);
+  relay.webPush.pruneOrphanedDevices((deviceId) => Boolean(relay.auth.state.devices[deviceId]));
   relay.metrics.cleanup.lastCleanupAt = new Date(now).toISOString();
 }

@@ -42,6 +42,10 @@ Options:
   --turn-secret <secret>     HMAC shared secret for coturn REST auth (RELAY_TURN_SECRET)
   --turn-ttl-sec <number>    TURN credential TTL in seconds, 60..86400 (RELAY_TURN_TTL_SEC)
   --metrics-enabled          Expose Prometheus /metrics endpoint (RELAY_METRICS_ENABLED)
+  --push-enabled <bool>      Enable VAPID Web Push alerts (RELAY_PUSH_ENABLED)
+  --vapid-public-key <key>   VAPID P-256 public key in base64url (RELAY_VAPID_PUBLIC_KEY)
+  --vapid-private-key <key>  VAPID P-256 private key in base64url (RELAY_VAPID_PRIVATE_KEY)
+  --vapid-subject <uri>      VAPID mailto: or https: contact URI (RELAY_VAPID_SUBJECT)
   --config <file>            JSON config file (HERDR_RELAY_CONFIG)
   -h, --help                 Show help
   -v, --version              Show version
@@ -121,6 +125,9 @@ async function main(argv = process.argv.slice(2)) {
     process.stdout.write(
       `  metrics     enabled (/metrics${config.auth.adminToken ? ', admin auth required' : ''})\n`,
     );
+  }
+  if (server.webPush.enabled) {
+    process.stdout.write('  web push    enabled (VAPID)\n');
   }
   if (configFile) process.stdout.write(`  config file ${configFile}\n`);
   if (!webUiBuilt()) {

@@ -72,8 +72,10 @@ export function broadcastAgentStatus(
         : agents.length,
     agents,
   };
+  const previous = host.agentStatus;
   host.agentStatus = payload;
   broadcastToClients(relay, host, () => payload);
+  void relay.webPush.notifyAgentStatus(host, previous, payload);
 }
 
 /**

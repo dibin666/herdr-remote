@@ -8,6 +8,9 @@ import type {
   HostDeviceInfo,
   HostDevicesResponse,
   PairStartResponse,
+  PushSubscribeRequest,
+  PushSubscriptionResponse,
+  PushVapidKeyResponse,
   RevokeAllHostDevicesResponse,
   RevokeHostDeviceResponse,
 } from '../protocol/http.js';
@@ -19,6 +22,7 @@ import {
   allowHostApiAttempt,
   allowPairAttempt,
   authorizedAdmin,
+  authorizedDevice,
   authorizedHost,
   authorizedMetrics,
   authorizedSubject,
@@ -33,6 +37,7 @@ import { VERSION } from './version.js';
 
 export const PUBLIC_DIR = path.join(PACKAGE_ROOT, 'web', 'dist');
 
+const MAX_PUSH_BODY_BYTES = 8_192;
 type Handler = (relay: RelayContext, req: IncomingMessage, res: ServerResponse, url: URL) => void;
 
 interface Route {
@@ -51,7 +56,7 @@ function setResponseHeaders(res: ServerResponse, contentType = 'application/json
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; connect-src 'self' ws: wss:; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'",
+    "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; connect-src 'self' ws: wss:; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; manifest-src 'self'; worker-src 'self'",
   );
 }
 
@@ -63,6 +68,48 @@ function sendJsonResponse(res: ServerResponse, status: number, payload: unknown)
 
 function sendError(res: ServerResponse, status: number, code: string, message: string): void {
   sendJsonResponse(res, status, { ok: false, code, message });
+}
+
+type JsonBodyResult =
+  | { ok: true; value: unknown }
+  | { ok: false; status: number; code: string; message: string };
+
+function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<JsonBodyResult> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+    const finish = (result: JsonBodyResult) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    req.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        finish({
+          ok: false,
+          status: 413,
+          code: 'payload_too_large',
+          message: `request body exceeds ${maxBytes} bytes`,
+        });
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        finish({ ok: true, value: JSON.parse(raw) });
+      } catch {
+        finish({ ok: false, status: 400, code: 'invalid_json', message: 'invalid JSON body' });
+      }
+    });
+    req.on('error', () => {
+      finish({ ok: false, status: 400, code: 'bad_request', message: 'could not read request' });
+    });
+  });
 }
 
 /** Whether the caller is the relay operator; answers the request when not. */
@@ -153,9 +200,71 @@ const revokeDevice: Handler = (relay, req, res, url) => {
     return;
   }
   // Revocation has to take effect now, not at the next reconnect: drop any
-  // socket the device still holds so the terminal closes immediately.
+  // socket the device still holds and stop sending it push notifications.
+  relay.webPush.unsubscribe(deviceId);
   const disconnected = detachDeviceSessions(relay, deviceId);
   sendJsonResponse(res, 200, { ok: true, deviceId: revoked.deviceId, disconnected });
+};
+
+const pushVapidKey: Handler = (relay, req, res) => {
+  const device = authorizedDevice(relay, req);
+  if (!device) {
+    sendError(res, 401, 'auth_required', 'an authorized device token is required');
+    return;
+  }
+  const answer: PushVapidKeyResponse = {
+    ok: true,
+    enabled: relay.webPush.enabled,
+    publicKey: relay.webPush.publicKey,
+  };
+  sendJsonResponse(res, 200, answer);
+};
+
+const pushSubscribe: Handler = (relay, req, res) => {
+  const device = authorizedDevice(relay, req);
+  if (!device) {
+    sendError(res, 401, 'auth_required', 'an authorized device token is required');
+    return;
+  }
+  if (!relay.webPush.enabled) {
+    sendError(res, 503, 'push_disabled', 'web push is not enabled on this relay');
+    return;
+  }
+  void readJsonBody(req, MAX_PUSH_BODY_BYTES).then((body) => {
+    if (res.writableEnded) return;
+    if (!body.ok) {
+      sendError(res, body.status, body.code, body.message);
+      return;
+    }
+    const candidate = body.value as Partial<PushSubscribeRequest> | null;
+    if (!candidate || typeof candidate !== 'object') {
+      sendError(res, 400, 'invalid_subscription', 'push subscription object is required');
+      return;
+    }
+    const saved = relay.webPush.subscribe({
+      deviceId: device.deviceId,
+      hostId: device.hostId,
+      endpoint: candidate.endpoint,
+      keys: candidate.keys,
+    });
+    if (!saved.ok) {
+      sendError(res, 400, 'invalid_subscription', saved.reason);
+      return;
+    }
+    const answer: PushSubscriptionResponse = { ok: true, subscribed: true };
+    sendJsonResponse(res, 200, answer);
+  });
+};
+
+const pushUnsubscribe: Handler = (relay, req, res) => {
+  const device = authorizedDevice(relay, req);
+  if (!device) {
+    sendError(res, 401, 'auth_required', 'an authorized device token is required');
+    return;
+  }
+  relay.webPush.unsubscribe(device.deviceId);
+  const answer: PushSubscriptionResponse = { ok: true, subscribed: false };
+  sendJsonResponse(res, 200, answer);
 };
 
 const startPairing: Handler = (relay, req, res) => {
@@ -257,6 +366,7 @@ const revokeHostDevice: Handler = (relay, req, res, url) => {
     sendError(res, 404, 'device_not_found', 'no such paired device');
     return;
   }
+  relay.webPush.unsubscribe(revoked.deviceId);
   const disconnected = detachDeviceSessions(relay, revoked.deviceId);
   const answer: RevokeHostDeviceResponse = {
     ok: true,
@@ -273,6 +383,7 @@ const revokeAllHostDevices: Handler = (relay, req, res) => {
   let disconnected = 0;
   const detachedIds = new Set<string>();
   for (const device of revoked) {
+    relay.webPush.unsubscribe(device.deviceId);
     disconnected += detachDeviceSessions(relay, device.deviceId);
     detachedIds.add(device.deviceId);
   }
@@ -301,6 +412,9 @@ const ROUTES: Route[] = [
   { method: 'GET', path: '/api/host/devices', handle: listHostDevices },
   { method: 'DELETE', path: '/api/host/devices', handle: revokeAllHostDevices },
   { method: 'DELETE', path: '/api/host/devices/', prefix: true, handle: revokeHostDevice },
+  { method: 'GET', path: '/api/push/vapid-key', handle: pushVapidKey },
+  { method: 'POST', path: '/api/push/subscribe', handle: pushSubscribe },
+  { method: 'DELETE', path: '/api/push/subscribe', handle: pushUnsubscribe },
 ];
 
 export function handleHttp(relay: RelayContext, req: IncomingMessage, res: ServerResponse): void {

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <title>Herdr Remote</title>
+  <rect width="24" height="24" fill="#1e1e2e" />
+  <rect x="1.5" y="1.5" width="21" height="21" fill="none" stroke="#45475a" stroke-width="1" />
+  <path d="M6 8l3.5 4L6 16" fill="none" stroke="#89b4fa" stroke-width="2" stroke-linecap="square" />
+  <path d="M12.5 16h5.5" fill="none" stroke="#a6e3a1" stroke-width="2" stroke-linecap="square" />
+</svg>

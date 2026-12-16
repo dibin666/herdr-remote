@@ -248,3 +248,25 @@ export interface RevokeAllHostDevicesResponse {
   revokedCount: number;
   disconnected: number;
 }
+
+/** GET /api/push/vapid-key, answered to a paired device token. */
+export interface PushVapidKeyResponse {
+  ok: true;
+  enabled: boolean;
+  publicKey: string | null;
+}
+
+/** POST /api/push/subscribe body from a browser PushSubscription. */
+export interface PushSubscribeRequest {
+  endpoint: string;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+}
+
+/** POST /api/push/subscribe and DELETE /api/push/subscribe response. */
+export interface PushSubscriptionResponse {
+  ok: true;
+  subscribed: boolean;
+}

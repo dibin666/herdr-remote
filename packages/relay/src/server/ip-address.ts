@@ -148,3 +148,69 @@ export function normalizeIpAddress(
   }
   return { address: formatIpv6Bytes(v6), family: 'ipv6', bytes: v6 };
 }
+
+function classifyIpv4NonPublicReason(bytes: Uint8Array): string | null {
+  const [b0, b1, b2] = bytes;
+  if (b0 === 0) return 'unspecified';
+  if (b0 === 10) return 'private_rfc1918';
+  if (b0 === 100 && b1 >= 64 && b1 <= 127) return 'cgnat';
+  if (b0 === 127) return 'loopback';
+  if (b0 === 169 && b1 === 254) return 'link_local';
+  if (b0 === 172 && b1 >= 16 && b1 <= 31) return 'private_rfc1918';
+  if (b0 === 192 && b1 === 0 && b2 === 0) return 'reserved';
+  if (b0 === 192 && b1 === 88 && b2 === 99) return 'reserved';
+  if (b0 === 192 && b1 === 168) return 'private_rfc1918';
+  if (b0 === 198 && (b1 === 18 || b1 === 19)) return 'clash_fake_ip';
+  if (b0 >= 224 && b0 <= 239) return 'multicast';
+  if (b0 >= 240) return 'reserved';
+  return null;
+}
+
+function isZeroRange(bytes: Uint8Array, start: number, end: number): boolean {
+  for (let i = start; i < end; i += 1) {
+    if (bytes[i] !== 0) return false;
+  }
+  return true;
+}
+
+function classifyIpv6NonPublicReason(bytes: Uint8Array): string | null {
+  if (isZeroRange(bytes, 0, 16)) return 'unspecified';
+  if (isZeroRange(bytes, 0, 15) && bytes[15] === 1) return 'loopback';
+  // Clash / Mihomo IPv6 Fake-IP pool: fdfe:dcba:9876::/48.
+  if (
+    bytes[0] === 0xfd &&
+    bytes[1] === 0xfe &&
+    bytes[2] === 0xdc &&
+    bytes[3] === 0xba &&
+    bytes[4] === 0x98 &&
+    bytes[5] === 0x76
+  ) {
+    return 'clash_fake_ip';
+  }
+  if ((bytes[0] & 0xfe) === 0xfc) return 'ula';
+  if (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0x80) return 'link_local';
+  if (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0xc0) return 'reserved';
+  if (bytes[0] === 0xff) return 'multicast';
+  // Only Global Unicast (2000::/3) is publicly routable on the Internet.
+  if ((bytes[0] & 0xe0) !== 0x20) return 'non_global_ipv6';
+  // 6to4 (2002::/16) embeds an IPv4 address in bytes 2..5.
+  if (bytes[0] === 0x20 && bytes[1] === 0x02) {
+    const embeddedReason = classifyIpv4NonPublicReason(bytes.subarray(2, 6));
+    if (embeddedReason) return embeddedReason;
+  }
+  return null;
+}
+
+/**
+ * Return a short rejection reason when `address` is a non-public IP literal
+ * (loopback, RFC 1918, ULA, link-local, CGNAT, multicast, reserved), or `null`
+ * when it is publicly routable. Returns `'invalid_ip'` for non-IP strings.
+ */
+export function classifyNonPublicIp(address: string): string | null {
+  if (typeof address !== 'string' || !address.trim()) return 'invalid_ip';
+  const normalized = normalizeIpAddress(address, { allowZoneId: false });
+  if (!normalized) return 'invalid_ip';
+  return normalized.family === 'ipv4'
+    ? classifyIpv4NonPublicReason(normalized.bytes)
+    : classifyIpv6NonPublicReason(normalized.bytes);
+}

@@ -254,6 +254,11 @@ export const en = {
     agentAlertNotifyDesc: 'In the background (HTTPS only)',
     agentAlertNotifyDenied:
       'This browser blocks notifications from this site. Allow them in its site settings, then switch this on again.',
+    agentAlertPush: 'Push notifications',
+    agentAlertPushDesc: 'Notify even when the browser is closed or locked',
+    agentAlertPushDisabledHint: 'Push notifications are not enabled on this relay',
+    agentAlertPushUnavailable: 'Push notifications are not enabled on this relay.',
+    agentAlertPushFailed: 'Could not update push notification subscription.',
     languageLabel: 'Language',
     languageHint: 'Shared by every instance',
     resetDefaults: 'Reset to Defaults',

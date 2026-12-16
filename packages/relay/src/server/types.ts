@@ -21,6 +21,7 @@ import type { HostTerminalFont, HostTerminalPalette } from '../protocol/terminal
 import type { RelayConfig } from '../relay-config.js';
 import type { P2pObservationStore } from './p2p-strategy.js';
 import type { StunServer } from './stun-server.js';
+import type { WebPushService } from './web-push.js';
 
 /** A WebSocket plus the liveness flag and last ping timestamp the heartbeat keeps on it. */
 export type RelaySocket = WebSocket & { isAlive?: boolean; lastPingSentAt?: number };
@@ -195,6 +196,7 @@ export interface RelayContext {
   startedAt: number;
   metrics: RelayMetrics;
   auth: AuthStore;
+  webPush: WebPushService;
   adminToken: string | null;
   metricsEnabled: boolean;
   trustProxy: boolean;

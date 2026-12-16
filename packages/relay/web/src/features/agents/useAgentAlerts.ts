@@ -9,6 +9,7 @@ import {
 } from './agentAttention';
 import { applyFaviconBadge } from './faviconBadge';
 import { armAlertChime, playAlertChime } from './alertChime';
+import { showAgentNotification } from './serviceWorker';
 
 /**
  * However many agents change state at once, one alert in this window is all a
@@ -101,11 +102,11 @@ export function useAgentAlerts(): void {
         level === 'blocked'
           ? tRef.current('agents.notifyBlocked', { count: counts.blocked })
           : tRef.current('agents.notifyDone', { count: counts.done });
-      try {
-        new Notification('Herdr Remote', { body, tag: 'herdr-agents' });
-      } catch {
-        // Some mobile browsers only allow notifications from a service worker.
-      }
+      void showAgentNotification('Herdr Remote', {
+        body,
+        tag: 'herdr-agents',
+        icon: '/icons/icon-192.png',
+      });
     }
   }, [agentStatus]);
 }

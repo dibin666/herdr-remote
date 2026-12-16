@@ -248,6 +248,11 @@ export const zh: TranslationSchema = {
     agentAlertNotifyDesc: '页面在后台时通知（仅 HTTPS）',
     agentAlertNotifyDenied:
       '浏览器已禁止此网站发送通知。请在浏览器的网站设置中允许后，再打开此开关。',
+    agentAlertPush: '推送通知',
+    agentAlertPushDesc: '浏览器关闭或锁屏时也能收到提醒',
+    agentAlertPushDisabledHint: '此 Relay 未启用推送通知',
+    agentAlertPushUnavailable: '此 Relay 未启用推送通知。',
+    agentAlertPushFailed: '无法更新推送通知订阅。',
     languageLabel: '显示语言',
     languageHint: '所有实例共用',
     resetDefaults: '恢复默认设置',
