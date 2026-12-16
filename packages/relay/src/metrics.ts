@@ -9,6 +9,13 @@ import type {
   PtyInfo,
   ThroughputMetrics,
 } from './protocol/http.js';
+import {
+  type P2pNatType,
+  type P2pStateMode,
+  type TransportMode,
+  sanitizeP2pFallbackReason,
+  sanitizeP2pNatType,
+} from './protocol/p2p.js';
 
 /** Cleanup counters that `recordCleanup` may increment. */
 type CleanupCounterName = Exclude<keyof CleanupCounters, 'lastCleanupAt'>;
@@ -37,6 +44,16 @@ interface TrafficSample {
 interface ClientIdentity {
   id: string;
   deviceId?: string | null;
+}
+
+/** Snapshot of P2P counters and live transport / NAT distribution gauges. */
+interface P2pTelemetrySnapshot {
+  clientsDirect: number;
+  clientsRelay: number;
+  upgradeAttempts: number;
+  directSuccesses: number;
+  fallbacks: Record<string, number>;
+  hostNatTypes: Record<string, number>;
 }
 
 interface SnapshotOptions {
@@ -89,6 +106,12 @@ class RelayMetrics {
   framesIn: number;
   framesOut: number;
   cleanup: Required<Omit<CleanupCounters, 'lastCleanupAt'>> & { lastCleanupAt: string | null };
+  p2pUpgradeAttempts: number;
+  p2pDirectSuccesses: number;
+  p2pClientsDirect: number;
+  p2pClientsRelay: number;
+  readonly p2pFallbacks: Map<string, number>;
+  readonly hostNatTypes: Map<string, number>;
   private lastSample: TrafficSample;
   private readonly hostTraffic: Map<string, HostTrafficCounter>;
   private cpuSampleAt: bigint;
@@ -111,6 +134,12 @@ class RelayMetrics {
       slowClientsDropped: 0,
       lastCleanupAt: null,
     };
+    this.p2pUpgradeAttempts = 0;
+    this.p2pDirectSuccesses = 0;
+    this.p2pClientsDirect = 0;
+    this.p2pClientsRelay = 0;
+    this.p2pFallbacks = new Map();
+    this.hostNatTypes = new Map();
     this.lastSample = { at: this.startedAt, bytesIn: 0, bytesOut: 0, framesIn: 0, framesOut: 0 };
     this.hostTraffic = new Map();
     this.cpuSampleAt = process.hrtime.bigint();
@@ -204,6 +233,85 @@ class RelayMetrics {
     this.cleanup.lastCleanupAt = new Date().toISOString();
   }
 
+  recordP2pAttempt(): void {
+    this.p2pUpgradeAttempts += 1;
+  }
+
+  recordP2pDirectSuccess(): void {
+    this.p2pDirectSuccesses += 1;
+  }
+
+  recordP2pFallback(reason?: string | null): void {
+    const label = sanitizeP2pFallbackReason(reason) ?? 'unknown';
+    this.p2pFallbacks.set(label, (this.p2pFallbacks.get(label) ?? 0) + 1);
+  }
+
+  /**
+   * Deduplicate and record direct upgrades or fallbacks from `p2p_report`
+   * messages (which both host and browser may send for the same attempt).
+   */
+  recordP2pReport(
+    session: {
+      streamId: string;
+      p2pAttemptId?: string;
+      p2pSuccessAttemptId?: string;
+      p2pFallbackKey?: string;
+    },
+    prevMode: TransportMode,
+    nextMode: P2pStateMode,
+    attemptId?: string,
+    fallbackReason?: string | null,
+  ): void {
+    const effectiveAttempt = attemptId ?? session.p2pAttemptId ?? session.streamId;
+    if (nextMode === 'direct') {
+      if (prevMode !== 'direct' && session.p2pSuccessAttemptId !== effectiveAttempt) {
+        session.p2pSuccessAttemptId = effectiveAttempt;
+        this.recordP2pDirectSuccess();
+      }
+      return;
+    }
+    if (nextMode === 'relay') {
+      const reason =
+        fallbackReason ?? (prevMode === 'direct' || prevMode === 'negotiating' ? 'unknown' : null);
+      if (!reason) return;
+      const key = `${attemptId ?? session.p2pAttemptId ?? ''}:${reason}`;
+      if (session.p2pFallbackKey !== key) {
+        session.p2pFallbackKey = key;
+        this.recordP2pFallback(reason);
+      }
+    }
+  }
+
+  syncClientTransports(clients: Iterable<{ transportMode?: TransportMode }>): void {
+    let direct = 0;
+    let relay = 0;
+    for (const client of clients) {
+      if (client.transportMode === 'direct') direct += 1;
+      else relay += 1;
+    }
+    this.p2pClientsDirect = direct;
+    this.p2pClientsRelay = relay;
+  }
+
+  syncHostNatTypes(hosts: Iterable<{ p2pStatus?: { natType?: P2pNatType } }>): void {
+    this.hostNatTypes.clear();
+    for (const host of hosts) {
+      const natType = sanitizeP2pNatType(host.p2pStatus?.natType) ?? 'unknown';
+      this.hostNatTypes.set(natType, (this.hostNatTypes.get(natType) ?? 0) + 1);
+    }
+  }
+
+  p2pTelemetry(): P2pTelemetrySnapshot {
+    return {
+      clientsDirect: this.p2pClientsDirect,
+      clientsRelay: this.p2pClientsRelay,
+      upgradeAttempts: this.p2pUpgradeAttempts,
+      directSuccesses: this.p2pDirectSuccesses,
+      fallbacks: Object.fromEntries([...this.p2pFallbacks.entries()].sort()),
+      hostNatTypes: Object.fromEntries([...this.hostNatTypes.entries()].sort()),
+    };
+  }
+
   cpuPercent(): number {
     const now = process.hrtime.bigint();
     const elapsedNs = Number(now - this.cpuSampleAt);
@@ -220,6 +328,7 @@ class RelayMetrics {
     return {
       p50Ms: percentile(this.eventLoop.percentile(50)),
       p90Ms: percentile(this.eventLoop.percentile(90)),
+      p95Ms: percentile(this.eventLoop.percentile(95)),
       p99Ms: percentile(this.eventLoop.percentile(99)),
       maxMs: percentile(this.eventLoop.max),
       meanMs: percentile(this.eventLoop.mean),

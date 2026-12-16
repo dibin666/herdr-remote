@@ -102,6 +102,19 @@ export function authorizedAdmin(relay: RelayContext, req: IncomingMessage): bool
 }
 
 /**
+ * Authenticate Prometheus scraping on `/metrics`.
+ * When `adminToken` is configured, accepts either `X-Relay-Admin-Token` or
+ * standard `Authorization: Bearer <adminToken>`; when unset, allows scraping.
+ */
+export function authorizedMetrics(relay: RelayContext, req: IncomingMessage): boolean {
+  if (!relay.adminToken) return true;
+  return (
+    tokenMatches(req.headers['x-relay-admin-token'], relay.adminToken) ||
+    tokenMatches(bearerToken(req), relay.adminToken)
+  );
+}
+
+/**
  * The right-most X-Forwarded-For entry, but only when `trustProxy` says a
  * proxy sits in front of the relay: otherwise any caller could write the
  * header. Proxies append the address they saw to whatever the client sent, so

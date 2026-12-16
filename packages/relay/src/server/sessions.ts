@@ -170,6 +170,7 @@ export function detachClient(
 ): void {
   if (!client || !relay.clients.has(client.id)) return;
   relay.clients.delete(client.id);
+  relay.metrics.syncClientTransports(relay.clients.values());
   const host = relay.hosts.get(client.hostId);
   // Each window has its own PTY session. Tearing down the client immediately
   // stops its backing session on the host and cleans up its stream mapping.
@@ -231,6 +232,8 @@ export function detachHost(
   }
   host.clients.clear();
   relay.metrics.forgetHost(host.id);
+  relay.metrics.syncHostNatTypes(relay.hosts.values());
+  relay.metrics.syncClientTransports(relay.clients.values());
   const hostSocket = host.ws;
   host.ws = null;
   if (terminate || hostSocket?.readyState === WebSocket.CLOSING) {

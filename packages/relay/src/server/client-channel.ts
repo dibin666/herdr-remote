@@ -179,6 +179,7 @@ export function handleClientConnection(
       pending.client = client;
       relay.clients.set(client.id, client);
       host.clients.add(client.id);
+      relay.metrics.syncClientTransports(relay.clients.values());
       notifyHostClientCount(host);
       ws.isAlive = true;
       if (paired)

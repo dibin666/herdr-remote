@@ -14,11 +14,13 @@ import type {
 import { PROTOCOL_VERSION } from '../protocol/index.js';
 import { PACKAGE_ROOT } from '../relay-config.js';
 import { isTurnConfigured } from './p2p-strategy.js';
+import { formatPrometheusMetrics, PROMETHEUS_CONTENT_TYPE } from './prometheus.js';
 import {
   allowHostApiAttempt,
   allowPairAttempt,
   authorizedAdmin,
   authorizedHost,
+  authorizedMetrics,
   authorizedSubject,
   requestOriginAllowed,
 } from './requests.js';
@@ -125,6 +127,21 @@ const status: Handler = (relay, req, res) => {
 const adminStatus: Handler = (relay, req, res) => {
   if (!adminAllowed(relay, req, res)) return;
   sendJsonResponse(res, 200, statusSnapshot(relay, { includeDevices: true }));
+};
+
+const metrics: Handler = (relay, req, res) => {
+  if (!relay.metricsEnabled) {
+    sendError(res, 404, 'not_found', 'metrics endpoint is disabled');
+    return;
+  }
+  if (!authorizedMetrics(relay, req)) {
+    res.setHeader('WWW-Authenticate', 'Bearer');
+    sendError(res, 401, 'metrics_auth_required', 'a valid relay admin token is required');
+    return;
+  }
+  setResponseHeaders(res, PROMETHEUS_CONTENT_TYPE);
+  res.writeHead(200);
+  res.end(formatPrometheusMetrics(relay));
 };
 
 const revokeDevice: Handler = (relay, req, res, url) => {
@@ -275,6 +292,7 @@ const revokeAllHostDevices: Handler = (relay, req, res) => {
 
 const ROUTES: Route[] = [
   { method: 'GET', path: '/healthz', handle: healthz },
+  { method: 'GET', path: '/metrics', handle: metrics },
   { method: 'GET', path: '/api/info', handle: info },
   { method: 'GET', path: '/api/status', handle: status },
   { method: 'GET', path: '/api/admin/status', handle: adminStatus },

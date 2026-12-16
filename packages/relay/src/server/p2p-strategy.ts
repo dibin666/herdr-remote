@@ -7,6 +7,7 @@
 import {
   DEFAULT_COMPANION_STUN_SERVERS,
   type HostP2pStatusPayload,
+  type HostReadyP2pConfig,
   type IceServerConfig,
   P2P_MAX_ICE_SERVERS,
   P2P_MAX_RTT_MS,
@@ -128,7 +129,7 @@ function isDefaultCompanionPool(stunEntries: readonly IceServerConfig[]): boolea
 }
 
 /** Build `host_ready.p2p` ICE server pool and companion STUN URL list. */
-export function buildHostReadyIceConfig(relay: RelayContext): {
+function buildHostReadyIceConfig(relay: RelayContext): {
   iceServers: IceServerConfig[];
   companionStunServers: string[];
 } {
@@ -365,5 +366,28 @@ export function planP2pAttempt(
     hostIceServers,
     browserIceServers,
     observedBrowserNat: observation.browserNatType,
+  };
+}
+
+/** Build `host_ready.p2p` payload advertising STUN endpoints, companion pool, and probe nonce. */
+export function buildHostReadyP2pConfig(
+  relay: RelayContext,
+  host: RelayHost,
+): HostReadyP2pConfig | undefined {
+  if (!relay.p2pEnabled || !host.p2pWebrtc) return undefined;
+  const ports = relay.stunServer?.getPorts();
+  const stunHost = ports && ports.port > 0 ? resolveStunPublicHost(relay) : null;
+  const stunAltHost = ports?.altIpBound ? resolveStunAltPublicHost(relay) : null;
+  const { iceServers, companionStunServers } = buildHostReadyIceConfig(relay);
+
+  return {
+    enabled: true,
+    ...(ports && ports.port > 0 ? { stunPort: ports.port } : {}),
+    ...(ports && ports.altPort > 0 ? { stunAltPort: ports.altPort } : {}),
+    ...(stunHost ? { stunHost } : {}),
+    ...(stunAltHost ? { stunAltHost } : {}),
+    iceServers,
+    companionStunServers,
+    ...(host.p2pProbeNonce ? { probeNonce: host.p2pProbeNonce } : {}),
   };
 }

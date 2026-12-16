@@ -39,6 +39,10 @@ interface ClientSession {
   p2pAttemptId?: string;
   /** Hole-punching strategy selected for the active attempt. */
   p2pStrategy?: P2pStrategy;
+  /** Attempt id already counted as a direct upgrade success (deduplicates host/client reports). */
+  p2pSuccessAttemptId?: string;
+  /** `attemptId:reason` already counted as a P2P fallback. */
+  p2pFallbackKey?: string;
 }
 
 /** A connected workstation. */
@@ -192,6 +196,7 @@ export interface RelayContext {
   metrics: RelayMetrics;
   auth: AuthStore;
   adminToken: string | null;
+  metricsEnabled: boolean;
   trustProxy: boolean;
   devLatencyMs: number;
   devDelayMs: number;

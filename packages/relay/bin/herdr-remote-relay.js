@@ -41,6 +41,7 @@ Options:
   --turn-urls <list|json>    External TURN URLs, max 4 (RELAY_TURN_URLS)
   --turn-secret <secret>     HMAC shared secret for coturn REST auth (RELAY_TURN_SECRET)
   --turn-ttl-sec <number>    TURN credential TTL in seconds, 60..86400 (RELAY_TURN_TTL_SEC)
+  --metrics-enabled          Expose Prometheus /metrics endpoint (RELAY_METRICS_ENABLED)
   --config <file>            JSON config file (HERDR_RELAY_CONFIG)
   -h, --help                 Show help
   -v, --version              Show version
@@ -115,6 +116,11 @@ async function main(argv = process.argv.slice(2)) {
   }
   if (config.relay.turnUrls.length > 0 && config.relay.turnSecret) {
     process.stdout.write(`  turn relay  enabled (${config.relay.turnUrls.length} URL(s))\n`);
+  }
+  if (server.metricsEnabled) {
+    process.stdout.write(
+      `  metrics     enabled (/metrics${config.auth.adminToken ? ', admin auth required' : ''})\n`,
+    );
   }
   if (configFile) process.stdout.write(`  config file ${configFile}\n`);
   if (!webUiBuilt()) {

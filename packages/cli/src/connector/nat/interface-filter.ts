@@ -108,7 +108,7 @@ function parseIpv6Groups(ip: string): number[] | null {
   return [...left, ...new Array<number>(missing).fill(0), ...right];
 }
 
-function isClashFakeIp(ip: string): boolean {
+export function isClashFakeIp(ip: string): boolean {
   const norm = normalizeIp(ip);
   const v4 = parseIpv4Octets(norm);
   if (v4) return v4[0] === 198 && (v4[1] === 18 || v4[1] === 19);

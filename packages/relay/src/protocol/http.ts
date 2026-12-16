@@ -170,6 +170,7 @@ export interface MemoryMetrics {
 export interface EventLoopDelayMetrics {
   p50Ms: number;
   p90Ms?: number;
+  p95Ms?: number;
   p99Ms: number;
   maxMs: number;
   meanMs?: number;

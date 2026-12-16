@@ -47,6 +47,7 @@ export interface RelayServerOptions {
   stateFile?: string;
   password?: string | null;
   adminToken?: string | null;
+  metricsEnabled?: boolean;
   trustProxy?: boolean;
   /** Simulated round-trip latency; each direction is delayed by half. */
   devLatencyMs?: number | string;
@@ -82,6 +83,7 @@ class RelayServer implements RelayContext {
   stateFile: string;
   password: string | null;
   adminToken: string | null;
+  metricsEnabled: boolean;
   trustProxy: boolean;
   devLatencyMs: number;
   devDelayMs: number;
@@ -115,6 +117,7 @@ class RelayServer implements RelayContext {
       options.stateFile || auth.stateFile || path.join(defaultStateDir(), 'relay-auth.json');
     this.password = options.password ?? auth.password ?? null;
     this.adminToken = options.adminToken ?? auth.adminToken ?? null;
+    this.metricsEnabled = Boolean(options.metricsEnabled ?? relay.metricsEnabled);
     this.trustProxy = Boolean(options.trustProxy ?? relay.trustProxy);
     this.publicDir = path.resolve(options.publicDir ?? PUBLIC_DIR);
     this.allowPrivateP2pProbeForTest = Boolean(options.allowPrivateP2pProbeForTest);

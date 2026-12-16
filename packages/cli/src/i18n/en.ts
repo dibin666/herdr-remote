@@ -337,6 +337,150 @@ const en = {
     'An admin terminal is open, so the broker keeps running the previous release. Close admin terminals, then run herdr-remote admin-broker restart.',
   'update.errorBusy':
     "A process still holds the herdr-remote folder; an admin terminal broker set up by an older release does. In an administrator PowerShell run: Get-ScheduledTask -TaskName 'HerdrRemoteAdminBroker-*' | Stop-ScheduledTask. Then run herdr-remote update again here, and afterwards herdr-remote admin-broker install as administrator.",
+
+  'doctor.title': 'Herdr Remote Doctor (v{version})',
+  'doctor.category.runtime': 'Runtime & Environment',
+  'doctor.category.herdr': 'Herdr Binary & Server',
+  'doctor.category.relay': 'Relay Connectivity',
+  'doctor.category.network': 'Network & NAT / P2P',
+  'doctor.category.terminal': 'Terminal Fidelity',
+  'doctor.summary': 'Summary: {ok} ok, {warn} warn, {fail} fail',
+  'doctor.redactedNote':
+    'Secrets and tokens are redacted; this output is safe to paste into GitHub issues.',
+
+  'doctor.check.node.title': 'Node.js runtime',
+  'doctor.check.paths.title': 'Config & state paths',
+  'doctor.check.keepalive.title': 'Keep-alive service',
+  'doctor.check.herdrBinary.title': 'Herdr binary',
+  'doctor.check.herdrServer.title': 'Herdr server socket',
+  'doctor.check.relayConnectivity.title': 'Relay reachability',
+  'doctor.check.relayP2p.title': 'Relay P2P capabilities',
+  'doctor.check.interfaces.title': 'Network interfaces',
+  'doctor.check.nat.title': 'NAT / STUN probe',
+  'doctor.check.ipv6.title': 'IPv6 reachability',
+  'doctor.check.gateway.title': 'Router gateway (UPnP/PCP/NAT-PMP)',
+  'doctor.check.palette.title': 'Terminal palette',
+  'doctor.check.font.title': 'Terminal font',
+
+  'doctor.node.ok': 'Node.js v{version} ({platform}/{arch})',
+  'doctor.node.old': 'Node.js v{version} is below required >= {minimum} ({platform}/{arch})',
+  'doctor.node.fix': 'Upgrade Node.js to v{minimum} or newer.',
+  'doctor.paths.ok': 'Config {configPath}; state dir {stateDir} writable',
+  'doctor.paths.configInvalid': 'Config file {configPath} contains invalid JSON',
+  'doctor.paths.configInvalidFix':
+    'Fix the JSON syntax in {configPath} or remove it and re-run "herdr-remote".',
+  'doctor.paths.notWritable': 'State directory {stateDir} is not readable/writable',
+  'doctor.paths.notWritableFix':
+    'Ensure your user owns and can write to {stateDir} (e.g. chmod 700 "{stateDir}").',
+  'doctor.paths.loosePerms': 'State permissions are too broad ({detail})',
+  'doctor.paths.loosePermsFix':
+    'Restrict permissions on secrets: chmod 700 "{stateDir}" && chmod 600 "{runtimePath}".',
+  'doctor.keepalive.active': '{manager} — active',
+  'doctor.keepalive.stopped': '{manager} — installed but not running',
+  'doctor.keepalive.stoppedFix':
+    'Run "herdr-remote keepalive restart" to start the background service.',
+  'doctor.keepalive.disabled': 'Keep-alive disabled (manager=none)',
+  'doctor.keepalive.notInstalled': '{manager} — not installed',
+  'doctor.keepalive.notInstalledFix':
+    'Run "herdr-remote keepalive install" to keep services running in the background.',
+  'doctor.keepalive.error': 'Failed to inspect keep-alive status: {message}',
+
+  'doctor.herdr.ok': 'Found {command} (v{version}, source={source})',
+  'doctor.herdr.versionUnknown': 'Found {command} (version unknown, source={source})',
+  'doctor.herdr.versionUnknownFix': 'Run "{command} --version" to verify the Herdr installation.',
+  'doctor.herdr.outdated': 'Found {command} v{version}, older than required >= {minimum}',
+  'doctor.herdr.outdatedFix': 'Run "herdr update" to upgrade Herdr to >= {minimum}.',
+  'doctor.herdr.missing': 'Herdr binary not found',
+  'doctor.herdr.missingFix': 'Install Herdr or set HERDR_BIN_PATH to its full path.',
+  'doctor.herdrServer.running': 'Live Herdr server accepting connections at {socketPath}',
+  'doctor.herdrServer.stale': 'Stale socket file at {socketPath} (no server listening)',
+  'doctor.herdrServer.staleFix':
+    'Start Herdr ("herdr") or remove the stale socket file if Herdr is not running.',
+  'doctor.herdrServer.stopped': 'Herdr server is not running ({socketPath})',
+  'doctor.herdrServer.stoppedFix':
+    'Start Herdr ("herdr") or enable herdr.autoStart in configuration.',
+  'doctor.herdrServer.elevated':
+    'Herdr server at {socketPath} refused non-elevated connection (running as administrator)',
+  'doctor.herdrServer.elevatedFix':
+    'Start Herdr from a non-administrator terminal, or set allow_unelevated_clients = true under [server] in Herdr config.toml and restart Herdr.',
+  'doctor.herdrServer.unavailable': 'Socket {socketPath} unavailable: {reason}',
+  'doctor.herdrServer.unavailableFix':
+    'Verify socket ownership/permissions or set HERDR_SOCKET_PATH to your Herdr socket.',
+
+  'doctor.relay.ok':
+    '{mode} relay reachable at {url} (v{version}, protocol v{protocol}, RTT {rttMs}ms)',
+  'doctor.relay.infoFailed':
+    '{mode} relay /healthz ok ({rttMs}ms) at {url}, but /api/info failed: {message}',
+  'doctor.relay.infoFailedFix':
+    'Check reverse proxy routing for /api/info or upgrade herdr-remote-relay.',
+  'doctor.relay.protocolMismatch':
+    'Protocol mismatch at {url}: relay reports v{remote}, CLI expects v{expected}',
+  'doctor.relay.protocolMismatchFix':
+    'Upgrade herdr-remote and herdr-remote-relay to matching releases.',
+  'doctor.relay.unreachable': '{mode} relay unreachable at {url}: {message}',
+  'doctor.relay.unreachableLocalFix':
+    'Run "herdr-remote start" (or check if port {port} is already in use).',
+  'doctor.relay.unreachableRemoteFix':
+    'Verify relay.remoteUrl, network/TLS connectivity, and that herdr-remote-relay is running.',
+  'doctor.relayP2p.skipped': 'Skipped (relay /api/info unavailable)',
+  'doctor.relayP2p.localMode':
+    'Local/LAN relay mode (direct network path; WebRTC P2P not required)',
+  'doctor.relayP2p.enabled': 'P2P enabled (built-in STUN={stun}, TURN={turn})',
+  'doctor.relayP2p.disabled': 'Relay has WebRTC P2P disabled (sessions use WSS relay only)',
+  'doctor.relayP2p.disabledFix':
+    'Set RELAY_P2P_ENABLED=true on the relay server to enable direct P2P upgrades.',
+
+  'doctor.interfaces.none': 'No active non-internal network interfaces found',
+  'doctor.interfaces.noneFix': 'Check your network adapter or system connectivity.',
+  'doctor.interfaces.fakeIp':
+    'Proxy/TUN Fake-IP interference detected ({entries}); active clean: {clean}',
+  'doctor.interfaces.fakeIpFix':
+    'Bypass STUN/LAN traffic in Clash/Mihomo/Sing-box TUN rules so direct WebRTC candidates are not hijacked (herdr-remote filters Fake-IP automatically).',
+  'doctor.interfaces.okVpn':
+    '{count} active interface address(es) ({summary}); VPN detected: {vpns}',
+  'doctor.interfaces.ok': '{count} active interface address(es) ({summary})',
+  'doctor.nat.ok': 'NAT type: {natType} (STUN RTT {rttMs}ms, {count} server(s))',
+  'doctor.nat.divergent':
+    'NAT type: {natType} (STUN RTT {rttMs}ms); split-tunnel proxy/VPN detected across STUN servers',
+  'doctor.nat.divergentFix':
+    'Split-tunnel proxy/VPN detected; ensure direct/relay STUN traffic bypasses the proxy for best P2P latency.',
+  'doctor.nat.symmetricSeq':
+    'NAT type: symmetric_sequential (port stride {stride}, STUN RTT {rttMs}ms)',
+  'doctor.nat.symmetricSeqFix':
+    'Sequential symmetric NAT uses port prediction; enabling UPnP/PCP, IPv6, or relay TURN further improves direct reliability.',
+  'doctor.nat.symmetricRand': 'NAT type: symmetric_random (STUN RTT {rttMs}ms)',
+  'doctor.nat.symmetricRandFix':
+    'Random symmetric NAT restricts UDP hole-punching; enable UPnP/PCP on your router, use IPv6, or configure TURN on the relay.',
+  'doctor.nat.udpBlocked': 'Outbound UDP/STUN appears blocked (no STUN server responded)',
+  'doctor.nat.udpBlockedFix': 'Allow outbound UDP 3478/19302 or rely on WSS relay / TURN over TCP.',
+  'doctor.nat.timeout': 'STUN NAT probe timed out after {timeoutMs}ms',
+  'doctor.nat.timeoutFix': 'Check firewall/proxy UDP rules and retry when network is online.',
+  'doctor.ipv6.none': 'No global unicast IPv6 address (IPv4-only)',
+  'doctor.ipv6.open': 'Global IPv6 reachable and open (RTT {rttMs}ms)',
+  'doctor.ipv6.firewalled':
+    'Global IPv6 outbound reachable (RTT {rttMs}ms), inbound stateful firewall detected',
+  'doctor.ipv6.firewalledFix':
+    'Simultaneous-open UDP still works in many networks; allowing incoming WebRTC UDP on IPv6 further improves direct success.',
+  'doctor.ipv6.unreachable': 'Global IPv6 address present locally, but IPv6 STUN probe failed',
+  'doctor.ipv6.unreachableFix': 'Check router IPv6 routing/firewall or proxy TUN IPv6 settings.',
+  'doctor.gateway.available': 'Gateway {gateway} — port mapping available ({protocols})',
+  'doctor.gateway.noProtocol': 'Gateway {gateway} — UPnP/PCP/NAT-PMP not detected',
+  'doctor.gateway.noProtocolFix':
+    'Enable UPnP IGD or PCP/NAT-PMP on your router to improve P2P behind strict NAT.',
+  'doctor.gateway.none': 'Default IPv4 gateway could not be detected',
+
+  'doctor.palette.ok': 'Captured from {source} (fg {fg}, bg {bg}, {ansiCount} ANSI colors)',
+  'doctor.palette.missing': 'No terminal palette captured yet',
+  'doctor.palette.missingFix':
+    'Run "herdr-remote" once inside your local terminal emulator to capture its theme colors.',
+  'doctor.font.ok': '{family} (source={source}, {faces} face(s), {subsets} subset(s))',
+  'doctor.font.noFaces':
+    '{family} detected (source={source}), but no local font files were resolved',
+  'doctor.font.noFacesFix':
+    'Ensure the font is installed locally so browsers can stream it; otherwise browsers use their monospace fallback.',
+  'doctor.font.missing': 'No terminal font detected',
+  'doctor.font.missingFix':
+    'Run "herdr-remote" from a supported terminal emulator so it can detect your configured font.',
 };
 
 export type MessageKey = keyof typeof en;

@@ -328,6 +328,135 @@ const zh: Record<MessageKey, string> = {
     '有管理员终端开着，broker 继续运行旧版本。关闭所有管理员终端后运行 herdr-remote admin-broker restart。',
   'update.errorBusy':
     "仍有进程占用 herdr-remote 的安装目录，旧版本设置的管理员终端 broker 会这样。先在管理员 PowerShell 中执行：Get-ScheduledTask -TaskName 'HerdrRemoteAdminBroker-*' | Stop-ScheduledTask，再回到这里重新运行 herdr-remote update，最后以管理员身份运行 herdr-remote admin-broker install。",
+
+  'doctor.title': 'Herdr Remote 诊断（v{version}）',
+  'doctor.category.runtime': '运行环境',
+  'doctor.category.herdr': 'Herdr 程序与服务',
+  'doctor.category.relay': 'Relay 连通性',
+  'doctor.category.network': '网络与 NAT / P2P 就绪度',
+  'doctor.category.terminal': '终端外观保真',
+  'doctor.summary': '汇总：{ok} 正常，{warn} 警告，{fail} 失败',
+  'doctor.redactedNote': '敏感令牌与密码已自动脱敏，可直接粘贴到 GitHub Issue 中反馈。',
+
+  'doctor.check.node.title': 'Node.js 运行时',
+  'doctor.check.paths.title': '配置与状态目录',
+  'doctor.check.keepalive.title': '后台保活服务',
+  'doctor.check.herdrBinary.title': 'Herdr 可执行文件',
+  'doctor.check.herdrServer.title': 'Herdr 服务套接字',
+  'doctor.check.relayConnectivity.title': 'Relay 可达性',
+  'doctor.check.relayP2p.title': 'Relay P2P 能力',
+  'doctor.check.interfaces.title': '网络接口',
+  'doctor.check.nat.title': 'NAT / STUN 探测',
+  'doctor.check.ipv6.title': 'IPv6 可达性',
+  'doctor.check.gateway.title': '路由网关（UPnP/PCP/NAT-PMP）',
+  'doctor.check.palette.title': '终端配色',
+  'doctor.check.font.title': '终端字体',
+
+  'doctor.node.ok': 'Node.js v{version}（{platform}/{arch}）',
+  'doctor.node.old': 'Node.js v{version} 低于最低要求 >= {minimum}（{platform}/{arch}）',
+  'doctor.node.fix': '请将 Node.js 升级到 v{minimum} 或更高版本。',
+  'doctor.paths.ok': '配置 {configPath}；状态目录 {stateDir} 可写',
+  'doctor.paths.configInvalid': '配置文件 {configPath} 包含无效 JSON',
+  'doctor.paths.configInvalidFix':
+    '请修复 {configPath} 的 JSON 语法，或删除后重新运行 "herdr-remote"。',
+  'doctor.paths.notWritable': '状态目录 {stateDir} 不可读写',
+  'doctor.paths.notWritableFix':
+    '请确保当前用户拥有 {stateDir} 的读写权限（例如 chmod 700 "{stateDir}"）。',
+  'doctor.paths.loosePerms': '状态文件权限过宽（{detail}）',
+  'doctor.paths.loosePermsFix':
+    '请收紧凭据权限：chmod 700 "{stateDir}" && chmod 600 "{runtimePath}"。',
+  'doctor.keepalive.active': '{manager} — 运行中',
+  'doctor.keepalive.stopped': '{manager} — 已安装但未运行',
+  'doctor.keepalive.stoppedFix': '运行 "herdr-remote keepalive restart" 启动后台服务。',
+  'doctor.keepalive.disabled': '保活已关闭（manager=none）',
+  'doctor.keepalive.notInstalled': '{manager} — 未安装',
+  'doctor.keepalive.notInstalledFix':
+    '运行 "herdr-remote keepalive install" 让服务在后台持续保活。',
+  'doctor.keepalive.error': '检查保活服务状态失败：{message}',
+
+  'doctor.herdr.ok': '已找到 {command}（v{version}，来源={source}）',
+  'doctor.herdr.versionUnknown': '已找到 {command}（版本未知，来源={source}）',
+  'doctor.herdr.versionUnknownFix': '运行 "{command} --version" 检查 Herdr 安装是否正常。',
+  'doctor.herdr.outdated': '已找到 {command} v{version}，低于推荐版本 >= {minimum}',
+  'doctor.herdr.outdatedFix': '运行 "herdr update" 将 Herdr 升级到 >= {minimum}。',
+  'doctor.herdr.missing': '未找到 Herdr 可执行文件',
+  'doctor.herdr.missingFix': '请安装 Herdr 或将 HERDR_BIN_PATH 设为其完整路径。',
+  'doctor.herdrServer.running': 'Herdr 服务正在运行并接受连接：{socketPath}',
+  'doctor.herdrServer.stale': '发现残留套接字文件 {socketPath}（无服务监听）',
+  'doctor.herdrServer.staleFix': '请启动 Herdr（"herdr"），若确认未运行可删除残留套接字文件。',
+  'doctor.herdrServer.stopped': 'Herdr 服务未运行（{socketPath}）',
+  'doctor.herdrServer.stoppedFix': '请启动 Herdr（"herdr"），或在配置中开启 herdr.autoStart。',
+  'doctor.herdrServer.elevated':
+    '位于 {socketPath} 的 Herdr 服务以管理员权限运行，拒绝普通权限连接',
+  'doctor.herdrServer.elevatedFix':
+    '请从普通权限终端启动 Herdr，或在 Herdr 的 config.toml 的 [server] 下设置 allow_unelevated_clients = true 并重启 Herdr。',
+  'doctor.herdrServer.unavailable': '套接字 {socketPath} 不可用：{reason}',
+  'doctor.herdrServer.unavailableFix':
+    '请检查套接字归属与权限，或将 HERDR_SOCKET_PATH 设为你的 Herdr 套接字路径。',
+
+  'doctor.relay.ok': '{mode} Relay 可达：{url}（v{version}，协议 v{protocol}，RTT {rttMs}ms）',
+  'doctor.relay.infoFailed':
+    '{mode} Relay /healthz 正常（{rttMs}ms，{url}），但 /api/info 请求失败：{message}',
+  'doctor.relay.infoFailedFix': '请检查反向代理对 /api/info 的路由，或升级 herdr-remote-relay。',
+  'doctor.relay.protocolMismatch': '{url} 协议版本不兼容：Relay 为 v{remote}，CLI 需要 v{expected}',
+  'doctor.relay.protocolMismatchFix': '请将 herdr-remote 与 herdr-remote-relay 升级到匹配的版本。',
+  'doctor.relay.unreachable': '{mode} Relay 无法访问（{url}）：{message}',
+  'doctor.relay.unreachableLocalFix':
+    '请运行 "herdr-remote start"（或检查端口 {port} 是否被占用）。',
+  'doctor.relay.unreachableRemoteFix':
+    '请检查 relay.remoteUrl、网络与 TLS 连通性，并确认远程 herdr-remote-relay 已运行。',
+  'doctor.relayP2p.skipped': '已跳过（无法读取 Relay /api/info）',
+  'doctor.relayP2p.localMode': '本地 / 局域网 Relay 模式（直接网络访问，无需 WebRTC P2P）',
+  'doctor.relayP2p.enabled': 'P2P 已启用（内置 STUN={stun}，TURN={turn}）',
+  'doctor.relayP2p.disabled': 'Relay 未开启 WebRTC P2P（会话仅通过 WSS 中继）',
+  'doctor.relayP2p.disabledFix': '在 Relay 端设置 RELAY_P2P_ENABLED=true 可开启直连 P2P 升级。',
+
+  'doctor.interfaces.none': '未检测到活跃的非回环网络接口',
+  'doctor.interfaces.noneFix': '请检查本机网卡或网络连接。',
+  'doctor.interfaces.fakeIp': '检测到代理 / TUN Fake-IP 干扰（{entries}）；可用干净地址：{clean}',
+  'doctor.interfaces.fakeIpFix':
+    '建议在 Clash/Mihomo/Sing-box 的 TUN 规则中放行直连 STUN/局域网流量，避免直连候选被代理劫持（herdr-remote 会自动过滤 Fake-IP）。',
+  'doctor.interfaces.okVpn': '检测到 {count} 个活跃接口地址（{summary}）；已发现 VPN：{vpns}',
+  'doctor.interfaces.ok': '检测到 {count} 个活跃接口地址（{summary}）',
+  'doctor.nat.ok': 'NAT 类型：{natType}（STUN RTT {rttMs}ms，{count} 个服务器）',
+  'doctor.nat.divergent':
+    'NAT 类型：{natType}（STUN RTT {rttMs}ms）；检测到不同 STUN 返回不一致出口 IP（分流代理/VPN）',
+  'doctor.nat.divergentFix':
+    '检测到代理或 VPN 分流；建议让直连 / Relay STUN 流量直出以获得最佳 P2P 延迟。',
+  'doctor.nat.symmetricSeq':
+    'NAT 类型：symmetric_sequential（端口步长 {stride}，STUN RTT {rttMs}ms）',
+  'doctor.nat.symmetricSeqFix':
+    '顺序对称型 NAT 会使用端口预测；开启路由器 UPnP/PCP、IPv6 或配置 Relay TURN 可进一步提高直连成功率。',
+  'doctor.nat.symmetricRand': 'NAT 类型：symmetric_random（STUN RTT {rttMs}ms）',
+  'doctor.nat.symmetricRandFix':
+    '随机对称型 NAT 不利于 UDP 打洞；建议在路由器开启 UPnP/PCP、启用 IPv6 或在 Relay 上配置 TURN。',
+  'doctor.nat.udpBlocked': '出站 UDP / STUN 疑似被阻断（无 STUN 服务器响应）',
+  'doctor.nat.udpBlockedFix': '请放行出站 UDP 3478/19302，或继续使用 WSS 中继 / TURN over TCP。',
+  'doctor.nat.timeout': 'STUN NAT 探测在 {timeoutMs}ms 后超时',
+  'doctor.nat.timeoutFix': '请检查防火墙或代理的 UDP 规则，并在联网后重试。',
+  'doctor.ipv6.none': '无公网单播 IPv6 地址（仅 IPv4）',
+  'doctor.ipv6.open': '公网 IPv6 可达且开放（RTT {rttMs}ms）',
+  'doctor.ipv6.firewalled': '公网 IPv6 出站可达（RTT {rttMs}ms），检测到入站状态防火墙',
+  'doctor.ipv6.firewalledFix':
+    '多数网络仍支持双向同时打洞；若允许入站 IPv6 WebRTC UDP 可进一步提升直连成功率。',
+  'doctor.ipv6.unreachable': '本机存在公网 IPv6 地址，但 IPv6 STUN 探测未通',
+  'doctor.ipv6.unreachableFix': '请检查路由器 IPv6 路由/防火墙或代理 TUN 的 IPv6 设置。',
+  'doctor.gateway.available': '默认网关 {gateway} — 支持端口映射（{protocols}）',
+  'doctor.gateway.noProtocol': '默认网关 {gateway} — 未检测到 UPnP / PCP / NAT-PMP',
+  'doctor.gateway.noProtocolFix':
+    '在路由器开启 UPnP IGD 或 PCP/NAT-PMP 可改善严格 NAT 下的 P2P 直连。',
+  'doctor.gateway.none': '未能检测到默认 IPv4 网关',
+
+  'doctor.palette.ok':
+    '已捕获（来源：{source}，前景色 {fg}，背景色 {bg}，{ansiCount} 个 ANSI 颜色）',
+  'doctor.palette.missing': '尚未捕获终端配色',
+  'doctor.palette.missingFix': '请在本地终端模拟器中运行一次 "herdr-remote" 以自动捕获终端配色。',
+  'doctor.font.ok': '{family}（来源={source}，{faces} 个字重文件，{subsets} 个子集源）',
+  'doctor.font.noFaces': '已检测到字体 {family}（来源={source}），但未找到本地字体文件',
+  'doctor.font.noFacesFix':
+    '请确认该字体已安装在本地以便浏览器按需加载，否则浏览器将回退到默认等宽字体。',
+  'doctor.font.missing': '未检测到终端字体',
+  'doctor.font.missingFix': '请在受支持的终端模拟器中运行 "herdr-remote" 以检测当前终端字体。',
 };
 
 export default zh;

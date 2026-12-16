@@ -17,7 +17,6 @@ import {
   type HostP2pStatusMessage,
   type HostP2pStatusPayload,
   type HostP2pSessionParams,
-  type HostReadyP2pConfig,
   type P2pBootstrapConfig,
   type P2pProbeCandidate,
   type P2pProbeResultEntry,
@@ -36,13 +35,7 @@ import {
   sanitizeP2pStatePayload,
 } from '../protocol/index.js';
 import { probeHostCandidates } from './p2p-probe.js';
-import {
-  buildHostReadyIceConfig,
-  clientObservationKeys,
-  planP2pAttempt,
-  resolveStunAltPublicHost,
-  resolveStunPublicHost,
-} from './p2p-strategy.js';
+import { clientObservationKeys, planP2pAttempt } from './p2p-strategy.js';
 import { isOpen, jsonSend, randomId } from './sockets.js';
 import type { RelayClient, RelayContext, RelayHost } from './types.js';
 
@@ -59,29 +52,6 @@ function generateP2pToken(): string {
 
 function isP2pAvailable(relay: RelayContext, host: RelayHost, client: RelayClient): boolean {
   return Boolean(relay.p2pEnabled && host.p2pWebrtc && client.p2pWebrtc && host.p2pStatus?.ready);
-}
-
-/** Build `host_ready.p2p` payload advertising STUN endpoints, companion pool, and probe nonce. */
-export function buildHostReadyP2pConfig(
-  relay: RelayContext,
-  host: RelayHost,
-): HostReadyP2pConfig | undefined {
-  if (!relay.p2pEnabled || !host.p2pWebrtc) return undefined;
-  const ports = relay.stunServer?.getPorts();
-  const stunHost = ports && ports.port > 0 ? resolveStunPublicHost(relay) : null;
-  const stunAltHost = ports?.altIpBound ? resolveStunAltPublicHost(relay) : null;
-  const { iceServers, companionStunServers } = buildHostReadyIceConfig(relay);
-
-  return {
-    enabled: true,
-    ...(ports && ports.port > 0 ? { stunPort: ports.port } : {}),
-    ...(ports && ports.altPort > 0 ? { stunAltPort: ports.altPort } : {}),
-    ...(stunHost ? { stunHost } : {}),
-    ...(stunAltHost ? { stunAltHost } : {}),
-    iceServers,
-    companionStunServers,
-    ...(host.p2pProbeNonce ? { probeNonce: host.p2pProbeNonce } : {}),
-  };
 }
 
 export interface PreparedP2pAttempt {
@@ -107,6 +77,8 @@ export function prepareP2pAttempt(
   const plan = planP2pAttempt(relay, host, client, sessionId);
 
   client.transportMode = plan.strategy === 'skip_hopeless' ? 'relay' : 'negotiating';
+  relay.metrics.recordP2pAttempt();
+  relay.metrics.syncClientTransports(relay.clients.values());
   client.p2pDetails = {
     strategy: plan.strategy,
     ...(host.p2pStatus?.natType ? { hostNatType: host.p2pStatus.natType } : {}),
@@ -249,6 +221,7 @@ export function handleHostP2pStatus(
 
   const changed = hostStatusMateriallyChanged(host.p2pStatus, status);
   host.p2pStatus = status;
+  relay.metrics.syncHostNatTypes(relay.hosts.values());
 
   if (status.probeCandidates && status.probeCandidates.length > 0) {
     triggerHostAutoNatProbe(relay, host, status.probeCandidates);
@@ -385,7 +358,8 @@ function applyP2pReport(
   }
 
   const prev = client.p2pDetails;
-  const wasDirect = client.transportMode === 'direct';
+  const prevMode = client.transportMode;
+  const wasDirect = prevMode === 'direct';
   const keys = clientObservationKeys(client);
   const observed = relay.p2pObservations.lookup(keys);
 
@@ -434,6 +408,14 @@ function applyP2pReport(
   }
 
   client.p2pDetails = details;
+  relay.metrics.recordP2pReport(
+    client.session,
+    prevMode,
+    parsed.mode,
+    attemptId,
+    parsed.fallbackReason,
+  );
+  relay.metrics.syncClientTransports(relay.clients.values());
   const effectiveState: P2pStatePayload = { mode: parsed.mode, ...details };
   relay.p2pObservations.observeReport(
     keys,

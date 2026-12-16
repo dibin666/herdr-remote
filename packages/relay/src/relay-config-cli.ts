@@ -202,6 +202,7 @@ function applyStructuredFields(
     p2pEnabled: string;
     iceServers: string;
     turnUrls: string;
+    metricsEnabled: string;
   },
 ): void {
   const mode = source[keys.mode];
@@ -224,6 +225,12 @@ function applyStructuredFields(
     const parsed = parseTurnUrls(source[keys.turnUrls]);
     if (parsed !== null) config.relay.turnUrls = parsed;
   }
+  if (source[keys.metricsEnabled] !== undefined) {
+    config.relay.metricsEnabled = parseBoolean(
+      source[keys.metricsEnabled],
+      config.relay.metricsEnabled,
+    );
+  }
 }
 
 export function applyEnvironment(config: RelayConfigDraft, env: NodeJS.ProcessEnv): void {
@@ -235,6 +242,7 @@ export function applyEnvironment(config: RelayConfigDraft, env: NodeJS.ProcessEn
     p2pEnabled: 'RELAY_P2P_ENABLED',
     iceServers: 'RELAY_ICE_SERVERS',
     turnUrls: 'RELAY_TURN_URLS',
+    metricsEnabled: 'RELAY_METRICS_ENABLED',
   });
 }
 
@@ -247,5 +255,6 @@ export function applyOptions(config: RelayConfigDraft, options: RelayOptions): v
     p2pEnabled: 'p2p-enabled',
     iceServers: 'ice-servers',
     turnUrls: 'turn-urls',
+    metricsEnabled: 'metrics-enabled',
   });
 }

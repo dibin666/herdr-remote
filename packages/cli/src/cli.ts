@@ -31,6 +31,7 @@ Commands:
   stop                 Stop services
   restart              Restart services
   status [--json]      Show service status
+  doctor [--json]      Run diagnostics for Herdr, relay, NAT/P2P and terminal
   pair [--json]        Create pairing code
   devices [action]     list | revoke <id> | revoke-all  [--json]
   url                  Print browser access URL
@@ -251,6 +252,14 @@ async function main(argv = process.argv.slice(2)) {
       const status = await lifecycle.fullStatus(config);
       if (flags.json) printJson(status);
       else process.stdout.write(`${describeStatus(status, t)}\n`);
+      return;
+    }
+    case 'doctor': {
+      const { formatDoctorReport, runDoctor } = await import('./doctor.js');
+      const report = await runDoctor({ config, t });
+      if (flags.json) printJson(report);
+      else process.stdout.write(`${formatDoctorReport(report, t)}\n`);
+      if (!report.ok) process.exitCode = 1;
       return;
     }
     case 'pair': {

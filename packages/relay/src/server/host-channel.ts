@@ -33,13 +33,12 @@ import {
 import { forwardPasteFileChunkRequest, settlePasteUpload } from './paste-proxy.js';
 import { generateProbeNonce } from './p2p-probe.js';
 import {
-  buildHostReadyP2pConfig,
   forwardHostP2pCutover,
   handleHostP2pReport,
   handleHostP2pSignal,
   handleHostP2pStatus,
 } from './p2p-proxy.js';
-import { updateWsRtt } from './p2p-strategy.js';
+import { buildHostReadyP2pConfig, updateWsRtt } from './p2p-strategy.js';
 import {
   broadcastAgentStatus,
   broadcastTerminalFont,
@@ -216,6 +215,7 @@ export function handleHostConnection(
       // close handler then fails the identity check instead of detaching the
       // freshly authenticated host.
       relay.hosts.set(host.id, host);
+      relay.metrics.syncHostNatTypes(relay.hosts.values());
       if (oldHost && handoff) closeSocket(oldHost.ws, 1000, 'host_replaced');
       const hostReadyP2p = buildHostReadyP2pConfig(relay, host);
       jsonSend(ws, {

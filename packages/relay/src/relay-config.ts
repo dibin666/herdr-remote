@@ -63,6 +63,8 @@ export interface RelayConfig {
     turnUrls: string[];
     turnSecret: string | null;
     turnTtlSec: number;
+    /** Expose Prometheus text metrics on `GET /metrics` (default false). */
+    metricsEnabled: boolean;
     /** Development only: simulated round-trip latency. */
     devLatencyMs?: number;
   };
@@ -123,6 +125,7 @@ const DEFAULTS: RelayConfig = {
     turnUrls: [],
     turnSecret: null,
     turnTtlSec: TURN_TTL_DEFAULT_SEC,
+    metricsEnabled: false,
   },
   auth: {
     pairingTtlMs: 10 * 60 * 1_000,
@@ -238,6 +241,7 @@ function validate(config: RelayConfigDraft): RelayConfig {
     TURN_TTL_MIN_SEC,
     TURN_TTL_MAX_SEC,
   );
+  r.metricsEnabled = parseBoolean(r.metricsEnabled, dr.metricsEnabled);
 
   a.pairingTtlMs = parseInteger(a.pairingTtlMs, da.pairingTtlMs, 30_000, 24 * 60 * 60 * 1_000);
   a.deviceTtlMs = parseInteger(a.deviceTtlMs, da.deviceTtlMs, 60_000, 365 * 24 * 60 * 60 * 1_000);
@@ -310,6 +314,11 @@ function configWarnings(config: RelayConfig): string[] {
   if (config.relay.turnSecret && config.relay.turnUrls.length === 0) {
     warnings.push(
       'turnSecret is set without turnUrls (RELAY_TURN_URLS): TURN fallback is inactive',
+    );
+  }
+  if (config.relay.metricsEnabled && !config.auth.adminToken && !isLoopbackBind) {
+    warnings.push(
+      'metricsEnabled is true without adminToken (RELAY_ADMIN_TOKEN): /metrics is unauthenticated on a non-loopback address',
     );
   }
   return warnings;
