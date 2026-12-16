@@ -712,7 +712,7 @@ test('PWA manifest MIME type and CSP worker/manifest directives are served prope
   const swRes = await fetch(`${base}/sw.js`);
   assert.equal(swRes.status, 200);
   assert.equal(swRes.headers.get('content-type'), 'text/javascript; charset=utf-8');
-  assert.equal(swRes.headers.get('cache-control'), 'no-store');
+  assert.equal(swRes.headers.get('cache-control'), 'no-cache');
 });
 
 test('detectAgentAttentionTransition prioritizes blocked over done and stays silent on unchanged status', () => {

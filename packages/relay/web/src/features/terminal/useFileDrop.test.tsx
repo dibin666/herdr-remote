@@ -108,6 +108,7 @@ describe('terminal drag and drop file upload', () => {
   it('routes dropped image through uploadImage pipeline and pastes saved host path', async () => {
     vi.spyOn(imagePasteModule, 'compressAndPrepareImage').mockResolvedValue({
       mime: 'image/webp',
+      bytes: new TextEncoder().encode('webp-bytes'),
       dataBase64: btoa('webp-bytes'),
       dataUrl: `data:image/webp;base64,${btoa('webp-bytes')}`,
       byteLength: 10,
@@ -163,6 +164,7 @@ describe('terminal drag and drop file upload', () => {
   it('handles mixed image and non-image drop sequentially', async () => {
     vi.spyOn(imagePasteModule, 'compressAndPrepareImage').mockResolvedValue({
       mime: 'image/webp',
+      bytes: new TextEncoder().encode('img'),
       dataBase64: btoa('img'),
       dataUrl: `data:image/webp;base64,${btoa('img')}`,
       byteLength: 3,

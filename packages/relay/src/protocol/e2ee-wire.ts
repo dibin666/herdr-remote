@@ -44,6 +44,9 @@ export const E2EE_SENSITIVE_CLIENT_TYPES: ReadonlySet<string> = new Set([
   'fs_preview_request',
   'fs_rename_request',
   'fs_delete_request',
+  'fs_mkdir_request',
+  'fs_upload_begin',
+  'fs_upload_chunk',
 ]);
 
 /** Sensitive host -> browser JSON messages encrypted inside `e2ee_msg` over relay. */
@@ -58,6 +61,7 @@ export const E2EE_SENSITIVE_HOST_TYPES: ReadonlySet<string> = new Set([
   'fs_download_chunk',
   'fs_preview_response',
   'fs_mutation_done',
+  'fs_upload_chunk_request',
 ]);
 
 /** Whether a browser-originated message must be wrapped in `e2ee_msg` when E2EE is active. */

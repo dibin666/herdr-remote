@@ -1211,3 +1211,64 @@ cache, and mirrors the reconciled state to the other peer as `p2p_state`.
   "reason"? }` (rate-limited to 20 requests/minute per window). When
   `fatal: true`, periodic backoff stops until a network `online` event, a
   relay-initiated `p2p_retry_ready`, or an explicit user retry.
+
+### 6. DataChannel frame compression & binary file chunks (`p2p_compress`, `p2p_binary_chunks`)
+
+During the `p2p_hello` / `p2p_ready` handshake on the DataChannel, peers may
+negotiate `p2p_compress` and `p2p_binary_chunks`:
+
+- **`0x02` / `0x03` compressed frames**: Payloads ≥ 1,024 bytes may be sent as
+  `deflate-raw` compressed binary (`0x02`) or JSON (`0x03`) frames whenever
+  compression shrinks the payload. Both compressed wire length and decompressed
+  output are strictly capped at `P2P_MAX_MESSAGE_BYTES` (8 MiB).
+- **`0x04` binary chunk frames**: Direct `fs_download_chunk` and
+  `paste_file_chunk` slices may travel as `2-byte uint16BE metaLen` + UTF-8 JSON
+  metadata + raw binary slice bytes, eliminating Base64 overhead on P2P links.
+
+## Optional Relay End-to-End Encryption (`relay_e2ee`)
+
+When both host and browser advertise `"relay_e2ee"` (`CAPABILITY.relayE2ee`),
+the relay blindly forwards handshake and encrypted envelopes without ever
+holding session keys:
+
+1. On `session_start`, the host sends `{ "type": "e2ee_init", "clientId",
+   "publicKey", "salt" }` (uncompressed SEC1 P-256 public key + 32-byte salt)
+   and the browser replies `{ "type": "e2ee_ack", "publicKey", "pskId"? }`.
+2. Both sides derive directional AES-256-GCM keys (`host → client` and
+   `client → host`) via ECDH P-256 + HKDF-SHA256 (mixing an optional 256-bit
+   pairing pre-shared key carried in the pairing URL `#e2ee=` fragment, which is
+   never sent to the relay) and compute a deterministic 6-character Safety
+   Fingerprint.
+3. Relayed binary PTY frames carry a `0xEE` magic byte + 12-byte monotonic
+   direction/counter IV + AES-256-GCM ciphertext and tag. Sensitive per-stream
+   JSON messages (`clipboard_*`, `open_link`, `paste_file*`, `fs_*`) travel
+   inside `{ "type": "e2ee_msg", "iv", "ciphertext" }` envelopes. When a stream
+   switches to direct DTLS WebRTC, double-encryption is skipped and resumes
+   automatically on relay fallback.
+
+## Additional Capabilities & HTTP Endpoints
+
+- **Direct directory writes (`fs_write`)**: Hosts advertising `fs_write`
+  (reported as `fileWriteSupported` on `ready` / `session_restarted`) support
+  `fs_mkdir_request`, multi-parent `dir` chains (`../..`), and pull-based atomic
+  directory uploads (`fs_upload_begin` → `fs_upload_chunk_request` →
+  `fs_upload_chunk` → `fs_mutation_done`, capped at 128 MiB) strictly within the
+  stream's last listed directory.
+- **Pane text replies (`pane_reply`)**: Hosts advertising `pane_reply` (reported
+  as `paneReplySupported`) extend `pane_action` with `action: "reply"`,
+  sanitized `text` (≤ 500 chars), and `submit` (default `true`).
+- **Host-scoped device management**: Authenticated with `X-Herdr-Host-Id` +
+  `X-Herdr-Host-Token`, `GET /api/host/devices`,
+  `DELETE /api/host/devices/:deviceId`, and `DELETE /api/host/devices` list and
+  immediately revoke paired devices belonging exclusively to that host.
+- **VAPID Web Push**: Authenticated with a paired device token,
+  `GET /api/push/vapid-key`, `POST /api/push/subscribe` (SSRF-guarded HTTPS
+  endpoints), and `DELETE /api/push/subscribe` manage RFC 8291/8292 push
+  subscriptions triggered on `agent_status` transitions to `blocked` or `done`.
+- **Prometheus metrics (`GET /metrics`)**: Opt-in via `RELAY_METRICS_ENABLED=1`
+  (returns 404 when disabled; enforces `X-Relay-Admin-Token` or
+  `Authorization: Bearer <adminToken>` when `RELAY_ADMIN_TOKEN` is set).
+- **Host agent summary on `/api/status`**: Each host row in `/api/status`
+  carries its latest sanitized `agentStatus` counts so multi-host browsers can
+  poll background workstations without opening extra PTYs.
+

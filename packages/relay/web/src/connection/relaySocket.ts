@@ -16,7 +16,13 @@ import { encodeStringToBytes } from '@/shared/keys/keyEncoder';
 import { ClientE2eeTransport } from './e2ee';
 import { type BinarySendSink, InputQueue } from './inputQueue';
 import { P2pTransport } from './p2pTransport';
-import { RELAY_ONLY_CLIENT_TYPES, readSocketBinary, resolveWsUrl } from './wsUrl';
+import {
+  RELAY_ONLY_CLIENT_TYPES,
+  classifySocketClose,
+  readSocketBinary,
+  reconnectBackoffMs,
+  resolveWsUrl,
+} from './wsUrl';
 
 /** How long a ping may go unanswered before the socket is written off. */
 const PROBE_TIMEOUT_MS = 3000;
@@ -360,39 +366,18 @@ export abstract class RelaySocket extends AdapterEvents {
     this.p2p.stop();
     this.ws = null;
 
-    if (this.authFailureDetail) {
-      this.setState('error', this.authFailureDetail, this.authFailureCode ?? undefined);
-      return;
-    }
-    if (event.code === 1008 && this.temporaryFailureCode) {
-      this.setState(
-        'reconnecting',
-        event.reason || 'The relay is temporarily unavailable',
-        this.temporaryFailureCode,
-      );
-      this.scheduleReconnect();
-      return;
-    }
-    if (event.code === 1008) {
-      this.rejectedByRelay = true;
-      this.setState(
-        'error',
-        event.reason || 'The relay rejected the connection',
-        String(event.code),
-      );
-      return;
-    }
-
-    if (!this.isManuallyClosed && this.config.autoReconnect) {
-      this.setState(
-        'reconnecting',
-        `Connection closed (${event.code}). Retrying...`,
-        'connection_closed',
-      );
-      this.scheduleReconnect();
-    } else {
-      this.setState('disconnected', `Closed: ${event.reason || event.code}`, 'connection_closed');
-    }
+    const decision = classifySocketClose({
+      code: event.code,
+      reason: event.reason,
+      authFailureDetail: this.authFailureDetail,
+      authFailureCode: this.authFailureCode,
+      temporaryFailureCode: this.temporaryFailureCode,
+      isManuallyClosed: this.isManuallyClosed,
+      autoReconnect: this.config.autoReconnect,
+    });
+    if (decision.rejected) this.rejectedByRelay = true;
+    this.setState(decision.state, decision.detail, decision.code);
+    if (decision.shouldReconnect) this.scheduleReconnect();
   }
 
   private scheduleReconnect(): void {
@@ -407,13 +392,7 @@ export abstract class RelaySocket extends AdapterEvents {
     }
 
     this.reconnectAttempts++;
-    // Exponential backoff with jitter
-    const base = this.config.reconnectIntervalMs || 2000;
-    const maxBackoff = 30000;
-    const delay = Math.min(
-      maxBackoff,
-      Math.floor(base * 1.5 ** (this.reconnectAttempts - 1) + Math.random() * 500),
-    );
+    const delay = reconnectBackoffMs(this.config.reconnectIntervalMs, this.reconnectAttempts);
 
     this.reconnectTimer = setTimeout(() => {
       this.connect();

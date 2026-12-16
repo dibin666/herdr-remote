@@ -15,20 +15,21 @@ import { resolveSocketPath } from '../socket-discovery.js';
 import { resolveHostPalette } from '../terminal-palette.js';
 import { randomToken } from 'herdr-remote-relay/state';
 import { openAdminTabFor } from './admin-tab.js';
-import { HostE2eeManager, type HostE2eeOptions } from './e2ee.js';
+import { HostE2eeManager } from './e2ee.js';
 import { runPaneActionFor } from './pane-action.js';
-import { AgentWatch, type AgentWatchOptions } from './agent-watch.js';
-import { AgentWebhookDispatcher, type AgentWebhookDispatcherOptions } from './agent-webhook.js';
-import { FontServer, type FontServerOptions } from './font-server.js';
+import { AgentWatch } from './agent-watch.js';
+import { AgentWebhookDispatcher } from './agent-webhook.js';
+import { FontServer } from './font-server.js';
+import type { HostConnectorOptions } from './host-connector-types.js';
 import { HostFiles } from './host-files.js';
 import { hostHello } from './host-hello.js';
 import { P2pClientDispatcher } from './p2p-client-dispatch.js';
-import { P2pPeers, type P2pPeersOptions } from './p2p-peers.js';
+import { P2pPeers } from './p2p-peers.js';
 import { dispatchRelayMessage } from './relay-dispatch.js';
-import { ToolForward, type ToolForwardOptions } from './tool-forward.js';
+import { ToolForward } from './tool-forward.js';
 import { acquireHostLock, releaseHostLock } from './lock.js';
-import { Sessions, type SessionsOptions } from './sessions.js';
-import { UpdateReport, type UpdateReportOptions } from './update-report.js';
+import { Sessions } from './sessions.js';
+import { UpdateReport } from './update-report.js';
 import {
   closeSocket,
   disableNagle,
@@ -41,40 +42,7 @@ import {
   terminateSocket,
 } from './wire.js';
 
-export type HostConnectorOptions = Partial<
-  Omit<SessionsOptions, 'herdrArgs' | 'cwd' | 'herdrLogPath' | 'socketPath'>
-> &
-  FontServerOptions &
-  Omit<AgentWatchOptions, 'socketPath'> &
-  UpdateReportOptions & {
-    config?: Config;
-    relayUrl?: string;
-    hostId?: string;
-    hostToken?: string;
-    relayPassword?: string;
-    socketPath?: string;
-    herdrArgs?: string[];
-    cwd?: string;
-    herdrLogPath?: string;
-    terminalPalette?: unknown;
-    lockPath?: string;
-    tools?: Partial<ToolForwardOptions>;
-    /** Optional Relay E2EE manager options (timeouts, PSK lookup override for tests). */
-    e2ee?: HostE2eeOptions;
-    /** Direct WebRTC P2P options (enable/disable or test overrides). */
-    p2p?: P2pPeersOptions;
-    /** Notification dispatcher overrides for tests. */
-    notifications?: Partial<
-      Omit<AgentWebhookDispatcherOptions, 'config' | 'hostId' | 'getClientCount'>
-    >;
-    /** Where staged download zips are written; tests keep it inside temp dirs. */
-    downloadsDir?: string;
-    /**
-     * Called when the connector must end its process: replaced by another
-     * instance, or refused by the relay. The entry point exits with the code.
-     */
-    onFatal?: (exitCode: number) => void;
-  };
+export type { HostConnectorOptions } from './host-connector-types.js';
 
 export class HostConnector {
   readonly config: Config;

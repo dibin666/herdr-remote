@@ -49,14 +49,16 @@ herdr-remote
 ## 功能特性
 
 - **多端独立视图**：每个已配对窗口驱动独立的 Herdr 客户端，手机和电脑可同时查看与操作不同工作区。
-- **便捷安全配对**：支持 6 位配对码或扫描二维码一次性配对，设备令牌仅对单台工作站有效。
-- **专为移动端优化**：提供包含常用控制键（Esc、Tab、Ctrl、Alt、方向键、F 键等）的触控按键栏，支持长按复制与快捷粘贴。
-- **智能体状态感知**：实时统计待确认、已完成、运行中的智能体状态，支持标签页标题指示、震动、提示音与系统通知。
-- **智能体专属快捷键**：按键栏自动跟随当前窗格中的智能体（支持 Claude Code、Codex、Gemini CLI 等 24 种），支持调整顺序与重新绑定。
+- **便捷安全配对与自主设备管理**：支持 6 位配对码、扫描二维码与 PWA 应用内扫码配对，设备令牌仅对单台工作站有效；工作站端可直接通过 CLI（`herdr-remote devices`）或 TUI 查看并即时吊销已配对设备。
+- **公网中转可选端到端加密（E2EE）**：走中继会话时自动协商 ECDH P-256 + HKDF-SHA256 + 双向 AES-256-GCM 端到端加密（支持配对链接 `#e2ee=` fragment 预共享密钥绑定与 6 位安全指纹核验），公网 Relay 全程仅盲转密文。
+- **专为移动端打造的 PWA 体验**：支持安装为独立 PWA，提供触控按键栏（Esc、Tab、Ctrl、Alt、方向键、符号、F 键与自定义快捷短语）、优化中文输入法与语音听写的底部多行草稿输入栏、屏幕常亮开关（Wake Lock）、终端缓冲区查找（`Ctrl+Shift+F`）、无缝长按复制与快捷粘贴。
+- **智能体状态感知与离线提醒**：实时汇总单机及多工作站待确认、已完成、运行中的智能体状态，支持在 Agent Inbox 内直接快捷选数字项或自定义文字回复；支持标签页指示、提示音、PWA / VAPID Web Push 推送以及工作站侧离线通知 Webhook（Bark、ntfy、飞书、钉钉、Telegram、通用 JSON 或自定义命令）。
+- **智能体专属快捷键与自定义片段**：按键栏自动跟随当前窗格中的智能体（支持 Claude Code、Codex、Gemini CLI 等 24 种），支持调整顺序、重新绑定与自定义常用 Prompt 片段。
 - **还原工作站终端体验**：自动沿用工作站终端的配色、字体与字号，支持字体动态流式分发与预测回显；界面内置 Maple Mono NF CN，任何设备上中日文都严格占两格。
-- **Windows Shell 支持**：按键栏自动识别 CMD、PowerShell 和 Git Bash，支持在 Herdr 中快速新建提权终端标签页。
-- **移动端图片与文件直传**：手机上的照片、截图或任意文件（不超过 3 MB）可直接保存到工作站，并将文件路径自动填入当前智能体的输入框。
-- **增强型 WebRTC 直连与 WSS 秒开无缝切换**：远程会话先通过 WSS 立即连通（零首屏等待），同时在后台协商直连并经有序无损切换（cutover）升至 DTLS 加密的 WebRTC DataChannel（宿主机采用纯 TypeScript `werift`，零原生 P2P 编译依赖；浏览器端采用标准 `RTCPeerConnection`，完整兼容桌面端及 iOS/Android Safari、Chrome）。内置 ICE-UDP 与 RFC 6544 ICE-TCP 被动直连、PCP / NAT-PMP / UPnP IGD 自动端口映射、双端口 RFC 5780 STUN、对称 NAT 端口步长预测与 Fake-IP 过滤，无法直连时自动保持 WSS 中转并在 WebUI 实时展示链路详情与回落原因。
+- **跨平台 Shell、剪贴板与链接转发**：Windows 支持识别 CMD、PowerShell、Git Bash 与一键新建提权标签页；Linux、macOS 与 Windows 均支持终端内链接与双向剪贴板转发。
+- **完整文件与图片工作流**：支持粘贴、移动端选取或桌面直接拖拽文件/截图到终端自动上传并插入路径；工作区文件管理器支持实时过滤、面包屑跳转、文本与图片灯箱预览、复制/插入路径、新建目录、直接上传到当前目录以及异步流式打包下载。
+- **带帧压缩的 WebRTC 直连与 WSS 秒开无缝切换**：远程会话先通过 WSS 立即连通（零首屏等待），同时在后台协商直连并经有序无损切换（cutover）升至 DTLS 加密的 WebRTC DataChannel，支持 deflate-raw 帧压缩与零 Base64 二进制文件分片传输（宿主机纯 TypeScript `werift`，零原生 P2P 编译依赖；浏览器端标准 `RTCPeerConnection`，完整兼容桌面端及 iOS/Android Safari、Chrome）。内置 ICE-UDP 与 RFC 6544 ICE-TCP 被动直连、PCP / NAT-PMP / UPnP IGD 自动端口映射、双端口 RFC 5780 STUN、对称 NAT 端口步长预测、Birthday Paradox 打洞与 Fake-IP 过滤，无法直连时自动保持 WSS 中转并在 WebUI 实时展示链路与加密详情。
+- **诊断与可观测性**：提供 `herdr-remote doctor` 一键脱敏体检（Herdr socket、Relay RTT、NAT/IPv6/UPnP、Fake-IP/VPN 检测、字体与配色捕获），自建 Relay 支持按需开启 Prometheus `/metrics` 指标端点。
 - **灵活连接模式**：支持本机访问、局域网 / Tailscale、官方公共 Relay 或自建私有 Relay。
 - **多工作站管理**：单浏览器统一管理多台工作站实例，提供 Relay 运维管理面板。
 - **跨平台支持**：支持 Linux、macOS 与 Windows 10/11，提供中英双语 TUI 与后台守护服务。
