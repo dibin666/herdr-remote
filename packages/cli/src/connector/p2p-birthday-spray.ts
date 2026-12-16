@@ -224,6 +224,7 @@ export async function createLoopbackBridgeSocket(
   remoteIp: string,
   remotePort: number,
   isAlive: () => boolean,
+  onOutbound?: (packet: Buffer) => void,
 ): Promise<{ socket: dgram.Socket; port: number }> {
   const bridge = dgram.createSocket('udp4');
   bridge.on('error', () => {
@@ -232,6 +233,7 @@ export async function createLoopbackBridgeSocket(
   await bindUdpSocket(bridge, '127.0.0.1');
   bridge.on('message', (outMsg) => {
     if (!isAlive()) return;
+    onOutbound?.(outMsg);
     try {
       hostSock.send(outMsg, remotePort, remoteIp);
     } catch {

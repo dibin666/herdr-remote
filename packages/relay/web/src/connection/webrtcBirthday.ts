@@ -1,53 +1,36 @@
 // Browser-side Tailscale-inspired Birthday Paradox IPv4 dialer:
-// discovers the browser's direct public IPv4 via fast STUN, opens K lightweight
-// ICE-only RTCPeerConnections (sharing one ECDSA DTLS certificate, zero per-PC
-// STUN traffic) aimed at the host's single UDP socket, promotes the first
-// probe that collides with the host's NAT3 pinhole spray, and closes all losers.
+// discovers the browser's direct public IPv4 via fast STUN, prepares a pool of
+// lightweight ICE-only RTCPeerConnections (sharing one ECDSA DTLS certificate,
+// zero per-PC STUN traffic), dials them in small rotating waves (12 active PCs
+// at a time -> ~190 PPS) so NAT4/carrier flood limiters never blackhole the
+// handshake, promotes the first colliding probe, and closes all losers.
 
 import {
-  type BirthdayDtlsSetup,
   type BirthdayHostReadySignal,
   type BirthdayPeerCredentials,
   type IceServerConfig,
-  P2P_BIRTHDAY_MAX_OBSERVED_PORTS,
   P2P_BIRTHDAY_MAX_PEERS,
-  P2P_DC_LABEL,
   type P2pFallbackReason,
   type P2pSignalPayload,
   type P2pTransportDetails,
   buildBirthdayAnswerSdp,
-  getIpFamily,
-  isBlockedCandidateIp,
 } from '@protocol/p2p';
+import {
+  type BirthdayProbeEntry,
+  type ParsedOfferMeta,
+  closePcQuietly,
+  createBirthdayProbePool,
+  discoverBrowserDirectIpv4,
+} from './webrtcBirthdayProbe';
 import { BrowserDataChannelBridge } from './webrtcChannel';
 import type { BrowserRtcPeerConnectionCtor, WebRtcPeerCallbacks } from './webrtcDial';
 import { extractWebRtcStats } from './webrtcStats';
 
-const CHROME_PROBE_COUNT = 96;
+const CHROME_PROBE_COUNT = 72;
 const SAFARI_PROBE_COUNT = 32;
-const PROBE_CREATE_BATCH_SIZE = 16;
-const DIAL_BATCH_SIZE = 32;
-const STUN_DISCOVERY_MAX_MS = 900;
-const STUN_DISCOVERY_FIRST_SETTLE_MS = 320;
-const STUN_DISCOVERY_SETTLE_MS = 120;
+const DIAL_WAVE_SIZE = 12;
+const DIAL_WAVE_DURATION_MS = 2_100;
 const DISCONNECT_GRACE_MS = 3_000;
-
-const SRFLX_UDP_RE = /^candidate:\S+\s+1\s+udp\s+\d+\s+(\S+)\s+(\d+)\s+typ\s+srflx\b/i;
-
-interface BirthdayProbeEntry {
-  pc: RTCPeerConnection;
-  dc: RTCDataChannel;
-  ufrag: string;
-  pwd: string;
-}
-
-interface ParsedOfferMeta {
-  fingerprint: string;
-  setup: BirthdayDtlsSetup;
-  mid: string;
-  sctpPort: number;
-  maxMessageSize: number;
-}
 
 function defaultProbeCount(): number {
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
@@ -55,44 +38,12 @@ function defaultProbeCount(): number {
   return Math.min(P2P_BIRTHDAY_MAX_PEERS, isSafari ? SAFARI_PROBE_COUNT : CHROME_PROBE_COUNT);
 }
 
-function parseOfferMeta(sdp: string): ParsedOfferMeta | null {
-  const fp = /a=fingerprint:sha-256\s+([0-9A-Fa-f:]+)/i.exec(sdp)?.[1];
-  if (!fp) return null;
-  const rawSetup = /a=setup:(actpass|active|passive)\b/i.exec(sdp)?.[1]?.toLowerCase();
-  const setup: BirthdayDtlsSetup =
-    rawSetup === 'active' || rawSetup === 'passive' ? rawSetup : 'actpass';
-  const mid = /a=mid:(\S+)/.exec(sdp)?.[1] ?? '0';
-  const sctpPort = Number.parseInt(/a=sctp-port:(\d+)/.exec(sdp)?.[1] ?? '5000', 10);
-  const maxMessageSize = Number.parseInt(/a=max-message-size:(\d+)/.exec(sdp)?.[1] ?? '262144', 10);
-  return {
-    fingerprint: fp.toUpperCase(),
-    setup,
-    mid,
-    sctpPort: Number.isInteger(sctpPort) && sctpPort > 0 ? sctpPort : 5_000,
-    maxMessageSize:
-      Number.isInteger(maxMessageSize) && maxMessageSize >= 1_024 ? maxMessageSize : 262_144,
-  };
-}
-
-function closePcQuietly(pc: RTCPeerConnection, dc?: RTCDataChannel | null): void {
-  if (dc) {
-    dc.onopen = dc.onmessage = dc.onbufferedamountlow = dc.onclose = dc.onerror = null;
-    try {
-      dc.close();
-    } catch {
-      // DataChannel already closed.
-    }
-  }
-  pc.onicecandidate =
-    pc.onicegatheringstatechange =
-    pc.oniceconnectionstatechange =
-    pc.onconnectionstatechange =
-      null;
-  try {
-    pc.close();
-  } catch {
-    // PeerConnection already closed.
-  }
+function isWinningIceState(pc: RTCPeerConnection): boolean {
+  return (
+    pc.iceConnectionState === 'connected' ||
+    pc.iceConnectionState === 'completed' ||
+    pc.connectionState === 'connected'
+  );
 }
 
 export class BirthdayPeerSession {
@@ -106,6 +57,7 @@ export class BirthdayPeerSession {
   private pendingHostReady: BirthdayHostReadySignal | null = null;
   private dialing = false;
   private winner: BirthdayProbeEntry | null = null;
+  private waveTimer: ReturnType<typeof setTimeout> | null = null;
   private disconnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
@@ -133,8 +85,26 @@ export class BirthdayPeerSession {
     if (this.closed) return;
     try {
       const [ipv4Info, pool] = await Promise.all([
-        this.discoverDirectIpv4(),
-        this.createProbePool(),
+        discoverBrowserDirectIpv4({
+          ctor: this.ctor,
+          iceServers: this.iceServers,
+          isClosed: () => this.closed,
+          onProbeCreated: (pc) => {
+            this.probePc = pc;
+          },
+          onProbeClosed: (pc) => {
+            if (this.probePc === pc) this.probePc = null;
+          },
+          onRawCandidate: () => {
+            this.rawLocalCandidates += 1;
+          },
+        }),
+        createBirthdayProbePool({
+          ctor: this.ctor,
+          probeCount: this.probeCount,
+          isClosed: () => this.closed,
+          onEntryOpen: (entry) => this.promoteWinner(entry),
+        }),
       ]);
       if (this.closed) return;
       this.gatheringDone = true;
@@ -176,21 +146,12 @@ export class BirthdayPeerSession {
     }
   }
 
-  public isChannelOpen(): boolean {
-    return !this.closed && this.channel.isOpen();
-  }
-
-  public getBufferedAmount(): number {
-    return this.channel.getBufferedAmount();
-  }
-
-  public getRawLocalCandidateCount(): number {
-    return this.rawLocalCandidates;
-  }
-
-  public hasGatheringCompleted(): boolean {
-    return this.gatheringDone;
-  }
+  public isChannelOpen = (): boolean => !this.closed && this.channel.isOpen();
+  public getBufferedAmount = (): number => this.channel.getBufferedAmount();
+  public getRawLocalCandidateCount = (): number => this.rawLocalCandidates;
+  public hasGatheringCompleted = (): boolean => this.gatheringDone;
+  public sendFrame = (encodedFrame: Uint8Array): boolean =>
+    !this.closed && this.channel.sendFrame(encodedFrame);
 
   public async getStats(): Promise<Partial<P2pTransportDetails>> {
     if (this.closed || !this.winner) return {};
@@ -220,10 +181,6 @@ export class BirthdayPeerSession {
     }
   }
 
-  public sendFrame(encodedFrame: Uint8Array): boolean {
-    return !this.closed && this.channel.sendFrame(encodedFrame);
-  }
-
   public close(): void {
     if (this.closed) return;
     this.closed = true;
@@ -242,161 +199,6 @@ export class BirthdayPeerSession {
     }
   }
 
-  private async discoverDirectIpv4(): Promise<{
-    clientIp: string;
-    observedPorts: number[];
-  } | null> {
-    let pc: RTCPeerConnection;
-    try {
-      pc = new this.ctor({ iceServers: this.iceServers });
-    } catch {
-      return null;
-    }
-    this.probePc = pc;
-
-    return new Promise((resolve) => {
-      let finished = false;
-      let firstIp: string | null = null;
-      const ports: number[] = [];
-      let settleTimer: ReturnType<typeof setTimeout> | null = null;
-
-      const finish = () => {
-        if (finished) return;
-        finished = true;
-        clearTimeout(hardTimer);
-        if (settleTimer) clearTimeout(settleTimer);
-        closePcQuietly(pc);
-        if (this.probePc === pc) this.probePc = null;
-        resolve(firstIp ? { clientIp: firstIp, observedPorts: ports } : null);
-      };
-
-      const hardTimer = setTimeout(finish, STUN_DISCOVERY_MAX_MS);
-
-      pc.onicecandidate = (ev) => {
-        if (finished || this.closed) return;
-        const line = ev.candidate?.candidate;
-        if (!line) {
-          finish();
-          return;
-        }
-        this.rawLocalCandidates += 1;
-        const m = SRFLX_UDP_RE.exec(line.trim());
-        if (!m) return;
-        const ip = m[1];
-        const port = Number.parseInt(m[2], 10);
-        if (
-          getIpFamily(ip) !== 'ipv4' ||
-          isBlockedCandidateIp(ip, { allowMdns: false }) ||
-          !Number.isInteger(port) ||
-          port < 1 ||
-          port > 65_535
-        ) {
-          return;
-        }
-        if (!firstIp) firstIp = ip;
-        if (ip !== firstIp) return;
-        if (!ports.includes(port) && ports.length < P2P_BIRTHDAY_MAX_OBSERVED_PORTS) {
-          ports.push(port);
-        }
-        if (ports.length >= 2) {
-          if (settleTimer) clearTimeout(settleTimer);
-          settleTimer = setTimeout(finish, STUN_DISCOVERY_SETTLE_MS);
-        } else if (!settleTimer) {
-          settleTimer = setTimeout(finish, STUN_DISCOVERY_FIRST_SETTLE_MS);
-        }
-      };
-
-      pc.onicegatheringstatechange = () => {
-        if (pc.iceGatheringState === 'complete') finish();
-      };
-
-      try {
-        pc.createDataChannel('herdr-probe', { ordered: true });
-        void pc
-          .createOffer()
-          .then((offer) => (finished || this.closed ? undefined : pc.setLocalDescription(offer)))
-          .catch(finish);
-      } catch {
-        finish();
-      }
-    });
-  }
-
-  private async createProbePool(): Promise<{
-    probes: BirthdayProbeEntry[];
-    meta: ParsedOfferMeta;
-  } | null> {
-    let cert: RTCCertificate | undefined;
-    try {
-      const gen = (
-        this.ctor as unknown as {
-          generateCertificate?: (algo: EcKeyGenParams) => Promise<RTCCertificate>;
-        }
-      ).generateCertificate;
-      if (typeof gen === 'function') {
-        cert = await gen.call(this.ctor, { name: 'ECDSA', namedCurve: 'P-256' });
-      }
-    } catch {
-      // Fallback to default browser-generated certificate when generateCertificate is unavailable.
-    }
-    if (this.closed) return null;
-
-    const targetCount = Math.max(1, Math.min(this.probeCount, P2P_BIRTHDAY_MAX_PEERS));
-    const probes: BirthdayProbeEntry[] = [];
-    let meta: ParsedOfferMeta | null = null;
-    const config: RTCConfiguration = cert
-      ? { iceServers: [], certificates: [cert] }
-      : { iceServers: [] };
-
-    const initOne = async (pc: RTCPeerConnection, dc: RTCDataChannel) => {
-      try {
-        const offer = await pc.createOffer();
-        if (this.closed) return closePcQuietly(pc, dc);
-        await pc.setLocalDescription(offer);
-        if (this.closed) return closePcQuietly(pc, dc);
-        const sdp = pc.localDescription?.sdp || offer.sdp || '';
-        const ufrag = /a=ice-ufrag:(\S+)/.exec(sdp)?.[1];
-        const pwd = /a=ice-pwd:(\S+)/.exec(sdp)?.[1];
-        const parsed = parseOfferMeta(sdp);
-        if (!ufrag || !pwd || !parsed) return closePcQuietly(pc, dc);
-        if (!meta) meta = parsed;
-        if (parsed.fingerprint !== meta.fingerprint) return closePcQuietly(pc, dc);
-        const entry: BirthdayProbeEntry = { pc, dc, ufrag, pwd };
-        dc.onopen = () => {
-          if (!this.closed) this.promoteWinner(entry);
-        };
-        probes.push(entry);
-      } catch {
-        closePcQuietly(pc, dc);
-      }
-    };
-
-    for (let base = 0; base < targetCount && !this.closed; base += PROBE_CREATE_BATCH_SIZE) {
-      const batchEnd = Math.min(base + PROBE_CREATE_BATCH_SIZE, targetCount);
-      let quotaHit = false;
-      const tasks: Array<Promise<void>> = [];
-      for (let i = base; i < batchEnd; i += 1) {
-        try {
-          const pc = new this.ctor(config);
-          const dc = pc.createDataChannel(P2P_DC_LABEL, { ordered: true });
-          dc.binaryType = 'arraybuffer';
-          tasks.push(initOne(pc, dc));
-        } catch {
-          quotaHit = true;
-          break;
-        }
-      }
-      await Promise.all(tasks);
-      if (quotaHit) break;
-    }
-
-    if (this.closed || !meta || probes.length === 0) {
-      for (const entry of probes) closePcQuietly(entry.pc, entry.dc);
-      return null;
-    }
-    return { probes, meta };
-  }
-
   private dialAllProbes(hostReady: BirthdayHostReadySignal): void {
     if (this.closed || this.dialing || this.winner || !this.offerMeta) return;
     this.dialing = true;
@@ -412,30 +214,60 @@ export class BirthdayPeerSession {
       maxMessageSize: this.offerMeta.maxMessageSize,
     });
 
-    // Dial in Promise-chained batches without setTimeout so background-tab timer
-    // throttling never stretches 96 probes past the ICE negotiation window.
     const snapshot = [...this.probes];
     let failedCount = 0;
-    void (async () => {
-      for (let i = 0; i < snapshot.length && !this.closed && !this.winner; i += DIAL_BATCH_SIZE) {
-        const batch = snapshot.slice(i, i + DIAL_BATCH_SIZE);
-        await Promise.all(
-          batch.map((entry) =>
-            entry.pc.setRemoteDescription({ type: 'answer', sdp: answerSdp }).catch(() => {
-              failedCount += 1;
-            }),
-          ),
-        );
+    let activeWave: BirthdayProbeEntry[] = [];
+    let cursor = 0;
+
+    const launchWave = () => {
+      this.waveTimer = null;
+      if (this.closed || this.winner) return;
+
+      for (const prev of activeWave) {
+        if (isWinningIceState(prev.pc)) {
+          this.promoteWinner(prev);
+          return;
+        }
+        closePcQuietly(prev.pc, prev.dc);
       }
-      if (!this.closed && !this.winner && snapshot.length > 0 && failedCount >= snapshot.length) {
-        this.fail('ice_failed');
+      activeWave = [];
+
+      if (cursor >= snapshot.length) {
+        if (snapshot.length > 0 && failedCount >= snapshot.length) this.fail('ice_failed');
+        return;
       }
-    })();
+
+      const batch = snapshot.slice(cursor, cursor + DIAL_WAVE_SIZE);
+      cursor += batch.length;
+      activeWave = batch;
+
+      for (const entry of batch) {
+        entry.pc.oniceconnectionstatechange = () => {
+          if (!this.closed && !this.winner && isWinningIceState(entry.pc)) {
+            this.promoteWinner(entry);
+          }
+        };
+        void entry.pc.setRemoteDescription({ type: 'answer', sdp: answerSdp }).catch(() => {
+          failedCount += 1;
+          if (!this.closed && !this.winner && failedCount >= snapshot.length) {
+            this.fail('ice_failed');
+          }
+        });
+      }
+
+      if (cursor < snapshot.length) {
+        this.waveTimer = setTimeout(launchWave, DIAL_WAVE_DURATION_MS);
+      }
+    };
+
+    launchWave();
   }
 
   private promoteWinner(entry: BirthdayProbeEntry): void {
     if (this.closed || this.winner) return;
     this.winner = entry;
+    if (this.waveTimer) clearTimeout(this.waveTimer);
+    this.waveTimer = null;
     this.callbacks.onProgress?.();
     for (const other of this.probes) {
       if (other !== entry) closePcQuietly(other.pc, other.dc);
@@ -477,6 +309,8 @@ export class BirthdayPeerSession {
   }
 
   private clearTimers(): void {
+    if (this.waveTimer) clearTimeout(this.waveTimer);
+    this.waveTimer = null;
     this.clearDisconnectGrace();
   }
 

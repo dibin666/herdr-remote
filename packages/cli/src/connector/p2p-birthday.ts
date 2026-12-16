@@ -84,6 +84,8 @@ export class BirthdayHostSession {
   private stopSprayFn: (() => void) | null = null;
   private rxPacketCount = 0;
   private rxSamples: string[] = [];
+  private bridgeTxTypes: string[] = [];
+  private bridgeRxTypes: string[] = [];
   private iceTimeoutTimer: NodeJS.Timeout | null = null;
   private disconnectGraceTimer: NodeJS.Timeout | null = null;
 
@@ -146,11 +148,13 @@ export class BirthdayHostSession {
 
   close(): void {
     if (this.closed) return;
+    if (this.winner && !this.channel.hasOpened()) {
+      this.callbacks.log?.(this.formatWinnerDiag('Birthday bridge closed before open'));
+    }
     this.closed = true;
     this.clearTimers();
     this.channel.close();
     this.bufferedBeforeBridge = [];
-
     const hostSock = this.sHost;
     this.sHost = null;
     if (hostSock) closeSocketQuietly(hostSock);
@@ -170,16 +174,12 @@ export class BirthdayHostSession {
   private async prepareHostSocket(): Promise<void> {
     try {
       const dtls = this.werift.RTCDtlsTransport;
-      if (!dtls?.generateCertificate) {
-        this.fail('ice_failed');
-        return;
-      }
-      const cert = await dtls.generateCertificate();
+      const cert = await dtls?.generateCertificate?.();
       if (this.closed) return;
       const fpEntry = cert
-        .getFingerprints()
+        ?.getFingerprints()
         .find((entry) => entry.algorithm.toLowerCase() === 'sha-256');
-      if (!fpEntry?.value) {
+      if (!cert || !fpEntry?.value) {
         this.fail('ice_failed');
         return;
       }
@@ -271,6 +271,8 @@ export class BirthdayHostSession {
     if (this.closed) return;
     if (this.winner) {
       if (rinfo.address !== this.winner.ip || rinfo.port !== this.winner.port) return;
+      if (this.bridgeRxTypes.length < 12)
+        this.bridgeRxTypes.push(`0x${(msg[0] ?? 0).toString(16)}(${msg.length})`);
       if (this.bridgeSock && this.weriftPort > 0) {
         try {
           this.bridgeSock.send(msg, this.weriftPort, '127.0.0.1');
@@ -330,6 +332,11 @@ export class BirthdayHostSession {
         winner.ip,
         winner.port,
         () => !this.closed && this.sHost === hostSock,
+        (pkt) => {
+          if (this.bridgeTxTypes.length < 12) {
+            this.bridgeTxTypes.push(`0x${(pkt[0] ?? 0).toString(16)}(${pkt.length})`);
+          }
+        },
       );
       if (this.closed) {
         closeSocketQuietly(bridge);
@@ -413,11 +420,8 @@ export class BirthdayHostSession {
   }
 
   private attachWinnerHandlers(pc: WeriftPc): void {
-    const onState = () => {
-      if (!this.closed && this.hostPc === pc) this.handlePeerStateChange(pc);
-    };
-    pc.oniceconnectionstatechange = onState;
-    pc.onconnectionstatechange = onState;
+    const onState = () => !this.closed && this.hostPc === pc && this.handlePeerStateChange(pc);
+    pc.oniceconnectionstatechange = pc.onconnectionstatechange = onState;
     pc.ondatachannel = (event) => {
       if (this.closed || this.hostPc !== pc) return;
       if (event.channel.label !== P2P_DC_LABEL) {
@@ -478,11 +482,15 @@ export class BirthdayHostSession {
     this.iceTimeoutTimer = this.disconnectGraceTimer = null;
   }
 
+  private formatWinnerDiag(prefix: string): string {
+    return `${prefix} (${this.winner?.ip}:${this.winner?.port}): ice=${this.hostPc?.iceConnectionState ?? 'none'} conn=${this.hostPc?.connectionState ?? 'none'} tx=[${this.bridgeTxTypes.join(',')}] rx=[${this.bridgeRxTypes.join(',')}]`;
+  }
+
   private fail(reason: P2pFallbackReason): void {
     if (this.closed) return;
     this.callbacks.log?.(
       this.winner
-        ? `Birthday punch failed (${reason}) after winner ${this.winner.ip}:${this.winner.port}: ice=${this.hostPc?.iceConnectionState ?? 'none'} conn=${this.hostPc?.connectionState ?? 'none'}`
+        ? this.formatWinnerDiag(`Birthday punch failed (${reason})`)
         : `Birthday punch failed (${reason}) without collision: rxPackets=${this.rxPacketCount}, samples=[${this.rxSamples.join('; ')}]`,
     );
     this.close();
