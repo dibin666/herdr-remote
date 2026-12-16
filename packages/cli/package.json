@@ -1,6 +1,6 @@
 {
   "name": "herdr-remote",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Browser access to Herdr workspaces: plugin, host connector, and configuration TUI",
   "license": "MIT",
   "type": "module",
