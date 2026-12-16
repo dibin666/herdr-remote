@@ -7,12 +7,16 @@ import { GLYPH } from '@/shared/ui';
  * Fields most people never need, folded behind a `▸` the way a TUI folds a
  * section. Closed each time its dialog opens: the dialog unmounts it.
  */
-export const AdvancedFields: React.FC<{ hint: string; children: React.ReactNode }> = ({
-  hint,
-  children,
-}) => {
+export const AdvancedFields: React.FC<{
+  hint: string;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  children: React.ReactNode;
+}> = ({ hint, open: controlledOpen, onOpenChange, children }) => {
   const { t } = useSettings();
-  const [open, setOpen] = useState(false);
+  const [localOpen, setLocalOpen] = useState(false);
+  const open = controlledOpen ?? localOpen;
+  const setOpen = onOpenChange ?? setLocalOpen;
 
   return (
     <div className="border border-tui-border-dim">

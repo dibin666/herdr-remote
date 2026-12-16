@@ -15,6 +15,8 @@ import { ToastContainer } from './ToastContainer';
 import { SessionStatusLine } from '@/features/status/SessionStatusLine';
 import { AdminDashboard } from '@/features/admin/AdminDashboard';
 import { MobileTerminalShell } from '@/features/mobile/MobileTerminalShell';
+import { DraftInputBar } from '@/features/mobile/DraftInputBar';
+import { useWakeLock } from '@/features/mobile/useWakeLock';
 import { HerdrStartPrompt } from '@/features/status/HerdrStartPrompt';
 import { HostFontPrompt } from '@/features/hostFont/HostFontPrompt';
 import { observeViewportMetrics } from './viewportMetrics';
@@ -26,12 +28,17 @@ function AppContent() {
   const [isAddHostOpen, setIsAddHostOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | undefined>(undefined);
+  const [isDraftOpen, setIsDraftOpen] = useState(false);
+  const [draftText, setDraftText] = useState('');
+  const [draftEnterToSend, setDraftEnterToSend] = useState(true);
+  const [draftAppendEnter, setDraftAppendEnter] = useState(false);
   const openSettings = (tab?: SettingsTab) => {
     setSettingsTab(tab);
     setIsSettingsOpen(true);
   };
 
   const { updateSettings, addProfileAndConnect, settings } = useSettings();
+  const wakeLock = useWakeLock(settings.keepScreenAwake);
 
   const { connectionState, stateDetail, stateCode, lastPairedAt } = useConnection();
   useAgentAlerts();
@@ -206,7 +213,25 @@ function AppContent() {
             aria-hidden={!isTerminalActive}
           >
             <TerminalView isActive={isTerminalActive} />
-            <KeyToolbar compact={isMobileShell} onCustomize={() => openSettings('keyBar')} />
+            {isDraftOpen && (
+              <DraftInputBar
+                value={draftText}
+                onChange={setDraftText}
+                onClose={() => setIsDraftOpen(false)}
+                compact={isMobileShell}
+                enterToSend={draftEnterToSend}
+                onEnterToSendChange={setDraftEnterToSend}
+                appendEnter={draftAppendEnter}
+                onAppendEnterChange={setDraftAppendEnter}
+              />
+            )}
+            <KeyToolbar
+              compact={isMobileShell}
+              onCustomize={() => openSettings('keyBar')}
+              draftOpen={isDraftOpen}
+              hasDraft={draftText.trim().length > 0}
+              onToggleDraft={() => setIsDraftOpen((open) => !open)}
+            />
             <HerdrStartPrompt />
             <HostFontPrompt />
           </div>
@@ -238,7 +263,14 @@ function AppContent() {
 
         {/* Phone chrome: a reserved top bar plus an overlaid control sheet */}
         {isMobileShell && isTerminalActive && (
-          <MobileTerminalShell onOpenSettings={() => openSettings()} onAddProfile={openAddHost} />
+          <MobileTerminalShell
+            onOpenSettings={() => openSettings()}
+            onAddProfile={openAddHost}
+            draftOpen={isDraftOpen}
+            onToggleDraft={() => setIsDraftOpen((open) => !open)}
+            wakeLockSupported={wakeLock.supported}
+            wakeLockActive={wakeLock.active}
+          />
         )}
       </div>
 

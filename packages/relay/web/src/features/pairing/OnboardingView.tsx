@@ -6,6 +6,10 @@ import { useCopyFeedback } from '@/context/useCopyFeedback';
 import { Button, FieldLabel, GLYPH, Input, Notice, Panel, Rule, Spinner } from '@/shared/ui';
 import { WS_CLIENT_PATH } from '@protocol/messages';
 import { PAIR_COMMAND, TUI_COMMAND } from './pairCommand';
+import type { ParsedPairingQr } from './qrPairing';
+import { isCameraAvailable, QrScannerModal } from './QrScannerModal';
+
+const PAIR_CODE_LENGTH = 6;
 
 interface OnboardingViewProps {
   onPairedSuccess?: () => void;
@@ -28,6 +32,9 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({ onPairedSuccess 
   const [pairCodeInput, setPairCodeInput] = useState('');
   const { copied: copiedCommand, copy } = useCopyFeedback();
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [pendingRelayWsUrl, setPendingRelayWsUrl] = useState<string | null>(null);
+  const cameraAvailable = isCameraAvailable();
 
   // Advanced settings fields
   const [wsUrl, setWsUrl] = useState(settings.wsUrl || WS_CLIENT_PATH);
@@ -35,6 +42,26 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({ onPairedSuccess 
   const [clientId, setClientId] = useState(settings.clientId || '');
 
   const handleCopyCommand = (cmd: string) => copy(cmd, t('toasts.commandCopied'));
+
+  const handleQrScan = (result: ParsedPairingQr) => {
+    setPairCodeInput(result.pairCode.slice(0, PAIR_CODE_LENGTH));
+    if (result.suggestedWsUrl) {
+      setPendingRelayWsUrl(result.suggestedWsUrl);
+    } else {
+      setPendingRelayWsUrl(null);
+      addToast('success', t('pairing.qrFilledToast'));
+    }
+  };
+
+  const confirmScannedRelay = () => {
+    if (!pendingRelayWsUrl) return;
+    const confirmed = pendingRelayWsUrl;
+    setWsUrl(confirmed);
+    setToken('');
+    setShowAdvanced(true);
+    setPendingRelayWsUrl(null);
+    addToast('info', t('pairing.qrRelayConfirmed', { wsUrl: confirmed }));
+  };
 
   const submitPair = (codeOverride?: string) => {
     const code = (codeOverride ?? pairCodeInput).trim().toUpperCase();
@@ -77,7 +104,6 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({ onPairedSuccess 
 
   /* The code is exactly six characters: typed into six cells, and the last
      cell submitting the form is what a printed code asks for next anyway. */
-  const PAIR_CODE_LENGTH = 6;
   const handleCodeChange = (raw: string) => {
     const cleaned = raw
       .toUpperCase()
@@ -223,7 +249,49 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({ onPairedSuccess 
                   </div>
                 </div>
               </div>
-              <p className="text-tui-sm leading-snug text-tui-faint">{t('onboarding.step2Note')}</p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-tui-sm leading-snug text-tui-faint">
+                  {t('onboarding.step2Note')}
+                </p>
+                {cameraAvailable && (
+                  <Button
+                    data-testid="onboarding-scan-qr-btn"
+                    onClick={() => setScannerOpen(true)}
+                    className="shrink-0"
+                  >
+                    {t('pairing.scanQr')}
+                  </Button>
+                )}
+              </div>
+
+              {pendingRelayWsUrl && (
+                <Notice
+                  tone="warn"
+                  action={
+                    <div className="flex items-center gap-1">
+                      <Button
+                        data-testid="onboarding-confirm-qr-relay-btn"
+                        variant="warn"
+                        onClick={confirmScannedRelay}
+                      >
+                        {t('pairing.qrUseRelay')}
+                      </Button>
+                      <Button
+                        data-testid="onboarding-dismiss-qr-relay-btn"
+                        variant="ghost"
+                        onClick={() => setPendingRelayWsUrl(null)}
+                      >
+                        {t('pairing.qrKeepCurrentRelay')}
+                      </Button>
+                    </div>
+                  }
+                >
+                  <span className="block font-bold">{t('pairing.qrCrossRelayTitle')}</span>
+                  <span className="block break-all text-tui-muted">
+                    {t('pairing.qrCrossRelayDesc', { wsUrl: pendingRelayWsUrl })}
+                  </span>
+                </Notice>
+              )}
             </div>
           </Panel>
 
@@ -293,6 +361,12 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({ onPairedSuccess 
           </div>
         </form>
       </div>
+
+      <QrScannerModal
+        isOpen={scannerOpen}
+        onClose={() => setScannerOpen(false)}
+        onScan={handleQrScan}
+      />
     </div>
   );
 };

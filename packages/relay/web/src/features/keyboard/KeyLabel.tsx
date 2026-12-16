@@ -28,6 +28,7 @@ const KEY_ICONS = {
   folder: { glyph: '\u{F024B}', box: [0, 750, -15, 735] }, // nf-md-folder
   customize: { glyph: '\u{F066A}', box: [0, 750, -15, 735] }, // nf-md-tune_vertical
   admin: { glyph: '\u{F088F}', box: [0, 750, -99, 819] }, // nf-md-shield_account
+  compose: { glyph: '\u{F03EB}', box: [0, 750, -15, 735] }, // nf-md-pencil
 } as const;
 
 export type KeyIconName = keyof typeof KEY_ICONS;

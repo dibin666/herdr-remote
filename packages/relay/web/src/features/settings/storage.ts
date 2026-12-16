@@ -39,6 +39,8 @@ export interface StoredSettings {
   /** The instance this window shows. Each window has its own. */
   activeProfileId: string;
   language: Language;
+  /** Keep the device screen awake via the Screen Wake Lock API while visible. */
+  keepScreenAwake: boolean;
 
   // The active instance's own settings: see `instanceSettings.ts`.
   fontSize: number;
@@ -142,6 +144,7 @@ export function getDefaultSettings(): StoredSettings {
     agentAlertVibrate: false,
     agentAlertNotify: false,
     language: detectDefaultLanguage(),
+    keepScreenAwake: false,
     virtualKeys: getDefaultVirtualKeys(),
     agentKeymaps: {},
     observerMode: false,
@@ -157,6 +160,7 @@ const GLOBAL_KEYS: Array<keyof StoredSettings> = [
   'clientId',
   'autoReconnect',
   'language',
+  'keepScreenAwake',
 ];
 
 const CONNECTION_KEYS: Array<keyof StoredSettings> = [
@@ -337,6 +341,7 @@ export function loadSettings(): StoredSettings {
     agentAlertVibrate: booleanSetting('agentAlertVibrate'),
     agentAlertNotify: booleanSetting('agentAlertNotify'),
     language,
+    keepScreenAwake: localData.keepScreenAwake === true,
     observerMode: sessionData.observerMode === true,
     adminToken,
     adminTokens,

@@ -10,6 +10,10 @@ import { useSheetDragClose } from './sheetDrag';
 export interface MobileTerminalShellProps {
   onOpenSettings: () => void;
   onAddProfile?: () => void;
+  draftOpen?: boolean;
+  onToggleDraft?: () => void;
+  wakeLockSupported?: boolean;
+  wakeLockActive?: boolean;
 }
 
 /**
@@ -20,6 +24,10 @@ export interface MobileTerminalShellProps {
 export const MobileTerminalShell: React.FC<MobileTerminalShellProps> = ({
   onOpenSettings,
   onAddProfile = () => {},
+  draftOpen = false,
+  onToggleDraft,
+  wakeLockSupported,
+  wakeLockActive = false,
 }) => {
   const { t } = useSettings();
   const { sendKey } = useTerminalIO();
@@ -116,6 +124,10 @@ export const MobileTerminalShell: React.FC<MobileTerminalShellProps> = ({
                 close();
                 setFilesOpen(true);
               }}
+              draftOpen={draftOpen}
+              onToggleDraft={onToggleDraft}
+              wakeLockSupported={wakeLockSupported}
+              wakeLockActive={wakeLockActive}
             />
           </div>
         </>

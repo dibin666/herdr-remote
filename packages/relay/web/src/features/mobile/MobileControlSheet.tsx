@@ -9,6 +9,7 @@ import { cn } from '@/shared/lib/cn';
 import { translate } from '@/shared/i18n';
 import { Button, GLYPH, Notice, Panel, StatusDot } from '@/shared/ui';
 import { useCopyFeedback } from '@/context/useCopyFeedback';
+import { isWakeLockSupported } from './useWakeLock';
 
 export interface MobileControlSheetProps {
   onClose: () => void;
@@ -16,6 +17,10 @@ export interface MobileControlSheetProps {
   /** Open the paste box / the file list. Both outlive the sheet, so the shell owns them. */
   onOpenPaste: () => void;
   onOpenFiles: () => void;
+  draftOpen?: boolean;
+  onToggleDraft?: () => void;
+  wakeLockSupported?: boolean;
+  wakeLockActive?: boolean;
 }
 
 /**
@@ -40,8 +45,13 @@ export const MobileControlSheet: React.FC<MobileControlSheetProps> = ({
   onOpenSettings,
   onOpenPaste,
   onOpenFiles,
+  draftOpen = false,
+  onToggleDraft,
+  wakeLockSupported,
+  wakeLockActive = false,
 }) => {
   const { settings, updateSettings, language, setLanguage, t } = useSettings();
+  const wakeLockAvailable = wakeLockSupported ?? isWakeLockSupported();
   const {
     connectionState,
     stateDetail,
@@ -200,6 +210,63 @@ export const MobileControlSheet: React.FC<MobileControlSheetProps> = ({
             {settings.toolbarVisible ? t('settings.toggleOn') : t('settings.toggleOff')}
           </span>
         </button>
+
+        {onToggleDraft && (
+          <button
+            type="button"
+            data-testid="mobile-draft-toggle"
+            onClick={() => {
+              const opening = !draftOpen;
+              onToggleDraft();
+              if (opening) onClose();
+            }}
+            className={cn(actionRowClass, idleRowClass)}
+            aria-label={t('mobile.draftToggleAria')}
+            aria-pressed={draftOpen}
+          >
+            <span className="truncate">{t('mobile.draftInput')}</span>
+            <span
+              aria-hidden="true"
+              className={cn(
+                'ml-auto shrink-0 text-tui-sm',
+                draftOpen ? 'text-tui-ok' : 'text-tui-faint',
+              )}
+            >
+              {draftOpen ? t('settings.toggleOn') : t('settings.toggleOff')}
+            </span>
+          </button>
+        )}
+
+        {wakeLockAvailable && (
+          <button
+            type="button"
+            data-testid="mobile-wake-lock-toggle"
+            onClick={() => updateSettings({ keepScreenAwake: !settings.keepScreenAwake })}
+            className={cn(actionRowClass, idleRowClass)}
+            aria-label={t('mobile.wakeLockAria')}
+            aria-pressed={settings.keepScreenAwake}
+          >
+            <StatusDot level={wakeLockActive ? 'ok' : settings.keepScreenAwake ? 'warn' : 'idle'} />
+            <span className="truncate">{t('settings.keepScreenAwake')}</span>
+            <span
+              data-testid="mobile-wake-lock-status"
+              className={cn(
+                'ml-auto shrink-0 text-tui-sm',
+                wakeLockActive
+                  ? 'text-tui-ok'
+                  : settings.keepScreenAwake
+                    ? 'text-tui-warn'
+                    : 'text-tui-faint',
+              )}
+            >
+              {wakeLockActive
+                ? t('mobile.wakeLockActive')
+                : settings.keepScreenAwake
+                  ? t('settings.toggleOn')
+                  : t('settings.toggleOff')}
+            </span>
+          </button>
+        )}
 
         <button
           type="button"

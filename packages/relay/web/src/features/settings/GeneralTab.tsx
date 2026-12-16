@@ -6,6 +6,7 @@ import { cn } from '@/shared/lib/cn';
 import { clampFontSize } from '@/features/terminal/terminalLayout';
 import { FONT_PRESETS } from '@/features/terminal/theme';
 import { TERMINAL_SOURCE_NAMES } from '@/features/hostFont/HostFontPrompt';
+import { isWakeLockSupported } from '@/features/mobile/useWakeLock';
 import {
   Button,
   CONTROL_H,
@@ -71,6 +72,7 @@ export const GeneralTab: React.FC<{ onOpenAdmin?: () => void }> = ({ onOpenAdmin
   // Plain HTTP on a LAN is not a secure context, and there the API is absent.
   const notificationsAvailable =
     typeof window !== 'undefined' && window.isSecureContext && 'Notification' in window;
+  const wakeLockAvailable = isWakeLockSupported();
 
   const FONT_MIN = 10;
   const FONT_MAX = 24;
@@ -101,6 +103,20 @@ export const GeneralTab: React.FC<{ onOpenAdmin?: () => void }> = ({ onOpenAdmin
             />
           }
         />
+        {wakeLockAvailable && (
+          <SettingRow
+            label={t('settings.keepScreenAwake')}
+            hint={t('settings.keepScreenAwakeDesc')}
+            control={
+              <Toggle
+                label={t('settings.keepScreenAwake')}
+                {...toggles}
+                checked={settings.keepScreenAwake}
+                onChange={(checked) => updateSettings({ keepScreenAwake: checked })}
+              />
+            }
+          />
+        )}
       </SettingSection>
 
       <SettingSection title={t('settings.sectionFont')}>

@@ -26,10 +26,22 @@ interface KeyToolbarProps {
   compact?: boolean;
   /** Opens settings on the agent keys tab, where the user picks what the bar shows. */
   onCustomize?: () => void;
+  /** Whether the native multiline draft bar above this toolbar is expanded. */
+  draftOpen?: boolean;
+  /** Whether an unsent draft is waiting while the bar is collapsed. */
+  hasDraft?: boolean;
+  /** Toggles the native draft input bar above this toolbar. */
+  onToggleDraft?: () => void;
 }
 
 /** The touch key bar; see `keyToolbar/caps.ts` for how its keys are drawn. */
-export const KeyToolbar: React.FC<KeyToolbarProps> = ({ compact = false, onCustomize }) => {
+export const KeyToolbar: React.FC<KeyToolbarProps> = ({
+  compact = false,
+  onCustomize,
+  draftOpen = false,
+  hasDraft = false,
+  onToggleDraft,
+}) => {
   const { settings, updateSettings, t } = useSettings();
   const { modifierLatch, toggleModifierLatch } = useTerminalIO();
   const { vibrate, pressKey: handleKeyPress, sendCombo } = useKeySender();
@@ -353,6 +365,29 @@ export const KeyToolbar: React.FC<KeyToolbarProps> = ({ compact = false, onCusto
             </span>
           )}
         </div>
+        {onToggleDraft && (
+          <button
+            type="button"
+            data-testid="draft-toggle-btn"
+            onClick={() => {
+              vibrate();
+              onToggleDraft();
+            }}
+            className={cn(
+              CAP_BASE,
+              keyClass,
+              draftOpen
+                ? CAP_ACTIVE
+                : cn(CAP_IDLE, hasDraft && 'border-tui-accent text-tui-accent'),
+            )}
+            title={t('mobile.draftToggleTitle')}
+            aria-label={t('mobile.draftToggleAria')}
+            aria-pressed={draftOpen}
+          >
+            <KeyIcon name="compose" />
+            {!compact && <span>{t('mobile.draftInput')}</span>}
+          </button>
+        )}
         <PasteButton capClass={keyClass} vibrate={vibrate} iconOnly={compact} />
         <UploadButton
           kind="image"
