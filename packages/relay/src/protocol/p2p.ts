@@ -4,6 +4,7 @@
 
 import { P2P_DC_CHUNK_BYTES, P2P_FRAME_HEADER_BYTES, P2P_MAX_MESSAGE_BYTES } from './p2p-types.js';
 
+export * from './p2p-birthday.js';
 export * from './p2p-ip.js';
 export * from './p2p-signal.js';
 export * from './p2p-types.js';

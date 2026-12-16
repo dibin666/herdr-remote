@@ -7,6 +7,7 @@ import {
   CAPABILITY,
   DEFAULT_COMPANION_STUN_SERVERS,
   DEFAULT_ICE_SERVERS,
+  P2P_BIRTHDAY_MAX_PEERS,
   P2P_CANDIDATE_TYPES,
   P2P_DC_BUFFERED_HIGH_BYTES,
   P2P_DC_BUFFERED_LOW_BYTES,
@@ -25,6 +26,8 @@ import {
   P2pFatalFallbackReasons,
   P2pFrameDecoder,
   PROTOCOL_VERSION,
+  buildBirthdayAnswerSdp,
+  buildBirthdayOfferSdp,
   chunkP2pFrame,
   encodeP2pBinary,
   encodeP2pFrame,
@@ -32,6 +35,7 @@ import {
   extractCandidateIp,
   extractCandidateRaddr,
   getIpFamily,
+  isBirthdaySignalIpAllowed,
   isBlockedCandidateIp,
   isP2pFatalFallbackReason,
   isValidIpLiteral,
@@ -519,10 +523,92 @@ test('5-byte DataChannel framing round-trips chunked 16 KiB binary/JSON and cont
   assert.deepEqual(JSON.parse(recovered[0].text), { ok: true });
 });
 
+test('birthday punch signaling payloads validate strictly and build valid SDP', () => {
+  const fp = Array.from({ length: 32 }, (_, i) => i.toString(16).padStart(2, '0')).join(':');
+  const hostReady = sanitizeP2pSignal({
+    kind: 'birthday_host_ready',
+    hostIp: '203.0.113.10',
+    hostPort: 55123,
+    ufrag: 'hbd1abcd',
+    pwd: 'hostbirthdaypassword123456',
+    fingerprint: fp,
+  });
+  assert.deepEqual(hostReady, {
+    kind: 'birthday_host_ready',
+    hostIp: '203.0.113.10',
+    hostPort: 55123,
+    ufrag: 'hbd1abcd',
+    pwd: 'hostbirthdaypassword123456',
+    fingerprint: fp.toUpperCase(),
+  });
+  assert.equal(isBirthdaySignalIpAllowed(hostReady), true);
+  assert.equal(
+    isBirthdaySignalIpAllowed({ ...hostReady, hostIp: '127.0.0.1' }, { allowLoopback: false }),
+    false,
+  );
+  assert.equal(
+    isBirthdaySignalIpAllowed({ ...hostReady, hostIp: '198.18.0.1' }, { allowLoopback: true }),
+    false,
+  );
+
+  // Reject IPv6, invalid ufrag, short pwd, or malformed fingerprint.
+  assert.equal(sanitizeP2pSignal({ ...hostReady, hostIp: '2001:db8::1' }), null);
+  assert.equal(sanitizeP2pSignal({ ...hostReady, ufrag: 'ab' }), null);
+  assert.equal(sanitizeP2pSignal({ ...hostReady, pwd: 'short' }), null);
+  assert.equal(sanitizeP2pSignal({ ...hostReady, fingerprint: 'bad' }), null);
+
+  // Birthday offers deduplicate ufrags, cap peers at P2P_BIRTHDAY_MAX_PEERS, and filter ports.
+  const rawPeers = Array.from({ length: P2P_BIRTHDAY_MAX_PEERS + 10 }, (_, i) => ({
+    ufrag: `ufrg${String(i).padStart(4, '0')}`,
+    pwd: `peerpassword${String(i).padStart(14, '0')}`,
+  }));
+  rawPeers.unshift({ ...rawPeers[0] }); // Duplicate ufrag dropped
+  const offers = sanitizeP2pSignal({
+    kind: 'birthday_offers',
+    clientIp: '198.51.100.7',
+    observedPorts: [45000, 45000, 0, 70000, 51234],
+    fingerprint: fp,
+    setup: 'actpass',
+    mid: '0',
+    sctpPort: 5000,
+    maxMessageSize: 262144,
+    peers: rawPeers,
+  });
+  assert.equal(offers.kind, 'birthday_offers');
+  assert.equal(offers.peers.length, P2P_BIRTHDAY_MAX_PEERS);
+  assert.deepEqual(offers.observedPorts, [45000, 51234]);
+  assert.equal(isBirthdaySignalIpAllowed(offers), true);
+
+  assert.deepEqual(sanitizeP2pSignal({ kind: 'birthday_winner', ufrag: 'ufrg0001' }), {
+    kind: 'birthday_winner',
+    ufrag: 'ufrg0001',
+  });
+  assert.equal(sanitizeP2pSignal({ kind: 'birthday_winner', ufrag: 'bad ufrag!' }), null);
+
+  const offerSdp = buildBirthdayOfferSdp({
+    ufrag: 'ufrg0001',
+    pwd: 'peerpassword00000000000001',
+    fingerprint: fp.toUpperCase(),
+  });
+  assert.match(offerSdp, /a=ice-ufrag:ufrg0001/);
+  assert.match(offerSdp, /a=setup:actpass/);
+
+  const answerSdp = buildBirthdayAnswerSdp({
+    hostIp: '203.0.113.10',
+    hostPort: 55123,
+    ufrag: 'hbd1abcd',
+    pwd: 'hostbirthdaypassword123456',
+    fingerprint: fp.toUpperCase(),
+  });
+  assert.match(answerSdp, /a=setup:active/);
+  assert.match(answerSdp, /a=candidate:bday1 1 udp \d+ 203\.0\.113\.10 55123 typ srflx/);
+});
+
 test('browser-safe protocol modules contain zero Node Buffer or node: imports', () => {
   const protocolDir = path.resolve(import.meta.dirname, '../src/protocol');
   const browserSafeFiles = [
     'p2p.ts',
+    'p2p-birthday.ts',
     'p2p-ip.ts',
     'p2p-types.ts',
     'p2p-signal.ts',

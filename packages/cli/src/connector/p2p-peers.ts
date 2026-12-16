@@ -19,6 +19,7 @@ import {
   isValidP2pToken,
   sanitizeP2pSignal,
 } from 'herdr-remote-relay/protocol';
+import { BirthdayHostSession, type BirthdayHostSessionOptions } from './p2p-birthday.js';
 import { DirectEndpointHost, type DirectEndpointHostOptions } from './p2p-endpoint-host.js';
 import {
   P2P_DIRECT_HOST_TYPES,
@@ -35,7 +36,11 @@ import {
   packRelayOutput,
   toBrowserJsonPayload,
 } from './p2p-loader.js';
-import { WebRtcHostSession, type WebRtcHostSessionOptions } from './p2p-webrtc.js';
+import {
+  type WebRtcHostCallbacks,
+  WebRtcHostSession,
+  type WebRtcHostSessionOptions,
+} from './p2p-webrtc.js';
 import { streamOf } from './wire.js';
 
 const CUTOVER_TIMEOUT_MS = 2_000;
@@ -45,7 +50,8 @@ const MAX_HOLD_BUFFER_BYTES = 4 * 1024 * 1024;
 const MAX_EARLY_SIGNALS = 256;
 
 export type StreamTransportState = 'relay' | 'cutover' | 'direct';
-type ActiveAttempt = P2pAttemptState<WebRtcHostSession>;
+type HostDirectSession = WebRtcHostSession | BirthdayHostSession;
+type ActiveAttempt = P2pAttemptState<HostDirectSession>;
 
 interface StreamPeer {
   streamId: string;
@@ -72,6 +78,7 @@ export interface P2pPeersOptions {
   weriftLoader?: () => Promise<WeriftModule | null>;
   hostOptions?: Partial<Omit<DirectEndpointHostOptions, 'enabled' | 'onPublishStatus' | 'log'>>;
   webrtcOptions?: WebRtcHostSessionOptions;
+  birthdayOptions?: BirthdayHostSessionOptions;
   cutoverTimeoutMs?: number;
   helloAuthTimeoutMs?: number;
   maxPayloadBytes?: number;
@@ -82,7 +89,7 @@ export class P2pPeers {
   readonly host: DirectEndpointHost;
   private readonly peers = new Map<string, StreamPeer>();
   private readonly weriftLoader: () => Promise<WeriftModule | null>;
-  private readonly webrtcOptions: WebRtcHostSessionOptions;
+  private readonly sessionOptions: Pick<P2pPeersOptions, 'webrtcOptions' | 'birthdayOptions'>;
   private readonly cutoverTimeoutMs: number;
   private readonly helloAuthTimeoutMs: number;
   private readonly maxPayloadBytes: number;
@@ -96,7 +103,10 @@ export class P2pPeers {
     this.debugEnabled = options.debug ?? process.env.HERDR_REMOTE_P2P_DEBUG === '1';
     this.weriftLoader =
       options.weriftLoader ?? (enabled ? () => loadWeriftModule() : async () => null);
-    this.webrtcOptions = options.webrtcOptions ?? {};
+    this.sessionOptions = {
+      webrtcOptions: options.webrtcOptions,
+      birthdayOptions: options.birthdayOptions,
+    };
     this.cutoverTimeoutMs = options.cutoverTimeoutMs ?? CUTOVER_TIMEOUT_MS;
     this.helloAuthTimeoutMs = options.helloAuthTimeoutMs ?? HELLO_AUTH_TIMEOUT_MS;
     this.maxPayloadBytes = options.maxPayloadBytes ?? 5 * 1024 * 1024;
@@ -131,7 +141,6 @@ export class P2pPeers {
     this.host.handleProbeResult(message.results);
   }
 
-  /** Start stream live in `'relay'` mode immediately (zero PTY hold) + background WebRTC. */
   initSession(streamId: string, opts: { p2p?: HostP2pSessionParams } = {}): void {
     this.drop(streamId);
     const peer: StreamPeer = {
@@ -255,17 +264,19 @@ export class P2pPeers {
       return;
     }
 
-    const attempt = createP2pAttemptState<WebRtcHostSession>(params, AUTH_TOKEN_TTL_MS);
+    const attempt = createP2pAttemptState<HostDirectSession>(params, AUTH_TOKEN_TTL_MS);
     peer.activeAttempt = attempt;
 
+    const failUnavailable = (detail?: string) => {
+      if (!this.isLive(peer, attempt)) return;
+      if (detail) this.log(detail);
+      this.closeAttempt(peer);
+      this.emitFallbackReport(peer.streamId, attempt, 'host_unavailable');
+    };
     void this.weriftLoader()
       .then((werift) => {
+        if (!werift) return failUnavailable();
         if (!this.isLive(peer, attempt)) return;
-        if (!werift) {
-          this.closeAttempt(peer);
-          this.emitFallbackReport(peer.streamId, attempt, 'host_unavailable');
-          return;
-        }
         attempt.session = this.createPeerSession(werift, peer, attempt, params);
         attempt.session.start();
         for (const signal of attempt.earlySignals.splice(0)) {
@@ -273,12 +284,7 @@ export class P2pPeers {
           attempt.session.handleRemoteSignal(signal);
         }
       })
-      .catch((error) => {
-        if (!this.isLive(peer, attempt)) return;
-        this.log(`failed to load werift: ${(error as Error).message}`);
-        this.closeAttempt(peer);
-        this.emitFallbackReport(peer.streamId, attempt, 'host_unavailable');
-      });
+      .catch((error) => failUnavailable(`failed to load werift: ${(error as Error).message}`));
   }
 
   private createPeerSession(
@@ -286,40 +292,38 @@ export class P2pPeers {
     peer: StreamPeer,
     attempt: ActiveAttempt,
     params: HostP2pSessionParams,
-  ): WebRtcHostSession {
-    return new WebRtcHostSession(
-      werift,
-      params,
-      this.host.getContext(),
-      {
-        onLocalSignal: (signal) => {
-          if (!this.isLive(peer, attempt)) return;
-          const { streamId } = peer;
-          const { sessionId, attemptId } = attempt;
-          this.link.sendRelayJson({
-            type: 'p2p_signal',
-            clientId: streamId,
-            streamId,
-            sessionId,
-            attemptId,
-            signal,
-          });
-        },
-        onChannelOpen: () => this.handleChannelOpen(peer, attempt),
-        onFrame: (frame) => this.handleChannelFrame(peer, attempt, frame),
-        onFailure: (reason) => {
-          if (this.isLive(peer, attempt)) this.fallbackToRelay(peer, true, reason);
-        },
-        onBrowserNatDetected: (natType, stride) => {
-          attempt.browserNatType = natType;
-          this.log(
-            `stream ${peer.streamId} browser NAT: ${natType}${stride ? ` (stride ${stride})` : ''}`,
-          );
-        },
-        log: (msg) => this.log(msg),
+  ): HostDirectSession {
+    const { streamId } = peer;
+    const { sessionId, attemptId } = attempt;
+    const callbacks: WebRtcHostCallbacks = {
+      onLocalSignal: (signal) => {
+        if (!this.isLive(peer, attempt)) return;
+        this.link.sendRelayJson({
+          type: 'p2p_signal',
+          clientId: streamId,
+          streamId,
+          sessionId,
+          attemptId,
+          signal,
+        });
       },
-      this.webrtcOptions,
-    );
+      onChannelOpen: () => this.handleChannelOpen(peer, attempt),
+      onFrame: (frame) => this.handleChannelFrame(peer, attempt, frame),
+      onFailure: (reason) => {
+        if (this.isLive(peer, attempt)) this.fallbackToRelay(peer, true, reason);
+      },
+      onBrowserNatDetected: (natType, stride) => {
+        attempt.browserNatType = natType;
+        this.log(
+          `stream ${streamId} browser NAT: ${natType}${stride ? ` (stride ${stride})` : ''}`,
+        );
+      },
+      log: (msg) => this.log(msg),
+    };
+    const ctx = this.host.getContext();
+    return params.strategy === 'birthday_punch'
+      ? new BirthdayHostSession(werift, params, ctx, callbacks, this.sessionOptions.birthdayOptions)
+      : new WebRtcHostSession(werift, params, ctx, callbacks, this.sessionOptions.webrtcOptions);
   }
 
   private handleChannelOpen(peer: StreamPeer, attempt: ActiveAttempt): void {
@@ -413,21 +417,20 @@ export class P2pPeers {
       .then((stats) => {
         if (!this.isLive(peer, attempt) || peer.state !== 'direct') return;
         const { sessionId, attemptId, browserNatType, strategy } = attempt;
+        const hostNatType = this.host.getContext().natType;
         this.link.sendRelayJson(
           buildHostP2pDirectReport({
             streamId: peer.streamId,
             sessionId,
             attemptId,
-            hostNatType: this.host.getContext().natType,
+            hostNatType,
             browserNatType,
             strategy,
             stats,
           }),
         );
       })
-      .catch((error) => {
-        this.log(`failed to collect WebRTC stats: ${(error as Error).message}`);
-      });
+      .catch((error) => this.log(`failed to collect WebRTC stats: ${(error as Error).message}`));
   }
 
   private fallbackToRelay(
@@ -464,10 +467,8 @@ export class P2pPeers {
   }
 
   private sendDirectFrame(peer: StreamPeer, encodedFrame: Uint8Array): boolean {
-    const session = peer.activeAttempt?.session;
-    if (!session) return false;
     try {
-      return session.sendFrame(encodedFrame);
+      return Boolean(peer.activeAttempt?.session?.sendFrame(encodedFrame));
     } catch {
       return false;
     }

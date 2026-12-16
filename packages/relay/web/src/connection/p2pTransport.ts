@@ -23,6 +23,7 @@ import {
   sanitizeP2pStatePayload,
 } from '@protocol/p2p';
 import { P2pRetryController } from './p2pRetry';
+import { BirthdayPeerSession } from './webrtcBirthday';
 import {
   WebRtcPeerSession,
   getRtcPeerConnectionCtor,
@@ -51,7 +52,7 @@ export class P2pTransport {
   private activeAttemptId: string | null = null;
   private activeHostNatType: P2pNatType | undefined;
   private activeStrategy: P2pStrategy | undefined;
-  private peer: WebRtcPeerSession | null = null;
+  private peer: WebRtcPeerSession | BirthdayPeerSession | null = null;
   private pendingSignalsBeforeStart: P2pSignalPayload[] = [];
   private channelAuthenticated = false;
   private startDelayTimer: ReturnType<typeof setTimeout> | null = null;
@@ -329,7 +330,9 @@ export class P2pTransport {
       }
     }, P2P_ICE_TIMEOUT_MS);
 
-    const peer = new WebRtcPeerSession(ctor, sanitizeIceServers(bootstrap.iceServers), {
+    const PeerCtor =
+      bootstrap.strategy === 'birthday_punch' ? BirthdayPeerSession : WebRtcPeerSession;
+    const peer = new PeerCtor(ctor, sanitizeIceServers(bootstrap.iceServers), {
       onLocalSignal: (signal) => {
         if (this.peer === peer && this.matchesAttempt(bootstrap)) {
           this.callbacks.sendRelaySignal(bootstrap.sessionId, bootstrap.attemptId, signal);
@@ -408,13 +411,8 @@ export class P2pTransport {
     this.updateState('direct', initial);
 
     void activePeer.getStats().then((stats) => {
-      if (
-        this.peer !== activePeer ||
-        this.mode !== 'direct' ||
-        this.activeSessionId !== sessionId
-      ) {
+      if (this.peer !== activePeer || this.mode !== 'direct' || this.activeSessionId !== sessionId)
         return;
-      }
       const merged = mergeDirectDetails(
         this.details,
         stats,

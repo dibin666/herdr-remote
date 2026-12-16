@@ -24,6 +24,7 @@ import {
   type P2pStatePayload,
   type P2pTransportDetails,
   extractCandidateIp,
+  isBirthdaySignalIpAllowed,
   isBlockedCandidateIp,
   isP2pFatalFallbackReason,
   isValidP2pAttemptId,
@@ -308,17 +309,12 @@ function validateSignalEnvelope(
   }
   const signal = sanitizeP2pSignal(message.signal);
   if (!signal) return null;
+  const allowLoopback = relay.allowPrivateP2pProbeForTest;
   if (signal.kind === 'candidate') {
     const ip = extractCandidateIp(signal.candidate);
-    if (
-      !ip ||
-      isBlockedCandidateIp(ip, {
-        allowLoopback: relay.allowPrivateP2pProbeForTest,
-        allowMdns: true,
-      })
-    ) {
-      return null;
-    }
+    if (!ip || isBlockedCandidateIp(ip, { allowLoopback, allowMdns: true })) return null;
+  } else if (!isBirthdaySignalIpAllowed(signal, { allowLoopback })) {
+    return null;
   }
   return { sessionId: message.sessionId, attemptId: message.attemptId, signal };
 }
@@ -445,7 +441,12 @@ function applyP2pReport(
 
   client.p2pDetails = details;
   const effectiveState: P2pStatePayload = { mode: parsed.mode, ...details };
-  relay.p2pObservations.observeReport(keys, effectiveState, host.p2pStatus?.natType);
+  relay.p2pObservations.observeReport(
+    keys,
+    effectiveState,
+    host.p2pStatus?.natType,
+    attemptId ?? client.session.p2pAttemptId,
+  );
   return { state: effectiveState, sessionId, attemptId };
 }
 

@@ -19,6 +19,8 @@ interface ObservationRecord {
   browserNatType?: P2pNatType;
   suspectedSymmetric: boolean;
   failureCount: number;
+  birthdayFailures: number;
+  lastCountedAttemptId?: string;
   updatedAt: number;
   /** Attempt id -> socket key -> observed external UDP srflx ports. */
   srflxByAttempt: Map<string, Map<string, Set<number>>>;
@@ -107,6 +109,7 @@ export class P2pObservationStore {
     const created: ObservationRecord = {
       suspectedSymmetric: false,
       failureCount: 0,
+      birthdayFailures: 0,
       updatedAt: now,
       srflxByAttempt: new Map(),
     };
@@ -168,6 +171,7 @@ export class P2pObservationStore {
     keys: ObservationKeys,
     report: P2pStatePayload,
     hostNatType?: P2pNatType,
+    attemptId?: string,
     now = Date.now(),
   ): void {
     for (const key of this.targetKeys(keys)) {
@@ -187,11 +191,23 @@ export class P2pObservationStore {
       }
       if (report.mode === 'direct') {
         record.failureCount = 0;
+        record.birthdayFailures = 0;
+        record.lastCountedAttemptId = undefined;
       } else if (
         report.mode === 'relay' &&
         (report.fallbackReason === 'ice_failed' || report.fallbackReason === 'timeout')
       ) {
-        record.failureCount += 1;
+        const duplicateAttempt =
+          attemptId !== undefined && record.lastCountedAttemptId === attemptId;
+        if (!duplicateAttempt) {
+          if (attemptId !== undefined) record.lastCountedAttemptId = attemptId;
+          record.failureCount += 1;
+          if (report.strategy === 'birthday_punch') {
+            record.birthdayFailures += 1;
+          } else {
+            record.birthdayFailures = 0;
+          }
+        }
         if (hostNatType === 'port_restricted' || hostNatType === 'address_restricted') {
           record.suspectedSymmetric = true;
         }
@@ -208,22 +224,34 @@ export class P2pObservationStore {
     now = Date.now(),
   ): void {
     if (!browserNatType && !reason) return;
-    this.observeReport(
-      keys,
-      {
-        mode: 'relay',
-        ...(browserNatType ? { browserNatType } : {}),
-        ...(reason ? { fallbackReason: reason } : {}),
-      },
-      hostNatType,
-      now,
-    );
+    // Retry hints reinforce NAT classification without double-counting an already-reported failure.
+    for (const key of this.targetKeys(keys)) {
+      const record = this.getOrCreate(key, now);
+      if (browserNatType && browserNatType !== 'unknown') {
+        record.browserNatType = browserNatType;
+        if (browserNatType === 'symmetric_sequential' || browserNatType === 'symmetric_random') {
+          record.suspectedSymmetric = true;
+        }
+      }
+      if (
+        (reason === 'ice_failed' || reason === 'timeout') &&
+        (hostNatType === 'port_restricted' || hostNatType === 'address_restricted')
+      ) {
+        record.suspectedSymmetric = true;
+        if (record.failureCount === 0) record.failureCount = 1;
+      }
+    }
   }
 
   lookup(
     keys: ObservationKeys,
     now = Date.now(),
-  ): { browserNatType?: P2pNatType; suspectedSymmetric: boolean } {
+  ): {
+    browserNatType?: P2pNatType;
+    suspectedSymmetric: boolean;
+    failureCount: number;
+    birthdayFailures: number;
+  } {
     const read = (key: string | undefined): ObservationRecord | undefined => {
       if (!key) return undefined;
       const entry = this.records.get(key);
@@ -239,6 +267,8 @@ export class P2pObservationStore {
     return {
       browserNatType: byClient?.browserNatType ?? bySubnet?.browserNatType,
       suspectedSymmetric: Boolean(byClient?.suspectedSymmetric || bySubnet?.suspectedSymmetric),
+      failureCount: byClient?.failureCount ?? bySubnet?.failureCount ?? 0,
+      birthdayFailures: byClient?.birthdayFailures ?? bySubnet?.birthdayFailures ?? 0,
     };
   }
 

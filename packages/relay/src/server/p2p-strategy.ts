@@ -33,6 +33,8 @@ export interface StrategySelectionInput {
   hostProfile?: HostP2pStatusPayload | null;
   browserNatType?: P2pNatType;
   browserSuspectedSymmetric?: boolean;
+  failureCount?: number;
+  birthdayFailures?: number;
   turnEnabled: boolean;
 }
 
@@ -271,6 +273,8 @@ export function selectP2pStrategy({
   hostProfile,
   browserNatType,
   browserSuspectedSymmetric = false,
+  failureCount = 0,
+  birthdayFailures = 0,
   turnEnabled,
 }: StrategySelectionInput): P2pStrategy {
   if (!hostProfile) return 'standard';
@@ -287,6 +291,12 @@ export function selectP2pStrategy({
       browserSuspectedSymmetric ||
       browserNatType === 'symmetric_sequential' ||
       browserNatType === 'symmetric_random';
+    // Once standard dual-stack WebRTC fails against a Symmetric NAT4 browser,
+    // escalate to Tailscale-style IPv4 Birthday Paradox punching for up to two
+    // attempts before cycling back to dual-stack (in case IPv6 becomes available).
+    if (browserSymmetric && failureCount >= 1 && birthdayFailures < 2) {
+      return 'birthday_punch';
+    }
     return browserSymmetric ? 'predict_browser_ports' : 'standard';
   }
   if (hostNat === 'symmetric_random') {
@@ -318,6 +328,8 @@ export function planP2pAttempt(
     hostProfile: host.p2pStatus,
     browserNatType: observation.browserNatType,
     browserSuspectedSymmetric: observation.suspectedSymmetric,
+    failureCount: observation.failureCount,
+    birthdayFailures: observation.birthdayFailures,
     turnEnabled: hasAnyTurnServer(relay),
   });
   const { hostStartDelayMs, browserStartDelayMs } = computeStartDelays(

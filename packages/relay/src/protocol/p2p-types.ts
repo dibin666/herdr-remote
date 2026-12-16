@@ -2,6 +2,8 @@
 // Browser-safe (types and plain JS values only, no Node APIs) so the host
 // connector, relay server, and web app share one definition.
 
+import type { P2pBirthdaySignalPayload } from './p2p-birthday.js';
+
 /** Ordered reliable DataChannel label negotiated between browser and host. */
 export const P2P_DC_LABEL = 'herdr-p2p';
 /** Application chunk size that stays below every browser/SCTP maxMessageSize. */
@@ -93,6 +95,7 @@ export const P2P_STRATEGIES = [
   'standard',
   'predict_browser_ports',
   'predict_host_ports',
+  'birthday_punch',
   'tcp_preferred',
   'skip_hopeless',
 ] as const;
@@ -215,7 +218,8 @@ export type P2pSignalPayload =
       sdpMid?: string | null;
       sdpMLineIndex?: number | null;
     }
-  | { kind: 'end_of_candidates' };
+  | { kind: 'end_of_candidates' }
+  | P2pBirthdaySignalPayload;
 
 export interface P2pStatePayload {
   mode: P2pStateMode;

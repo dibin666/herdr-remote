@@ -2,6 +2,7 @@
 // AutoNAT probe payloads, ICE server lists, and transport telemetry.
 // Browser-safe (no Node APIs).
 
+import { sanitizeBirthdaySignal } from './p2p-birthday.js';
 import {
   type BlockedIpOptions,
   isBlockedCandidateIp,
@@ -241,7 +242,7 @@ export function sanitizeP2pSignal(value: unknown): P2pSignalPayload | null {
   if (value.kind === 'end_of_candidates') {
     return { kind: 'end_of_candidates' };
   }
-  return null;
+  return sanitizeBirthdaySignal(value);
 }
 
 export function sanitizeP2pProbeCandidates(

@@ -301,6 +301,77 @@ test('NAT-aware strategy engine selects expected strategies, RTT/2 sync delays, 
     'symmetric_random',
   );
 
+  // Escalation to birthday_punch after initial dual-stack failure against Symmetric NAT4.
+  assert.equal(
+    selectP2pStrategy({
+      hostProfile: { ready: true, natType: 'port_restricted' },
+      browserNatType: 'symmetric_random',
+      failureCount: 0,
+      birthdayFailures: 0,
+      turnEnabled: false,
+    }),
+    'predict_browser_ports',
+  );
+  assert.equal(
+    selectP2pStrategy({
+      hostProfile: { ready: true, natType: 'port_restricted' },
+      browserNatType: 'symmetric_random',
+      failureCount: 1,
+      birthdayFailures: 0,
+      turnEnabled: false,
+    }),
+    'birthday_punch',
+  );
+  assert.equal(
+    selectP2pStrategy({
+      hostProfile: { ready: true, natType: 'port_restricted' },
+      browserNatType: 'symmetric_random',
+      failureCount: 2,
+      birthdayFailures: 1,
+      turnEnabled: false,
+    }),
+    'birthday_punch',
+  );
+  assert.equal(
+    selectP2pStrategy({
+      hostProfile: { ready: true, natType: 'port_restricted' },
+      browserNatType: 'symmetric_random',
+      failureCount: 3,
+      birthdayFailures: 2,
+      turnEnabled: false,
+    }),
+    'predict_browser_ports',
+  );
+
+  // Duplicate host+client reports for the same attemptId count once; direct resets counters.
+  store.observeReport(
+    randKeys,
+    { mode: 'relay', strategy: 'standard', fallbackReason: 'timeout' },
+    'port_restricted',
+    'att-2',
+  );
+  store.observeReport(
+    randKeys,
+    { mode: 'relay', strategy: 'standard', fallbackReason: 'timeout' },
+    'port_restricted',
+    'att-2',
+  );
+  assert.equal(store.lookup(randKeys).failureCount, 1);
+  assert.equal(store.lookup(randKeys).birthdayFailures, 0);
+
+  store.observeReport(
+    randKeys,
+    { mode: 'relay', strategy: 'birthday_punch', fallbackReason: 'timeout' },
+    'port_restricted',
+    'att-3',
+  );
+  assert.equal(store.lookup(randKeys).failureCount, 2);
+  assert.equal(store.lookup(randKeys).birthdayFailures, 1);
+
+  store.observeReport(randKeys, { mode: 'direct' }, 'port_restricted', 'att-4');
+  assert.equal(store.lookup(randKeys).failureCount, 0);
+  assert.equal(store.lookup(randKeys).birthdayFailures, 0);
+
   // Curated peer ICE servers: relay primary + altPort + altIP + balanced 2 domestic + 2 dual-stack companions + minted TURN.
   const curated = buildPeerIceServers(
     {

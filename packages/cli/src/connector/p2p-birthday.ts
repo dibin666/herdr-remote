@@ -1,0 +1,490 @@
+// Host-side Tailscale-inspired Birthday Paradox IPv4 hole puncher for
+// Cone-NAT hosts (NAT2/NAT3) dialing Symmetric-Random NAT4 browsers without
+// requiring external VPN software.
+
+import dgram from 'node:dgram';
+import {
+  type BirthdayOffersSignal,
+  type HostP2pSessionParams,
+  P2P_DC_LABEL,
+  P2P_ICE_TIMEOUT_MS,
+  type P2pFallbackReason,
+  type P2pSignalPayload,
+  type P2pTransportDetails,
+  buildBirthdayOfferSdp,
+  getIpFamily,
+  isBlockedCandidateIp,
+} from 'herdr-remote-relay/protocol';
+import type { RTCPeerConnection as WeriftPc } from 'werift';
+import { closeSocketQuietly } from './nat/stun-transport.js';
+import {
+  PINHOLE_PROBE_PACKET,
+  bindUdpSocket,
+  createLoopbackBridgeSocket,
+  discoverSocketExternalIpv4,
+  generateBirthdaySprayPorts,
+  parseStunUsername,
+  randomIceToken,
+} from './p2p-birthday-spray.js';
+import { P2pDataChannelBridge } from './p2p-datachannel.js';
+import type { HostP2pContext } from './p2p-endpoint-host.js';
+import { extractHostWebRtcStats } from './p2p-ice-helpers.js';
+import type { WeriftModule } from './p2p-loader.js';
+import type { WebRtcHostCallbacks } from './p2p-webrtc.js';
+
+const DEFAULT_SPRAY_TOTAL_PORTS = 1_536;
+const DEFAULT_SPRAY_BATCH_SIZE = 16;
+const DEFAULT_SPRAY_INTERVAL_MS = 12;
+const DISCONNECT_GRACE_MS = 3_000;
+const MAX_BUFFERED_PRE_BRIDGE_PACKETS = 64;
+
+export interface BirthdayHostSessionOptions {
+  iceTimeoutMs?: number;
+  sprayTotalPorts?: number;
+  sprayBatchSize?: number;
+  sprayIntervalMs?: number;
+  bindIp?: string;
+  overrideHostEndpoint?: { ip: string; port?: number };
+}
+
+interface WeriftIceConnectionPatchable {
+  localUsername?: string;
+  localPassword?: string;
+  protocols?: Array<{
+    type?: string;
+    localCandidate?: { transport?: string; port?: number };
+  }>;
+}
+
+interface BirthdayWinner {
+  ip: string;
+  port: number;
+  ufrag: string;
+  pwd: string;
+}
+
+export class BirthdayHostSession {
+  private readonly channel: P2pDataChannelBridge;
+  private closed = false;
+  private started = false;
+  private sHost: dgram.Socket | null = null;
+  private bridgeSock: dgram.Socket | null = null;
+  private hostPc: WeriftPc | null = null;
+  private hostCert: unknown = null;
+  private hostUfrag = '';
+  private hostPwd = '';
+  private weriftPort = 0;
+  private hostReady = false;
+  private offersMeta: BirthdayOffersSignal | null = null;
+  private peerPasswords = new Map<string, string>();
+  private winner: BirthdayWinner | null = null;
+  private bufferedBeforeBridge: Buffer[] = [];
+  private sprayTimer: NodeJS.Timeout | null = null;
+  private iceTimeoutTimer: NodeJS.Timeout | null = null;
+  private disconnectGraceTimer: NodeJS.Timeout | null = null;
+
+  constructor(
+    private readonly werift: WeriftModule,
+    private readonly params: HostP2pSessionParams,
+    private readonly hostContext: HostP2pContext,
+    private readonly callbacks: WebRtcHostCallbacks,
+    private readonly options: BirthdayHostSessionOptions = {},
+  ) {
+    this.channel = new P2pDataChannelBridge({
+      onOpen: () => {
+        if (this.closed) return;
+        this.clearTimers();
+        this.callbacks.onChannelOpen();
+      },
+      onFrame: (frame) => {
+        if (!this.closed) this.callbacks.onFrame(frame);
+      },
+      onClose: (wasOpen) => {
+        if (!this.closed) this.fail(wasOpen ? 'disconnected' : 'ice_failed');
+      },
+    });
+  }
+
+  start(): void {
+    if (this.closed || this.started) return;
+    this.started = true;
+    const timeoutMs = this.options.iceTimeoutMs ?? P2P_ICE_TIMEOUT_MS;
+    this.iceTimeoutTimer = setTimeout(() => {
+      this.iceTimeoutTimer = null;
+      if (!this.closed && !this.channel.hasOpened()) this.fail('timeout');
+    }, timeoutMs);
+    this.iceTimeoutTimer.unref?.();
+    void this.prepareHostSocket();
+  }
+
+  isChannelOpen(): boolean {
+    return !this.closed && this.channel.isOpen();
+  }
+
+  getBufferedAmount(): number {
+    return this.channel.getBufferedAmount();
+  }
+
+  handleRemoteSignal(signal: P2pSignalPayload): void {
+    if (this.closed || signal.kind !== 'birthday_offers' || this.offersMeta) return;
+    if (
+      isBlockedCandidateIp(signal.clientIp, {
+        allowLoopback: this.hostContext.allowLoopbackForTest,
+        allowMdns: false,
+      })
+    ) {
+      return;
+    }
+    this.offersMeta = signal;
+    this.peerPasswords = new Map(signal.peers.map((p) => [p.ufrag, p.pwd]));
+    if (this.hostReady && !this.winner) this.startSpray();
+  }
+
+  sendFrame(encodedFrame: Uint8Array): boolean {
+    if (this.closed) return false;
+    return this.channel.sendFrame(encodedFrame);
+  }
+
+  async getTransportDetails(): Promise<Partial<P2pTransportDetails>> {
+    if (this.closed) return {};
+    const stats = this.hostPc ? await extractHostWebRtcStats(this.hostPc, new Set()) : {};
+    return {
+      protocol: 'udp',
+      ipFamily: 'ipv4',
+      scope: 'stun',
+      candidateType: 'prflx',
+      ...(stats.rttMs !== undefined ? { rttMs: stats.rttMs } : {}),
+    };
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.clearTimers();
+    this.channel.close();
+    this.bufferedBeforeBridge = [];
+
+    const hostSock = this.sHost;
+    this.sHost = null;
+    if (hostSock) closeSocketQuietly(hostSock);
+
+    const bridge = this.bridgeSock;
+    this.bridgeSock = null;
+    if (bridge) closeSocketQuietly(bridge);
+
+    const pc = this.hostPc;
+    this.hostPc = null;
+    if (pc) {
+      pc.oniceconnectionstatechange = null;
+      pc.onconnectionstatechange = null;
+      pc.ondatachannel = null;
+      void pc.close().catch(() => {
+        // PeerConnection already closed.
+      });
+    }
+  }
+
+  private async prepareHostSocket(): Promise<void> {
+    try {
+      const dtls = this.werift.RTCDtlsTransport;
+      if (!dtls?.generateCertificate) {
+        this.fail('ice_failed');
+        return;
+      }
+      const cert = await dtls.generateCertificate();
+      if (this.closed) return;
+      const fpEntry = cert
+        .getFingerprints()
+        .find((entry) => entry.algorithm.toLowerCase() === 'sha-256');
+      if (!fpEntry?.value) {
+        this.fail('ice_failed');
+        return;
+      }
+      this.hostCert = cert;
+      this.hostUfrag = randomIceToken(8);
+      this.hostPwd = randomIceToken(24);
+
+      const sock = dgram.createSocket('udp4');
+      sock.on('error', () => {
+        // Ignore transient UDP socket errors during speculative NAT3 pinhole spraying.
+      });
+      const preferredIp = this.options.bindIp ?? this.hostContext.preferredIpv4;
+      try {
+        await bindUdpSocket(sock, preferredIp ?? '0.0.0.0');
+      } catch {
+        await bindUdpSocket(sock, '0.0.0.0');
+      }
+      if (this.closed) {
+        closeSocketQuietly(sock);
+        return;
+      }
+      this.sHost = sock;
+
+      const mapped = this.options.overrideHostEndpoint
+        ? {
+            ip: this.options.overrideHostEndpoint.ip,
+            port: this.options.overrideHostEndpoint.port ?? sock.address().port,
+          }
+        : await discoverSocketExternalIpv4(sock, {
+            probedStunUrls: this.hostContext.probedStunUrls,
+            iceServers: this.params.iceServers,
+            allowLoopback: this.hostContext.allowLoopbackForTest,
+            isClosed: () => this.closed,
+          });
+      if (this.closed) return;
+      if (!mapped) {
+        this.fail('stun_unreachable');
+        return;
+      }
+
+      sock.on('message', (msg, rinfo) => this.handleHostSocketMessage(msg, rinfo));
+      this.hostReady = true;
+      this.callbacks.onLocalSignal({
+        kind: 'birthday_host_ready',
+        hostIp: mapped.ip,
+        hostPort: mapped.port,
+        ufrag: this.hostUfrag,
+        pwd: this.hostPwd,
+        fingerprint: fpEntry.value.toUpperCase(),
+      });
+      if (this.offersMeta && !this.winner) this.startSpray();
+    } catch (error) {
+      this.callbacks.log?.(`Birthday punch host init failed: ${(error as Error).message}`);
+      this.fail('ice_failed');
+    }
+  }
+
+  private startSpray(): void {
+    const offers = this.offersMeta;
+    const sock = this.sHost;
+    if (this.closed || this.winner || !offers || !sock || this.sprayTimer) return;
+
+    const ports = generateBirthdaySprayPorts({
+      observedPorts: offers.observedPorts,
+      totalPorts: this.options.sprayTotalPorts ?? DEFAULT_SPRAY_TOTAL_PORTS,
+    });
+    if (ports.length === 0) return;
+
+    const batchSize = Math.max(1, this.options.sprayBatchSize ?? DEFAULT_SPRAY_BATCH_SIZE);
+    const intervalMs = Math.max(5, this.options.sprayIntervalMs ?? DEFAULT_SPRAY_INTERVAL_MS);
+    this.callbacks.log?.(
+      `Birthday punch spraying ${ports.length} NAT3 pinholes -> ${offers.clientIp} (${offers.peers.length} browser probes)`,
+    );
+
+    let cursor = 0;
+    const sendBatch = () => {
+      this.sprayTimer = null;
+      if (this.closed || this.winner || this.sHost !== sock) return;
+      const end = Math.min(cursor + batchSize, ports.length);
+      for (let i = cursor; i < end; i += 1) {
+        try {
+          sock.send(PINHOLE_PROBE_PACKET, ports[i], offers.clientIp);
+        } catch {
+          // Ignore individual send failures during speculative spraying.
+        }
+      }
+      cursor = end;
+      if (cursor < ports.length) {
+        this.sprayTimer = setTimeout(sendBatch, intervalMs);
+        this.sprayTimer.unref?.();
+      }
+    };
+    sendBatch();
+  }
+
+  private handleHostSocketMessage(msg: Buffer, rinfo: dgram.RemoteInfo): void {
+    if (this.closed) return;
+    if (this.winner) {
+      if (rinfo.address !== this.winner.ip || rinfo.port !== this.winner.port) return;
+      if (this.bridgeSock && this.weriftPort > 0) {
+        try {
+          this.bridgeSock.send(msg, this.weriftPort, '127.0.0.1');
+        } catch {
+          // Ignore bridge send error on shutdown race.
+        }
+      } else if (this.bufferedBeforeBridge.length < MAX_BUFFERED_PRE_BRIDGE_PACKETS) {
+        this.bufferedBeforeBridge.push(Buffer.from(msg));
+      }
+      return;
+    }
+
+    if (!this.offersMeta) return;
+    if (
+      getIpFamily(rinfo.address) !== 'ipv4' ||
+      isBlockedCandidateIp(rinfo.address, {
+        allowLoopback: this.hostContext.allowLoopbackForTest,
+        allowMdns: false,
+      })
+    ) {
+      return;
+    }
+
+    const uname = parseStunUsername(msg);
+    const prefix = `${this.hostUfrag}:`;
+    if (!uname?.startsWith(prefix)) return;
+    const browserUfrag = uname.slice(prefix.length);
+    const browserPwd = this.peerPasswords.get(browserUfrag);
+    if (!browserPwd) return;
+
+    this.stopSpray();
+    this.winner = { ip: rinfo.address, port: rinfo.port, ufrag: browserUfrag, pwd: browserPwd };
+    this.bufferedBeforeBridge.push(Buffer.from(msg));
+    this.callbacks.log?.(
+      `Birthday punch collision won from ${rinfo.address}:${rinfo.port} (ufrag=${browserUfrag})`,
+    );
+    this.callbacks.onLocalSignal({ kind: 'birthday_winner', ufrag: browserUfrag });
+    void this.attachWinningPeer(this.winner);
+  }
+
+  private async attachWinningPeer(winner: BirthdayWinner): Promise<void> {
+    const offers = this.offersMeta;
+    const hostSock = this.sHost;
+    if (this.closed || !offers || !hostSock) return;
+    try {
+      const { socket: bridge, port: bridgePort } = await createLoopbackBridgeSocket(
+        hostSock,
+        winner.ip,
+        winner.port,
+        () => !this.closed && this.sHost === hostSock,
+      );
+      if (this.closed) {
+        closeSocketQuietly(bridge);
+        return;
+      }
+      this.bridgeSock = bridge;
+
+      const pc = new this.werift.RTCPeerConnection({
+        certificates: this.hostCert ? [this.hostCert as never] : undefined,
+        iceServers: [],
+        iceUseDefaultStunServer: false,
+        iceInterfaceAddresses: { udp4: '127.0.0.1' },
+        iceUseIpv6: false,
+        iceUseTcp: false,
+      });
+      this.hostPc = pc;
+      this.attachWinnerHandlers(pc);
+
+      const offerSdp = buildBirthdayOfferSdp({
+        ufrag: winner.ufrag,
+        pwd: winner.pwd,
+        fingerprint: offers.fingerprint,
+        setup: offers.setup,
+        mid: offers.mid,
+        sctpPort: offers.sctpPort,
+        maxMessageSize: offers.maxMessageSize,
+      });
+      await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
+      if (this.closed || this.hostPc !== pc) return;
+
+      const iceConn = (
+        pc as unknown as {
+          sctp?: { transport?: { iceTransport?: { connection?: WeriftIceConnectionPatchable } } };
+        }
+      ).sctp?.transport?.iceTransport?.connection;
+      if (!iceConn) {
+        this.fail('ice_failed');
+        return;
+      }
+      iceConn.localUsername = this.hostUfrag;
+      iceConn.localPassword = this.hostPwd;
+
+      const answer = await pc.createAnswer();
+      if (this.closed || this.hostPc !== pc) return;
+      await pc.setLocalDescription(answer);
+      if (this.closed || this.hostPc !== pc) return;
+
+      const udpProto = iceConn.protocols?.find(
+        (proto) =>
+          proto.type === 'stun' && proto.localCandidate?.transport?.toLowerCase() === 'udp',
+      );
+      const localPort = udpProto?.localCandidate?.port;
+      if (!localPort) {
+        this.fail('ice_failed');
+        return;
+      }
+      this.weriftPort = localPort;
+
+      await pc.addIceCandidate({
+        candidate: `candidate:br1 1 udp 2122260223 127.0.0.1 ${bridgePort} typ host`,
+        sdpMid: offers.mid ?? '0',
+        sdpMLineIndex: 0,
+      });
+      if (this.closed || this.hostPc !== pc) return;
+
+      for (const pkt of this.bufferedBeforeBridge.splice(0)) {
+        try {
+          bridge.send(pkt, localPort, '127.0.0.1');
+        } catch {
+          // Ignore replay error if socket closed concurrently.
+        }
+      }
+    } catch (error) {
+      this.callbacks.log?.(`Birthday bridge handoff failed: ${(error as Error).message}`);
+      this.fail('ice_failed');
+    }
+  }
+
+  private attachWinnerHandlers(pc: WeriftPc): void {
+    const onState = () => {
+      if (!this.closed && this.hostPc === pc) this.handlePeerStateChange(pc);
+    };
+    pc.oniceconnectionstatechange = onState;
+    pc.onconnectionstatechange = onState;
+    pc.ondatachannel = (event) => {
+      if (this.closed || this.hostPc !== pc) return;
+      if (event.channel.label !== P2P_DC_LABEL) {
+        try {
+          event.channel.close();
+        } catch {
+          // Ignore unexpected channel close error.
+        }
+        return;
+      }
+      this.channel.attach(event.channel);
+    };
+  }
+
+  private handlePeerStateChange(pc: WeriftPc): void {
+    const ice = pc.iceConnectionState;
+    const conn = pc.connectionState;
+    if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
+      if (this.disconnectGraceTimer) clearTimeout(this.disconnectGraceTimer);
+      this.disconnectGraceTimer = null;
+      return;
+    }
+    if (ice === 'failed' || conn === 'failed' || ice === 'closed' || conn === 'closed') {
+      this.fail(this.channel.hasOpened() ? 'disconnected' : 'ice_failed');
+      return;
+    }
+    if (
+      (ice === 'disconnected' || conn === 'disconnected') &&
+      this.channel.hasOpened() &&
+      !this.disconnectGraceTimer
+    ) {
+      this.disconnectGraceTimer = setTimeout(() => {
+        this.disconnectGraceTimer = null;
+        if (!this.closed && this.hostPc === pc) this.fail('disconnected');
+      }, DISCONNECT_GRACE_MS);
+      this.disconnectGraceTimer.unref?.();
+    }
+  }
+
+  private stopSpray(): void {
+    if (this.sprayTimer) clearTimeout(this.sprayTimer);
+    this.sprayTimer = null;
+  }
+
+  private clearTimers(): void {
+    this.stopSpray();
+    if (this.iceTimeoutTimer) clearTimeout(this.iceTimeoutTimer);
+    if (this.disconnectGraceTimer) clearTimeout(this.disconnectGraceTimer);
+    this.iceTimeoutTimer = null;
+    this.disconnectGraceTimer = null;
+  }
+
+  private fail(reason: P2pFallbackReason): void {
+    if (this.closed) return;
+    this.close();
+    this.callbacks.onFailure(reason);
+  }
+}

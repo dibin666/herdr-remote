@@ -1107,4 +1107,132 @@ describe('extractWebRtcStats', () => {
     broken.statsError = new Error('Safari getStats failure');
     expect(await extractWebRtcStats(broken as unknown as RTCPeerConnection)).toEqual({});
   });
+
+  it('runs birthday_punch probe pool, closes losing probes on birthday_winner, and cuts over to direct', async () => {
+    vi.useFakeTimers();
+    const fp = Array.from({ length: 32 }, (_, i) => i.toString(16).padStart(2, '0'))
+      .join(':')
+      .toUpperCase();
+    let offerSeq = 0;
+
+    class BirthdayMockPc extends MockRTCPeerConnection {
+      public static async generateCertificate() {
+        return {} as RTCCertificate;
+      }
+      public override async createOffer(): Promise<RTCSessionDescriptionInit> {
+        offerSeq += 1;
+        const ufrag = `bduf${String(offerSeq).padStart(4, '0')}`;
+        const pwd = `birthdaybrowserpwd${String(offerSeq).padStart(8, '0')}`;
+        return {
+          type: 'offer',
+          sdp: [
+            'v=0',
+            'o=- 1 2 IN IP4 127.0.0.1',
+            's=-',
+            't=0 0',
+            'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+            `a=ice-ufrag:${ufrag}`,
+            `a=ice-pwd:${pwd}`,
+            `a=fingerprint:sha-256 ${fp}`,
+            'a=setup:actpass',
+            'a=mid:0',
+            'a=sctp-port:5000',
+            'a=max-message-size:262144',
+            '',
+          ].join('\r\n'),
+        };
+      }
+    }
+
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = BirthdayMockPc;
+    const adapter = new HerdrClientAdapter(baseConfig('client-bday', 'tok'));
+    const ws = openAndReady(adapter, makeBootstrap({ strategy: 'birthday_punch' }));
+    await flushMicrotasks();
+
+    // First PC is the STUN discovery probe: feed 2 srflx IPv4 candidates from China Telecom IP.
+    const probePc = rtcInstances()[0];
+    probePc.simulateIceCandidate({
+      candidate: 'candidate:1 1 udp 1677729535 198.51.100.7 41000 typ srflx raddr 0.0.0.0 rport 0',
+    });
+    probePc.simulateIceCandidate({
+      candidate: 'candidate:2 1 udp 1677729535 198.51.100.7 59321 typ srflx raddr 0.0.0.0 rport 0',
+    });
+    probePc.simulateIceCandidate(null);
+    await vi.advanceTimersByTimeAsync(200);
+    await flushMicrotasks();
+
+    const offerMsg = sentRelayJson(ws).find(
+      (m) =>
+        m.type === 'p2p_signal' &&
+        (m.signal as Record<string, unknown> | undefined)?.kind === 'birthday_offers',
+    );
+    expect(offerMsg).toBeDefined();
+    const offersSig = offerMsg?.signal as {
+      clientIp: string;
+      observedPorts: number[];
+      peers: Array<{ ufrag: string; pwd: string }>;
+    };
+    expect(offersSig.clientIp).toBe('198.51.100.7');
+    expect(offersSig.observedPorts).toEqual([41000, 59321]);
+    expect(offersSig.peers.length).toBeGreaterThanOrEqual(32);
+
+    // Host sends birthday_host_ready -> browser applies synthetic answer to probes.
+    ws.simulateMessage(
+      JSON.stringify({
+        type: 'p2p_signal',
+        sessionId: 'p2p_sess_12345678',
+        attemptId: 'att_1',
+        signal: {
+          kind: 'birthday_host_ready',
+          hostIp: '203.0.113.10',
+          hostPort: 55492,
+          ufrag: 'hbd1abcd',
+          pwd: 'hostbirthdaypassword123456',
+          fingerprint: fp,
+        },
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(200);
+    await flushMicrotasks();
+
+    const winningUfrag = offersSig.peers[3].ufrag;
+    ws.simulateMessage(
+      JSON.stringify({
+        type: 'p2p_signal',
+        sessionId: 'p2p_sess_12345678',
+        attemptId: 'att_1',
+        signal: { kind: 'birthday_winner', ufrag: winningUfrag },
+      }),
+    );
+    await flushMicrotasks();
+
+    // Probe PC + all losing pool PCs are closed; only the single winning PC stays open!
+    const allPcs = rtcInstances();
+    const openPcs = allPcs.filter((pc) => !pc.closed);
+    expect(openPcs.length).toBe(1);
+    const winningDc = openPcs[0].dataChannel!;
+    expect(winningDc).toBeTruthy();
+
+    // Complete p2p_hello -> p2p_ready -> p2p_cutover -> direct
+    winningDc.simulateOpen();
+    const sent = decodeChannelSent(winningDc);
+    expect(sent.length).toBe(1);
+    expect(JSON.parse((sent[0] as { text: string }).text).type).toBe('p2p_hello');
+
+    winningDc.simulateMessage(
+      encodeP2pJson({ type: 'p2p_ready', sessionId: 'p2p_sess_12345678', attemptId: 'att_1' }),
+    );
+    ws.simulateMessage(
+      JSON.stringify({
+        type: 'p2p_cutover',
+        sessionId: 'p2p_sess_12345678',
+        attemptId: 'att_1',
+      }),
+    );
+    await flushMicrotasks();
+
+    expect(adapter.getTransportMode()).toBe('direct');
+    adapter.disconnect();
+    expect(openPcs[0].closed).toBe(true);
+  });
 });

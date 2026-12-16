@@ -1055,6 +1055,13 @@ For each host + browser pair, the relay's strategy engine:
    - `predict_host_ports`: host is behind `symmetric_sequential` NAT.
    - `predict_browser_ports`: host is restricted cone and browser is suspected
      or observed symmetric NAT.
+   - `birthday_punch`: once initial dual-stack WebRTC fails between a
+     restricted-cone host (`port_restricted` / `address_restricted`) and a
+     symmetric NAT4 browser, escalates to Tailscale-inspired IPv4 Birthday
+     Paradox hole punching (browser opens a lightweight pool of ICE-only
+     PeerConnections aimed at the host's single STUN-mapped UDP socket while
+     the host sprays paced NAT3 pinholes and bridges the first colliding tuple
+     to a local WebRTC endpoint).
    - `skip_hopeless`: both peers are behind `symmetric_random` NAT with no UPnP,
      open IPv6, or TURN; both sides skip WebRTC immediately and report
      `fallbackReason: "dual_random_symmetric"` (`fatal: true`).
@@ -1087,10 +1094,12 @@ exchange Trickle ICE messages over the relay WebSocket:
 }
 ```
 
-`signal` is one of four discriminated payloads: `{ "kind": "offer", "sdp" }`,
+`signal` is a discriminated payload: `{ "kind": "offer", "sdp" }`,
 `{ "kind": "answer", "sdp" }`, `{ "kind": "candidate", "candidate", "sdpMid"?,
-"sdpMLineIndex"? }`, or `{ "kind": "end_of_candidates" }`. Host-originated
-signals also carry `clientId` / `streamId` on the host-relay hop.
+"sdpMLineIndex"? }`, `{ "kind": "end_of_candidates" }`, or (under
+`birthday_punch`) `{ "kind": "birthday_host_ready", ... }`,
+`{ "kind": "birthday_offers", ... }`, and `{ "kind": "birthday_winner", "ufrag" }`.
+Host-originated signals also carry `clientId` / `streamId` on the host-relay hop.
 
 - **Strict validation & Fake-IP filtering**: The relay and both peers require
   active matching `sessionId` and `attemptId`, enforce size ceilings

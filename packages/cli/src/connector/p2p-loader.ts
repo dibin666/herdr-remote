@@ -21,15 +21,20 @@ import {
   sanitizeClipboardText,
   sanitizeOpenLinkUrl,
 } from 'herdr-remote-relay/protocol';
-import type { RTCPeerConnection as WeriftPeerConnection } from 'werift';
+import type {
+  RTCDtlsTransport as WeriftDtlsTransport,
+  RTCPeerConnection as WeriftPeerConnection,
+} from 'werift';
 
 const DIRECT_PORT_RANGE_SPAN = 63;
 const MAX_PORT = 65_535;
 
 type WeriftPeerConnectionCtor = typeof WeriftPeerConnection;
+type WeriftDtlsTransportCtor = typeof WeriftDtlsTransport;
 
 export interface WeriftModule {
   RTCPeerConnection: WeriftPeerConnectionCtor;
+  RTCDtlsTransport?: Pick<WeriftDtlsTransportCtor, 'generateCertificate'>;
 }
 
 let cachedModule: WeriftModule | null | undefined;
@@ -79,7 +84,10 @@ export async function loadWeriftModule(
       cachedModule = null;
       return null;
     }
-    cachedModule = { RTCPeerConnection: api.RTCPeerConnection };
+    cachedModule = {
+      RTCPeerConnection: api.RTCPeerConnection,
+      ...(api.RTCDtlsTransport ? { RTCDtlsTransport: api.RTCDtlsTransport } : {}),
+    };
     return cachedModule;
   } catch (error) {
     process.stderr.write(
