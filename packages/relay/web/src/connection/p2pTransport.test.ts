@@ -13,10 +13,10 @@ import {
   chunkP2pFrame,
   encodeP2pBinary,
   encodeP2pJson,
+  extractWebRtcStats,
 } from '@protocol/p2p';
 import { type MockRTCDataChannel, MockRTCPeerConnection, type MockWebSocket } from '@/test/setup';
 import { HerdrClientAdapter } from './clientAdapter';
-import { extractWebRtcStats } from './webrtcStats';
 
 function latestSocket(): MockWebSocket {
   const list = (globalThis as unknown as { __webSocketInstances: MockWebSocket[] })

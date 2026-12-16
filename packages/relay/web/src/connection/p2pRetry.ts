@@ -21,10 +21,6 @@ export class P2pRetryController {
 
   constructor(private readonly callbacks: P2pRetryCallbacks) {}
 
-  public isFatalBlocked(): boolean {
-    return this.fatalBlocked;
-  }
-
   public setFatalBlocked(blocked: boolean): void {
     this.fatalBlocked = blocked;
     if (blocked) this.clearBackoffTimer();

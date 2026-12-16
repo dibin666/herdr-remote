@@ -5,14 +5,14 @@ import {
   type DecodedP2pFrame,
   type IceServerConfig,
   P2P_DC_LABEL,
+  P2pDataChannelBridge,
   type P2pFallbackReason,
   type P2pSignalPayload,
   type P2pTransportDetails,
   extractCandidateIp,
+  extractWebRtcStats,
   isBlockedCandidateIp,
 } from '@protocol/p2p';
-import { BrowserDataChannelBridge } from './webrtcChannel';
-import { extractWebRtcStats } from './webrtcStats';
 
 /** Cap remote candidates buffered before `setRemoteDescription` finishes. */
 const MAX_PENDING_REMOTE_CANDIDATES = 256;
@@ -58,7 +58,7 @@ function isBlockingError(err: unknown): boolean {
 }
 
 export class WebRtcPeerSession {
-  private readonly channel: BrowserDataChannelBridge;
+  private readonly channel: P2pDataChannelBridge;
   private pc: RTCPeerConnection | null = null;
   private closed = false;
   private rawLocalCandidates = 0;
@@ -75,19 +75,22 @@ export class WebRtcPeerSession {
     private readonly iceServers: IceServerConfig[],
     private readonly callbacks: WebRtcPeerCallbacks,
   ) {
-    this.channel = new BrowserDataChannelBridge({
-      onOpen: () => {
-        if (this.closed) return;
-        this.clearDisconnectGrace();
-        this.callbacks.onChannelOpen();
+    this.channel = new P2pDataChannelBridge(
+      {
+        onOpen: () => {
+          if (this.closed) return;
+          this.clearDisconnectGrace();
+          this.callbacks.onChannelOpen();
+        },
+        onFrame: (frame) => {
+          if (!this.closed) this.callbacks.onFrame(frame);
+        },
+        onClose: (wasOpen) => {
+          if (!this.closed) this.fail(wasOpen ? 'disconnected' : 'ice_failed');
+        },
       },
-      onFrame: (frame) => {
-        if (!this.closed) this.callbacks.onFrame(frame);
-      },
-      onDown: (wasOpen) => {
-        if (!this.closed) this.fail(wasOpen ? 'disconnected' : 'ice_failed');
-      },
-    });
+      { setArrayBufferBinaryType: true },
+    );
   }
 
   public async start(): Promise<void> {

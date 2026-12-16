@@ -8,12 +8,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  DEFAULT_ICE_SERVERS,
-  type IceServerConfig,
-  P2P_CONNECT_TIMEOUT_MS,
-  sanitizeIceServers,
-} from './protocol/p2p.js';
+import { DEFAULT_ICE_SERVERS, type IceServerConfig, sanitizeIceServers } from './protocol/p2p.js';
 import {
   MAX_PORT,
   type RelayConfigDraft,
@@ -55,7 +50,6 @@ export interface RelayConfig {
     hostReconnectGraceMs: number;
     /** Null means automatic: enabled in remote mode, off in local mode. */
     p2pEnabled: boolean | null;
-    p2pConnectTimeoutMs: number;
     iceServers: IceServerConfig[];
     /** Built-in UDP STUN server port; 0 disables it. */
     stunPort: number;
@@ -119,7 +113,6 @@ const DEFAULTS: RelayConfig = {
     trustProxy: false,
     hostReconnectGraceMs: 30_000,
     p2pEnabled: null,
-    p2pConnectTimeoutMs: P2P_CONNECT_TIMEOUT_MS,
     iceServers: [...DEFAULT_ICE_SERVERS],
     stunPort: 0,
     stunBind: '',
@@ -227,7 +220,6 @@ function validate(config: RelayConfigDraft): RelayConfig {
   );
   r.p2pEnabled =
     r.p2pEnabled === null || r.p2pEnabled === undefined ? null : parseBoolean(r.p2pEnabled, null);
-  r.p2pConnectTimeoutMs = parseInteger(r.p2pConnectTimeoutMs, dr.p2pConnectTimeoutMs, 500, 15_000);
   r.iceServers = Array.isArray(r.iceServers)
     ? sanitizeIceServers(r.iceServers)
     : [...DEFAULT_ICE_SERVERS];

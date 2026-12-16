@@ -76,7 +76,6 @@ export const en = {
     scopeStun: 'STUN',
     scopeTcp: 'ICE-TCP',
     scopeTurn: 'TURN',
-    scopeCustom: 'Custom',
     candidateHost: 'host',
     candidateSrflx: 'srflx',
     candidatePrflx: 'prflx',

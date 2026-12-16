@@ -31,7 +31,6 @@ Options:
   --max-buffered-bytes <n>   Max queued bytes per browser (default 4194304)
   --host-reconnect-grace-ms <n> Grace period for host handoff (default 30000)
   --p2p-enabled <bool>       Enable direct WebRTC P2P coordination (RELAY_P2P_ENABLED)
-  --p2p-connect-timeout-ms <n> Legacy direct timeout option (default 2500)
   --ice-servers <list|json>  Companion STUN/ICE servers (RELAY_ICE_SERVERS)
   --stun-port <number>       Built-in UDP STUN port, 0 disables (RELAY_STUN_PORT)
   --stun-bind <address>      Built-in STUN bind address (RELAY_STUN_BIND)

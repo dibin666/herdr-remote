@@ -17,8 +17,6 @@ export const P2P_MAX_MESSAGE_BYTES = 8 * 1024 * 1024;
 /** Five-byte length-prefixed frame header: 1-byte kind + 4-byte uint32 BE length. */
 export const P2P_FRAME_HEADER_BYTES = 5;
 
-/** Legacy direct-connect timeout option kept for relay config compatibility. */
-export const P2P_CONNECT_TIMEOUT_MS = 2_500;
 /** Default ceiling for one background WebRTC ICE + DTLS negotiation attempt. */
 export const P2P_ICE_TIMEOUT_MS = 15_000;
 /** Extended ceiling for Birthday Paradox IPv4 multi-wave punching attempts. */
@@ -31,7 +29,6 @@ export const P2P_MAX_PROBE_CANDIDATES = 8;
 export const P2P_MAX_SDP_BYTES = 65_536;
 export const P2P_MAX_CANDIDATE_BYTES = 1_024;
 export const P2P_MAX_MID_LENGTH = 64;
-export const P2P_MAX_REASON_LENGTH = 64;
 export const P2P_MAX_RTT_MS = 60_000;
 
 export interface IceServerConfig {
@@ -77,7 +74,7 @@ export const P2P_NAT_TYPES = [
 
 export type P2pNatType = (typeof P2P_NAT_TYPES)[number];
 
-export const P2P_SCOPES = ['custom', 'lan', 'vpn', 'ipv6', 'upnp', 'stun', 'tcp', 'turn'] as const;
+export const P2P_SCOPES = ['lan', 'vpn', 'ipv6', 'upnp', 'stun', 'tcp', 'turn'] as const;
 
 export type P2pScope = (typeof P2P_SCOPES)[number];
 
@@ -204,8 +201,6 @@ export interface HostP2pSessionParams {
   sessionId: string;
   attemptId: string;
   token: string;
-  clientIp?: string;
-  clientRttMs?: number;
   iceServers: IceServerConfig[];
   startDelayMs?: number;
   strategy: P2pStrategy;

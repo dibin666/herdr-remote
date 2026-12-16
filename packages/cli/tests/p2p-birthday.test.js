@@ -166,7 +166,7 @@ test('BirthdayHostSession catches a colliding probe out of 8 sockets and opens r
   await hostReadyPromise;
   assert.equal(hostReadySignal.kind, 'birthday_host_ready');
 
-  // Give host all 8 browser probes + exact observedPort matching natGatePort (port-preserving sniper)
+  // Give host all 8 browser probes + observedPort matching natGatePort
   session.handleRemoteSignal({
     kind: 'birthday_offers',
     clientIp: '127.0.0.1',

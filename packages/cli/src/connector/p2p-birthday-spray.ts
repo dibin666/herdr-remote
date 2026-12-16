@@ -11,7 +11,7 @@ import {
   isBlockedCandidateIp,
 } from 'herdr-remote-relay/protocol';
 import { normalizeIp } from './nat/interface-filter.js';
-import { sendStunRequest } from './nat/stun-transport.js';
+import { parseStunUrl, sendStunRequest } from './nat/stun-transport.js';
 import { extractStunUrls } from './p2p-autonat.js';
 
 const STUN_MAGIC_COOKIE = 0x2112a442;
@@ -190,15 +190,6 @@ function bindUdpSocket(socket: dgram.Socket, ip: string): Promise<void> {
   });
 }
 
-function parseStunHostPort(url: string): { host: string; port: number } | null {
-  const match = /^stun:(?:\[([^\]]+)\]|([^:?/]+))(?::(\d+))?/i.exec(url.trim());
-  if (!match) return null;
-  const host = match[1] || match[2];
-  const port = match[3] ? Number.parseInt(match[3], 10) : 3_478;
-  if (!host || !Number.isInteger(port) || port < 1 || port > MAX_PORT) return null;
-  return { host, port };
-}
-
 async function resolveIpv4StunEndpoint(
   host: string,
   allowLoopback: boolean,
@@ -238,7 +229,7 @@ async function discoverSocketExternalIpv4(
 
   for (const url of urls) {
     if (params.isClosed() || tried >= MAX_STUN_DISCOVERY_TARGETS) break;
-    const parsed = parseStunHostPort(url);
+    const parsed = parseStunUrl(url);
     if (!parsed) continue;
     const key = `${parsed.host.toLowerCase()}:${parsed.port}`;
     if (seen.has(key)) continue;

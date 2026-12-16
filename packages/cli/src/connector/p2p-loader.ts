@@ -64,11 +64,6 @@ export function resolveDirectPortRange(
   return [port, Math.min(port + DIRECT_PORT_RANGE_SPAN, MAX_PORT)];
 }
 
-/** Synchronous availability check for `host_hello` capabilities. */
-export function isDirectTransportAvailable(env: NodeJS.ProcessEnv = process.env): boolean {
-  return isHostP2pEnabled(env);
-}
-
 /** Lazy dynamic import of pure-TS `werift` (bundled directly by esbuild). */
 export async function loadWeriftModule(
   env: NodeJS.ProcessEnv = process.env,

@@ -94,6 +94,7 @@ test('NAT types, scopes, strategies, candidate types, and fatal fallback reasons
     assert.equal(sanitizeP2pScope(scope), scope);
   }
   assert.equal(sanitizeP2pScope('quic'), undefined);
+  assert.equal(sanitizeP2pScope('custom'), undefined);
 
   assert.equal(sanitizeP2pProtocol('udp'), 'udp');
   assert.equal(sanitizeP2pProtocol('tcp'), 'tcp');
@@ -609,7 +610,10 @@ test('browser-safe protocol modules contain zero Node Buffer or node: imports', 
   const browserSafeFiles = [
     'p2p.ts',
     'p2p-birthday.ts',
+    'p2p-channel.ts',
+    'p2p-framing.ts',
     'p2p-ip.ts',
+    'p2p-stats.ts',
     'p2p-types.ts',
     'p2p-signal.ts',
     'messages.ts',

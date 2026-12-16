@@ -54,8 +54,6 @@ function formatScope(scope: P2pScope, t: Translate): string {
       return t('transport.scopeTcp');
     case 'turn':
       return t('transport.scopeTurn');
-    case 'custom':
-      return t('transport.scopeCustom');
   }
 }
 

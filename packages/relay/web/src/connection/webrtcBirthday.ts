@@ -10,10 +10,12 @@ import {
   type BirthdayPeerCredentials,
   type IceServerConfig,
   P2P_BIRTHDAY_MAX_PEERS,
+  P2pDataChannelBridge,
   type P2pFallbackReason,
   type P2pSignalPayload,
   type P2pTransportDetails,
   buildBirthdayAnswerSdp,
+  extractWebRtcStats,
 } from '@protocol/p2p';
 import {
   type BirthdayProbeEntry,
@@ -22,9 +24,7 @@ import {
   createBirthdayProbePool,
   discoverBrowserDirectIpv4,
 } from './webrtcBirthdayProbe';
-import { BrowserDataChannelBridge } from './webrtcChannel';
 import type { BrowserRtcPeerConnectionCtor, WebRtcPeerCallbacks } from './webrtcDial';
-import { extractWebRtcStats } from './webrtcStats';
 
 const CHROME_PROBE_COUNT = 72;
 const SAFARI_PROBE_COUNT = 32;
@@ -47,7 +47,7 @@ function isWinningIceState(pc: RTCPeerConnection): boolean {
 }
 
 export class BirthdayPeerSession {
-  private readonly channel: BrowserDataChannelBridge;
+  private readonly channel: P2pDataChannelBridge;
   private closed = false;
   private rawLocalCandidates = 0;
   private gatheringDone = false;
@@ -66,19 +66,22 @@ export class BirthdayPeerSession {
     private readonly callbacks: WebRtcPeerCallbacks,
     private readonly probeCount = defaultProbeCount(),
   ) {
-    this.channel = new BrowserDataChannelBridge({
-      onOpen: () => {
-        if (this.closed) return;
-        this.clearDisconnectGrace();
-        this.callbacks.onChannelOpen();
+    this.channel = new P2pDataChannelBridge(
+      {
+        onOpen: () => {
+          if (this.closed) return;
+          this.clearDisconnectGrace();
+          this.callbacks.onChannelOpen();
+        },
+        onFrame: (frame) => {
+          if (!this.closed) this.callbacks.onFrame(frame);
+        },
+        onClose: (wasOpen) => {
+          if (!this.closed) this.fail(wasOpen ? 'disconnected' : 'ice_failed');
+        },
       },
-      onFrame: (frame) => {
-        if (!this.closed) this.callbacks.onFrame(frame);
-      },
-      onDown: (wasOpen) => {
-        if (!this.closed) this.fail(wasOpen ? 'disconnected' : 'ice_failed');
-      },
-    });
+      { setArrayBufferBinaryType: true },
+    );
   }
 
   public async start(): Promise<void> {

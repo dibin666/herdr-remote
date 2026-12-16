@@ -388,9 +388,6 @@ export class P2pTransport {
         (!msg.attemptId || msg.attemptId === bootstrap.attemptId)
       ) {
         this.channelAuthenticated = true;
-        if (this.mode !== 'direct' && !bootstrap.relayFirst) {
-          this.activateDirect(bootstrap.sessionId, bootstrap.attemptId);
-        }
       }
       return;
     }

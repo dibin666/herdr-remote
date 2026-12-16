@@ -109,7 +109,6 @@ A systemd unit is included: see `deploy/systemd/` in the package.
 | `RELAY_MAX_BUFFERED_BYTES_PER_CLIENT` | `4194304` | Per-browser send queue limit; only slow clients are dropped |
 | `RELAY_HOST_RECONNECT_GRACE_MS` | `30000` | Grace period for reconnecting a host while preserving authorized browsers |
 | `RELAY_P2P_ENABLED` | `1` in `remote`, `0` in `local` | Coordinate background WebRTC P2P upgrades while terminal I/O starts immediately over WSS |
-| `RELAY_P2P_CONNECT_TIMEOUT_MS` | `2500` | Legacy direct-connect timeout option kept for compatibility |
 | `RELAY_ICE_SERVERS` | Curated domestic + global STUN pool | Companion STUN/ICE servers (comma-separated URLs or JSON array; empty disables public STUN) |
 | `RELAY_STUN_PORT` | `0` *(disabled)* | Optional built-in dual-stack RFC 5389/5780 UDP STUN port (e.g. `3478`) |
 | `RELAY_STUN_ALT_PORT` | `RELAY_STUN_PORT + 1` *(auto)* | Secondary UDP STUN port for RFC 5780 Change-Port NAT classification (e.g. `3479`; `0` disables) |

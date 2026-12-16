@@ -983,32 +983,6 @@ test('WSS-first ordering sends session_start before ready, forwards Trickle ICE 
   assert.equal(upnpStatus.clients[0].p2pScope, 'upnp');
   assert.equal(upnpStatus.clients[0].p2pRttMs, 18);
 
-  // Host can update to 'custom' (authoritative), and browser 'stun' preserves 'custom'.
-  const customStateP = nextJson(clientWs, (m) => m.type === 'p2p_state' && m.scope === 'custom');
-  hostWs.send(
-    JSON.stringify({
-      type: 'p2p_report',
-      clientId: sessionStart.streamId,
-      streamId: sessionStart.streamId,
-      sessionId,
-      attemptId,
-      mode: 'direct',
-      scope: 'custom',
-    }),
-  );
-  await customStateP;
-  const customPreservedP = nextJson(hostWs, (m) => m.type === 'p2p_state' && m.mode === 'direct');
-  clientWs.send(
-    JSON.stringify({
-      type: 'p2p_report',
-      sessionId,
-      attemptId,
-      mode: 'direct',
-      scope: 'stun',
-    }),
-  );
-  assert.equal((await customPreservedP).scope, 'custom');
-
   // Host p2p_report -> pushes p2p_state to browser.
   const browserStateP = nextJson(clientWs, (m) => m.type === 'p2p_state');
   hostWs.send(
@@ -1138,7 +1112,6 @@ test('relay propagates RTT/2 startDelayMs, selects skip_hopeless on dual random 
   assert.equal(retryReady.p2p.strategy, 'skip_hopeless');
   assert.equal(prepare.startDelayMs, 60);
   assert.equal(retryReady.p2p.startDelayMs, undefined);
-  assert.equal(prepare.clientRttMs, 140);
 });
 
 test('local relay mode disables WebRTC P2P and reports transportMode=local', async (t) => {

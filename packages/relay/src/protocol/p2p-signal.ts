@@ -20,7 +20,6 @@ import {
   P2P_MAX_ICE_SERVERS,
   P2P_MAX_MID_LENGTH,
   P2P_MAX_PROBE_CANDIDATES,
-  P2P_MAX_REASON_LENGTH,
   P2P_MAX_RTT_MS,
   P2P_MAX_SDP_BYTES,
   P2P_NAT_TYPES,
@@ -118,12 +117,6 @@ export function isP2pFatalFallbackReason(value: unknown): boolean {
 
 export function sanitizeP2pStateMode(value: unknown): P2pStateMode | undefined {
   return isOneOf(P2P_STATE_MODES, value) ? value : undefined;
-}
-
-export function sanitizeP2pReason(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const cleaned = value.trim().slice(0, P2P_MAX_REASON_LENGTH);
-  return cleaned || undefined;
 }
 
 // ---------------------------------------------------------------------------

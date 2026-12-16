@@ -9,22 +9,19 @@ import {
   type HostP2pSessionParams,
   P2P_DC_LABEL,
   P2P_ICE_TIMEOUT_MS,
+  P2pDataChannelBridge,
   type P2pFallbackReason,
   type P2pNatType,
   type P2pSignalPayload,
   type P2pTransportDetails,
   extractCandidateIp,
+  extractWebRtcStats,
   getIpFamily,
   isBlockedCandidateIp,
 } from 'herdr-remote-relay/protocol';
 import type { RTCPeerConnection as WeriftPc } from 'werift';
-import { P2pDataChannelBridge } from './p2p-datachannel.js';
 import type { HostP2pContext } from './p2p-endpoint-host.js';
-import {
-  HostCandidateEnhancer,
-  extractHostWebRtcStats,
-  mergeHostIceServers,
-} from './p2p-ice-helpers.js';
+import { HostCandidateEnhancer, mergeHostIceServers } from './p2p-ice-helpers.js';
 import type { WeriftModule } from './p2p-loader.js';
 import {
   P2pPinholeWarmer,
@@ -62,7 +59,7 @@ interface QueuedRemoteCandidate {
 
 export class WebRtcHostSession {
   private pc: WeriftPc | null = null;
-  private readonly channel: P2pDataChannelBridge;
+  private readonly channel: P2pDataChannelBridge<Buffer>;
   private readonly enhancer: HostCandidateEnhancer;
   private readonly warmer: P2pPinholeWarmer;
   private closed = false;
@@ -88,24 +85,27 @@ export class WebRtcHostSession {
     private readonly callbacks: WebRtcHostCallbacks,
     private readonly options: WebRtcHostSessionOptions = {},
   ) {
-    this.channel = new P2pDataChannelBridge({
-      onOpen: () => {
-        if (this.closed) return;
-        this.warmer.stop();
-        if (this.iceTimeoutTimer) {
-          clearTimeout(this.iceTimeoutTimer);
-          this.iceTimeoutTimer = null;
-        }
-        this.clearDisconnectGrace();
-        this.callbacks.onChannelOpen();
+    this.channel = new P2pDataChannelBridge<Buffer>(
+      {
+        onOpen: () => {
+          if (this.closed) return;
+          this.warmer.stop();
+          if (this.iceTimeoutTimer) {
+            clearTimeout(this.iceTimeoutTimer);
+            this.iceTimeoutTimer = null;
+          }
+          this.clearDisconnectGrace();
+          this.callbacks.onChannelOpen();
+        },
+        onFrame: (frame) => {
+          if (!this.closed) this.callbacks.onFrame(frame);
+        },
+        onClose: (wasOpen) => {
+          if (!this.closed) this.fail(wasOpen ? 'disconnected' : 'ice_failed');
+        },
       },
-      onFrame: (frame) => {
-        if (!this.closed) this.callbacks.onFrame(frame);
-      },
-      onClose: (wasOpen) => {
-        if (!this.closed) this.fail(wasOpen ? 'disconnected' : 'ice_failed');
-      },
-    });
+      { toSendPayload: (chunk) => Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) },
+    );
     this.enhancer = new HostCandidateEnhancer(params, hostContext, {
       isClosed: () => this.closed,
       onLocalSignal: (signal) => {
@@ -189,7 +189,7 @@ export class WebRtcHostSession {
 
   async getTransportDetails(): Promise<Partial<P2pTransportDetails>> {
     if (this.closed || !this.pc) return {};
-    return extractHostWebRtcStats(this.pc, this.enhancer.mappedPorts);
+    return extractWebRtcStats(this.pc, { mappedPorts: this.enhancer.mappedPorts });
   }
 
   close(): void {

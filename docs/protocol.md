@@ -1038,8 +1038,7 @@ to the browser** (and sends `p2p_prepare` to the host strictly before
 once the host has reported `host_p2p_status` with `ready: true`:
 
 - **Relay → Host (`session_start.p2p` / `p2p_prepare`)**:
-  `{ sessionId, attemptId, token, clientIp?, clientRttMs?, iceServers,
-  startDelayMs?, strategy }`.
+  `{ sessionId, attemptId, token, iceServers, startDelayMs?, strategy }`.
 - **Relay → Browser (`ready.p2p` / `session_restarted.p2p` / `p2p_retry_ready`)**:
   `{ enabled: true, attemptId, sessionId, token, iceServers, startDelayMs?,
   strategy, hostNatType?, relayFirst: true }`.
@@ -1070,9 +1069,10 @@ For each host + browser pair, the relay's strategy engine:
    back by `|browserRtt - hostRtt| / 2` (capped at `250 ms`) so both peers send
    initial ICE checks at roughly the same instant.
 3. **Curates `iceServers`** (up to `P2P_MAX_ICE_SERVERS = 8`): relay primary +
-   secondary STUN ports (and alt IP if configured), 1–2 fast companion STUNs
-   (up to 4 when built-in STUN is off), plus freshly minted ephemeral HMAC-SHA1
-   TURN REST credentials when `RELAY_TURN_URLS` and `RELAY_TURN_SECRET` are set.
+   secondary STUN ports (and alt IP if configured), up to 4 balanced companion
+   STUNs (up to 6 when built-in STUN is off), plus freshly minted ephemeral
+   HMAC-SHA1 TURN REST credentials when `RELAY_TURN_URLS` and
+   `RELAY_TURN_SECRET` are set.
 
 ### 3. Bidirectional Trickle ICE (`p2p_signal`) & host NAT traversal
 
@@ -1123,11 +1123,11 @@ Host-originated signals also carry `clientId` / `streamId` on the host-relay hop
   ICE sockets to a 64-port `icePortRange` starting at that port.
 - **Symmetric NAT port-stride prediction**:
   - Under `predict_host_ports` (or `symmetric_sequential` host NAT), the host
-    trickles up to 10 predicted local `srflx` candidates derived from its
+    trickles up to 20 predicted local `srflx` candidates derived from its
     measured `portStride`.
   - When observing 2+ browser `srflx` candidates across distinct STUN servers,
     the host classifies browser NAT behavior and, for `symmetric_sequential`,
-    injects up to 24 predicted remote candidates into `werift` while withholding
+    injects up to 32 predicted remote candidates into `werift` while withholding
     the remote `end_of_candidates` (`null`) marker until predictions are added
     (RFC 8838).
 
@@ -1193,8 +1193,8 @@ and report state changes to the relay with `p2p_report`:
 }
 ```
 
-The relay sanitizes and merges reports (preserving authoritative host scopes
-such as `upnp` / `custom`), updates `/api/status` and `/api/admin/status`
+The relay sanitizes and merges reports (preserving authoritative host `upnp`
+scope), updates `/api/status` and `/api/admin/status`
 (`HostInfo.p2p*` and `ConnectedClientInfo.p2p*`), feeds its NAT observation
 cache, and mirrors the reconciled state to the other peer as `p2p_state`.
 

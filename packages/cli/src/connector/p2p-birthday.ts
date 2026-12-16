@@ -8,10 +8,12 @@ import {
   type HostP2pSessionParams,
   P2P_BIRTHDAY_ICE_TIMEOUT_MS,
   P2P_DC_LABEL,
+  P2pDataChannelBridge,
   type P2pFallbackReason,
   type P2pSignalPayload,
   type P2pTransportDetails,
   buildBirthdayOfferSdp,
+  extractWebRtcStats,
   getIpFamily,
   isBlockedCandidateIp,
 } from 'herdr-remote-relay/protocol';
@@ -26,9 +28,7 @@ import {
   randomIceToken,
   startBirthdaySpraySchedule,
 } from './p2p-birthday-spray.js';
-import { P2pDataChannelBridge } from './p2p-datachannel.js';
 import type { HostP2pContext } from './p2p-endpoint-host.js';
-import { extractHostWebRtcStats } from './p2p-ice-helpers.js';
 import type { WeriftModule } from './p2p-loader.js';
 import type { WebRtcHostCallbacks } from './p2p-webrtc.js';
 
@@ -65,7 +65,7 @@ interface BirthdayWinner {
 }
 
 export class BirthdayHostSession {
-  private readonly channel: P2pDataChannelBridge;
+  private readonly channel: P2pDataChannelBridge<Buffer>;
   private closed = false;
   private started = false;
   private sHost: dgram.Socket | null = null;
@@ -96,15 +96,18 @@ export class BirthdayHostSession {
     private readonly callbacks: WebRtcHostCallbacks,
     private readonly options: BirthdayHostSessionOptions = {},
   ) {
-    this.channel = new P2pDataChannelBridge({
-      onOpen: () => {
-        if (this.closed) return;
-        this.clearTimers();
-        this.callbacks.onChannelOpen();
+    this.channel = new P2pDataChannelBridge<Buffer>(
+      {
+        onOpen: () => {
+          if (this.closed) return;
+          this.clearTimers();
+          this.callbacks.onChannelOpen();
+        },
+        onFrame: (frame) => !this.closed && this.callbacks.onFrame(frame),
+        onClose: (wasOpen) => !this.closed && this.fail(wasOpen ? 'disconnected' : 'ice_failed'),
       },
-      onFrame: (frame) => !this.closed && this.callbacks.onFrame(frame),
-      onClose: (wasOpen) => !this.closed && this.fail(wasOpen ? 'disconnected' : 'ice_failed'),
-    });
+      { toSendPayload: (chunk) => Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) },
+    );
   }
 
   start(): void {
@@ -136,7 +139,7 @@ export class BirthdayHostSession {
 
   async getTransportDetails(): Promise<Partial<P2pTransportDetails>> {
     if (this.closed) return {};
-    const stats = this.hostPc ? await extractHostWebRtcStats(this.hostPc, new Set()) : {};
+    const stats = this.hostPc ? await extractWebRtcStats(this.hostPc) : {};
     return {
       protocol: 'udp',
       ipFamily: 'ipv4',

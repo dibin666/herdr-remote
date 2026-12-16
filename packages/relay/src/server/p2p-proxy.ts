@@ -117,8 +117,6 @@ export function prepareP2pAttempt(
     sessionId,
     attemptId,
     token,
-    ...(client.ip ? { clientIp: client.ip } : {}),
-    ...(typeof client.wsRttMs === 'number' ? { clientRttMs: client.wsRttMs } : {}),
     iceServers: plan.hostIceServers,
     ...(plan.hostStartDelayMs > 0 ? { startDelayMs: plan.hostStartDelayMs } : {}),
     strategy: plan.strategy,
@@ -404,11 +402,7 @@ function applyP2pReport(
   let details: P2pTransportDetails = baseDetails;
   if (parsed.mode === 'direct') {
     const keepHostScope =
-      origin === 'client' &&
-      wasDirect &&
-      (prev?.scope === 'upnp' || prev?.scope === 'custom') &&
-      parsed.scope !== 'upnp' &&
-      parsed.scope !== 'custom';
+      origin === 'client' && wasDirect && prev?.scope === 'upnp' && parsed.scope !== 'upnp';
     const scope = keepHostScope
       ? prev.scope
       : (parsed.scope ?? (wasDirect ? prev?.scope : undefined));

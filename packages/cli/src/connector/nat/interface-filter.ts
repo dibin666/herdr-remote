@@ -4,6 +4,7 @@
 
 import net from 'node:net';
 import os from 'node:os';
+import { isBlockedCandidateIp as isProtocolBlockedCandidateIp } from 'herdr-remote-relay/protocol';
 
 export { detectDefaultGateway } from './gateway-detect.js';
 
@@ -145,28 +146,10 @@ function isTailscaleIpv6(ip: string): boolean {
  * link-local (`169.254.0.0/16`, `fe80::/10`), multicast, unspecified, or invalid.
  */
 export function isBlockedCandidateIp(ip: string): boolean {
-  const norm = normalizeIp(ip);
-  const version = net.isIP(norm);
-  if (version === 0) return true;
-
-  if (version === 4) {
-    const v4 = parseIpv4Octets(norm);
-    if (!v4) return true;
-    const [a, b] = v4;
-    if (a === 0 || a === 127 || a >= 224) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 198 && (b === 18 || b === 19)) return true;
-    return false;
-  }
-
-  const v6 = parseIpv6Groups(norm);
-  if (!v6) return true;
-  if (v6.every((g) => g === 0)) return true;
-  if (v6.slice(0, 7).every((g) => g === 0) && v6[7] === 1) return true;
-  if ((v6[0] & 0xffc0) === 0xfe80) return true;
-  if ((v6[0] & 0xff00) === 0xff00) return true;
-  if (v6[0] === 0xfdfe && v6[1] === 0xdcba && v6[2] === 0x9876) return true;
-  return false;
+  return isProtocolBlockedCandidateIp(normalizeIp(ip), {
+    allowLoopback: false,
+    allowMdns: false,
+  });
 }
 
 export function isPublicIpv4(ip: string): boolean {

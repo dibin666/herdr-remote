@@ -1,26 +1,16 @@
 // Host WebRTC ICE helpers: local host candidate parsing, UPnP/PCP/NAT-PMP
 // mapped candidate trickling, Symmetric NAT port-stride prediction tracking,
-// ICE server merging, and nominated pair `RTCStatsReport` extraction.
+// and ICE server merging.
 
 import {
   type HostP2pSessionParams,
   type IceServerConfig,
   P2P_MAX_ICE_SERVERS,
-  P2P_MAX_RTT_MS,
-  type P2pCandidateType,
-  type P2pIpFamily,
   type P2pNatType,
-  type P2pProtocol,
-  type P2pScope,
   type P2pSignalPayload,
-  type P2pTransportDetails,
   getIpFamily,
-  normalizeHostLiteral,
   sanitizeIceServers,
-  sanitizeP2pCandidateType,
-  sanitizeP2pProtocol,
 } from 'herdr-remote-relay/protocol';
-import type { RTCPeerConnection as WeriftPc } from 'werift';
 import { isPrivateIpv4, normalizeIp } from './nat/interface-filter.js';
 import type { PortMapProtocol } from './nat/port-mapper.js';
 import {
@@ -317,119 +307,5 @@ export class HostCandidateEnhancer {
         ...(sdpMLineIndex !== undefined ? { sdpMLineIndex } : {}),
       });
     }
-  }
-}
-
-function inferScope(
-  candidateType: P2pCandidateType | undefined,
-  protocol: P2pProtocol | undefined,
-  ipFamily: P2pIpFamily | undefined,
-  localPort: number | undefined,
-  localAddr: string | undefined,
-  remoteAddr: string | undefined,
-  mappedPorts: ReadonlySet<string>,
-): P2pScope | undefined {
-  if (candidateType === 'relay') return 'turn';
-  if (protocol && localPort && mappedPorts.has(`${protocol}:${localPort}`)) return 'upnp';
-  if (protocol === 'tcp') return 'tcp';
-  const addr = remoteAddr || localAddr;
-  if (ipFamily === 'ipv6') {
-    const norm = addr ? normalizeHostLiteral(addr).toLowerCase() : '';
-    if (/^f[cd][0-9a-f]{2}:/.test(norm)) return 'vpn';
-    return 'ipv6';
-  }
-  if (candidateType === 'host' && addr) {
-    const norm = normalizeIp(addr);
-    const parts = norm.split('.').map(Number);
-    if (parts.length === 4 && parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return 'vpn';
-    if (isPrivateIpv4(norm)) return 'lan';
-  }
-  if (candidateType || protocol) return 'stun';
-  return undefined;
-}
-
-export async function extractHostWebRtcStats(
-  pc: WeriftPc,
-  mappedPorts: ReadonlySet<string>,
-): Promise<Partial<P2pTransportDetails>> {
-  if (typeof pc.getStats !== 'function') return {};
-  try {
-    const report = await pc.getStats();
-    const byId = new Map<string, Record<string, unknown>>();
-    report.forEach((stat: unknown) => {
-      if (!stat || typeof stat !== 'object') return;
-      const rec = stat as Record<string, unknown>;
-      if (typeof rec.id === 'string') byId.set(rec.id, rec);
-    });
-
-    let pair: Record<string, unknown> | undefined;
-    for (const stat of byId.values()) {
-      if (stat.type === 'transport' && typeof stat.selectedCandidatePairId === 'string') {
-        pair = byId.get(stat.selectedCandidatePairId);
-        if (pair) break;
-      }
-    }
-    if (!pair) {
-      for (const stat of byId.values()) {
-        if (
-          stat.type === 'candidate-pair' &&
-          stat.nominated === true &&
-          stat.state === 'succeeded'
-        ) {
-          pair = stat;
-          break;
-        }
-      }
-    }
-    if (!pair) return {};
-
-    const local =
-      typeof pair.localCandidateId === 'string' ? byId.get(pair.localCandidateId) : undefined;
-    const remote =
-      typeof pair.remoteCandidateId === 'string' ? byId.get(pair.remoteCandidateId) : undefined;
-    const protocol =
-      sanitizeP2pProtocol(String(local?.protocol ?? '').toLowerCase()) ??
-      sanitizeP2pProtocol(String(remote?.protocol ?? '').toLowerCase());
-    const localAddr = typeof local?.address === 'string' ? local.address : undefined;
-    const remoteAddr = typeof remote?.address === 'string' ? remote.address : undefined;
-    const localPort = typeof local?.port === 'number' ? local.port : undefined;
-    const ipFamily =
-      (remoteAddr && getIpFamily(remoteAddr)) || (localAddr && getIpFamily(localAddr)) || undefined;
-    const localType = sanitizeP2pCandidateType(local?.candidateType);
-    const remoteType = sanitizeP2pCandidateType(remote?.candidateType);
-    const candidateType =
-      localType === 'relay' || remoteType === 'relay'
-        ? 'relay'
-        : localType === 'prflx' || remoteType === 'prflx'
-          ? 'prflx'
-          : localType === 'srflx' || remoteType === 'srflx'
-            ? 'srflx'
-            : (localType ?? remoteType);
-    const scope = inferScope(
-      candidateType,
-      protocol,
-      ipFamily,
-      localPort,
-      localAddr,
-      remoteAddr,
-      mappedPorts,
-    );
-
-    const details: Partial<P2pTransportDetails> = {};
-    if (scope) details.scope = scope;
-    if (protocol) details.protocol = protocol;
-    if (ipFamily) details.ipFamily = ipFamily;
-    if (candidateType) details.candidateType = candidateType;
-    if (
-      typeof pair.currentRoundTripTime === 'number' &&
-      Number.isFinite(pair.currentRoundTripTime)
-    ) {
-      const rttMs = Math.round(pair.currentRoundTripTime * 1_000);
-      if (rttMs >= 0 && rttMs <= P2P_MAX_RTT_MS) details.rttMs = rttMs;
-    }
-    return details;
-  } catch {
-    // Stats inspection is best-effort telemetry; never disrupt an active DataChannel.
-    return {};
   }
 }

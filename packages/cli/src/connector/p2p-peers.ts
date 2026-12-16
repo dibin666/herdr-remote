@@ -29,7 +29,6 @@ import {
   buildHostP2pFallbackReport,
   consumeP2pHelloAuth,
   createP2pAttemptState,
-  isDirectTransportAvailable,
   isHostP2pEnabled,
   isMatchingCutoverAck,
   loadWeriftModule,
@@ -99,7 +98,7 @@ export class P2pPeers {
     private readonly link: P2pPeersLink,
     options: P2pPeersOptions = {},
   ) {
-    const enabled = options.enabled !== false && isHostP2pEnabled() && isDirectTransportAvailable();
+    const enabled = options.enabled !== false && isHostP2pEnabled();
     this.debugEnabled = options.debug ?? process.env.HERDR_REMOTE_P2P_DEBUG === '1';
     this.weriftLoader =
       options.weriftLoader ?? (enabled ? () => loadWeriftModule() : async () => null);

@@ -105,7 +105,6 @@ Relay 与 `herdr-remote` 一起发布、使用同一个版本号：每个 GitHub
 | `RELAY_MAX_BUFFERED_BYTES_PER_CLIENT` | `4194304` | 单个浏览器最大待发送缓冲，超出仅断开该慢客户端 |
 | `RELAY_HOST_RECONNECT_GRACE_MS` | `30000` | 工作站短暂断线时保留已授权浏览器的宽限时间 |
 | `RELAY_P2P_ENABLED` | `remote` 模式为 `1`，`local` 模式为 `0` | 开启后台 WebRTC P2P 直连升级协调；终端 I/O 始终优先通过 WSS 秒开 |
-| `RELAY_P2P_CONNECT_TIMEOUT_MS` | `2500` | 兼容保留的旧版直连超时配置项 |
 | `RELAY_ICE_SERVERS` | 内置国内外混合 STUN 池 | 伴随 STUN/ICE 列表（逗号分隔 URL 或 JSON 数组；留空则禁用公共 STUN） |
 | `RELAY_STUN_PORT` | `0` *（关闭）* | 可选：内置双栈 RFC 5389/5780 UDP STUN 主端口（如 `3478`） |
 | `RELAY_STUN_ALT_PORT` | `RELAY_STUN_PORT + 1` *（自动）* | 内置 UDP STUN 副端口，用于 RFC 5780 Change-Port NAT 探测（如 `3479`；设为 `0` 可关闭） |

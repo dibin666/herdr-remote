@@ -52,7 +52,7 @@ export interface Ipv6ReachabilityResult {
 }
 
 /** Parse a `stun:host[:port]` or `stun:[ipv6][:port]` URL. */
-function parseStunUrl(raw: string): { url: string; host: string; port: number } | null {
+export function parseStunUrl(raw: string): { url: string; host: string; port: number } | null {
   const trimmed = raw.trim();
   const match = /^stun:(?:\[([^\]]+)\]|([^:?/]+))(?::(\d+))?/i.exec(trimmed);
   if (!match) return null;

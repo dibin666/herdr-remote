@@ -27,6 +27,7 @@ import {
   type ProbedStunServer,
   createProbeResponder,
 } from './nat/stun-probe.js';
+import { parseStunUrl } from './nat/stun-transport.js';
 
 const DEFAULT_PROBE_RESPONDER_TTL_MS = 15_000;
 const DEFAULT_STUN_PORT = 3478;
@@ -80,11 +81,8 @@ export function collectIpv6StunTargets(
     targets.push({ host, port });
   };
   const addUrl = (rawUrl: string) => {
-    const match = /^stun:(?:\[([^\]]+)\]|([^:?/]+))(?::(\d+))?/i.exec(rawUrl.trim());
-    if (!match) return;
-    const port = match[3] ? Number.parseInt(match[3], 10) : DEFAULT_STUN_PORT;
-    if (!Number.isInteger(port) || port < 1 || port > 65_535) return;
-    addTarget(match[1] || match[2], port);
+    const parsed = parseStunUrl(rawUrl);
+    if (parsed) addTarget(parsed.host, parsed.port);
   };
 
   addTarget(config.stunHost, config.stunPort);

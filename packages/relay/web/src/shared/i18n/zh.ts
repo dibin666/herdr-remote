@@ -78,7 +78,6 @@ export const zh: TranslationSchema = {
     scopeStun: 'STUN',
     scopeTcp: 'ICE-TCP',
     scopeTurn: 'TURN',
-    scopeCustom: '自定义',
     candidateHost: 'host',
     candidateSrflx: 'srflx',
     candidatePrflx: 'prflx',

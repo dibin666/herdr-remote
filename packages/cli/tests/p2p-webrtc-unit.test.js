@@ -5,11 +5,11 @@ import {
   P2P_DC_BUFFERED_HIGH_BYTES,
   P2P_DC_BUFFERED_LOW_BYTES,
   P2P_DC_CHUNK_BYTES,
+  P2pDataChannelBridge,
   P2pFrameDecoder,
   encodeP2pBinary,
 } from 'herdr-remote-relay/protocol';
 import { AutoNatProbeManager } from '../src/connector/p2p-autonat.js';
-import { P2pDataChannelBridge } from '../src/connector/p2p-datachannel.js';
 import { DirectEndpointHost } from '../src/connector/p2p-endpoint-host.js';
 import { mergeHostIceServers } from '../src/connector/p2p-ice-helpers.js';
 import { resolveDirectPortRange } from '../src/connector/p2p-loader.js';
