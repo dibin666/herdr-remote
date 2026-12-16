@@ -7,8 +7,11 @@ import {
   type ClientFsDownloadChunkRequestMessage,
   type ClientFsDownloadRequestMessage,
   type ClientFsListRequestMessage,
+  type ClientFsMkdirRequestMessage,
   type ClientFsPreviewRequestMessage,
   type ClientFsRenameRequestMessage,
+  type ClientFsUploadBeginMessage,
+  type ClientFsUploadChunkMessage,
   FS_CWD_MAX_CHARS,
   FS_DOWNLOAD_CHUNK_BYTES,
   FS_DOWNLOAD_MAX_BYTES,
@@ -16,12 +19,15 @@ import {
   FS_LIST_MAX_ENTRIES,
   FS_PREVIEW_MAX_BYTES,
   FS_REQUEST_ID,
+  FS_UPLOAD_CHUNK_BYTES,
+  FS_UPLOAD_MAX_BYTES,
   type FsListEntry,
   type HostFsDownloadChunkMessage,
   type HostFsDownloadReadyMessage,
   type HostFsListResponseMessage,
   type HostFsMutationDoneMessage,
   type HostFsPreviewResponseMessage,
+  type HostFsUploadChunkRequestMessage,
   isFsEntryName,
   isFsListDir,
 } from '../protocol/index.js';
@@ -43,8 +49,14 @@ const FS_LIST_REPEAT_MS = 200;
 /** Transfers a window may hold open at once; older ones stop being fetchable. */
 const MAX_FS_TRANSFERS_PER_CLIENT = 8;
 
+/** Direct directory uploads one window may hold open at once. */
+const MAX_FS_UPLOADS_PER_CLIENT = 4;
+
 /** Base64 of one full chunk, the most an `fs_download_chunk` may carry. */
 const MAX_FS_CHUNK_BASE64 = Math.ceil(FS_DOWNLOAD_CHUNK_BYTES / 3) * 4;
+
+/** Base64 of one full upload slice, the most an `fs_upload_chunk` may carry. */
+const MAX_FS_UPLOAD_CHUNK_BASE64 = Math.ceil(FS_UPLOAD_CHUNK_BYTES / 3) * 4;
 
 function rejectFs(client: RelayClient, code: string, text: string, requestId?: unknown): void {
   jsonSend(client.ws, {
@@ -80,6 +92,28 @@ function fsGate(
   }
   if (typeof requestId !== 'string' || !FS_REQUEST_ID.test(requestId)) return false;
   return true;
+}
+
+/** Directory-write requests also require the `fs_write` capability and controller role. */
+function fsWriteGate(
+  host: RelayHost,
+  client: RelayClient,
+  requestId: unknown,
+): client is RelayClient & { session: { streamId: string } } {
+  if (client.role === 'viewer') {
+    rejectFs(client, 'viewer_mode', 'Viewer mode cannot modify files', requestId);
+    return false;
+  }
+  if (!host.fsWrite) {
+    rejectFs(
+      client,
+      'fs_unsupported',
+      'Host is too old to write files; update herdr-remote',
+      requestId,
+    );
+    return false;
+  }
+  return fsGate(host, client, requestId);
 }
 
 /** The window asks for the listing of its terminal's working directory. */
@@ -273,6 +307,127 @@ export function requestFsDelete(
   });
 }
 
+/** The window wants a new subdirectory created inside the currently listed directory. */
+export function requestFsMkdir(
+  host: RelayHost,
+  client: RelayClient,
+  message: ClientFsMkdirRequestMessage,
+): void {
+  if (!fsWriteGate(host, client, message.requestId)) return;
+  if (!isFsEntryName(message.name)) return;
+  jsonSend(host.ws, {
+    type: 'fs_mkdir_request',
+    clientId: client.session.streamId,
+    streamId: client.session.streamId,
+    requestId: message.requestId,
+    name: message.name,
+  });
+}
+
+/**
+ * `fs_upload_begin`: a window announces a direct file upload into its currently
+ * listed directory. Registers the upload so only slices pulled by the host pass.
+ */
+export function requestFsUploadBegin(
+  host: RelayHost,
+  client: RelayClient,
+  message: ClientFsUploadBeginMessage,
+): void {
+  if (!fsWriteGate(host, client, message.requestId)) return;
+  if (!isFsEntryName(message.name)) return;
+  if (!Number.isSafeInteger(message.size) || message.size < 0) {
+    rejectFs(client, 'fs_upload_failed', 'Invalid upload size', message.requestId);
+    return;
+  }
+  if (message.size > FS_UPLOAD_MAX_BYTES) {
+    rejectFs(client, 'fs_too_large', 'File exceeds 128 MB upload limit', message.requestId);
+    return;
+  }
+  client.fsUploads ||= new Map();
+  if (
+    client.fsUploads.size >= MAX_FS_UPLOADS_PER_CLIENT &&
+    !client.fsUploads.has(message.requestId)
+  ) {
+    rejectFs(client, 'fs_upload_busy', 'Another upload is still in progress', message.requestId);
+    return;
+  }
+  const totalChunks = Math.max(1, Math.ceil(message.size / FS_UPLOAD_CHUNK_BYTES));
+  client.fsUploads.set(message.requestId, { totalChunks, requested: new Set() });
+  jsonSend(host.ws, {
+    type: 'fs_upload_begin',
+    clientId: client.session.streamId,
+    streamId: client.session.streamId,
+    requestId: message.requestId,
+    name: message.name,
+    size: message.size,
+    ...(message.overwrite === true ? { overwrite: true } : {}),
+  });
+}
+
+/** One slice of a direct directory upload, answering the workstation's pull. */
+export function requestFsUploadChunk(
+  host: RelayHost,
+  client: RelayClient,
+  message: ClientFsUploadChunkMessage,
+): void {
+  const upload =
+    typeof message.requestId === 'string' ? client.fsUploads?.get(message.requestId) : undefined;
+  if (!upload || !client.session || !isOpen(host.ws)) return;
+  if (
+    !Number.isInteger(message.index) ||
+    message.index < 0 ||
+    message.index >= upload.totalChunks
+  ) {
+    return;
+  }
+  if (
+    typeof message.dataBase64 !== 'string' ||
+    message.dataBase64.length > MAX_FS_UPLOAD_CHUNK_BASE64
+  ) {
+    client.fsUploads?.delete(message.requestId);
+    rejectFs(client, 'fs_upload_failed', 'Invalid upload slice', message.requestId);
+    return;
+  }
+  // Only slices the workstation asked for cross to it; uninvited or duplicate slices drop.
+  if (!upload.requested.delete(message.index)) return;
+  jsonSend(host.ws, {
+    type: 'fs_upload_chunk',
+    clientId: client.session.streamId,
+    streamId: client.session.streamId,
+    requestId: message.requestId,
+    index: message.index,
+    dataBase64: message.dataBase64,
+  });
+}
+
+/** The workstation asks for one slice of a direct directory upload. */
+export function forwardFsUploadChunkRequest(
+  client: RelayClient,
+  message: HostFsUploadChunkRequestMessage,
+): void {
+  const upload =
+    typeof message.requestId === 'string' ? client.fsUploads?.get(message.requestId) : undefined;
+  if (!upload) return;
+  if (
+    !Number.isInteger(message.index) ||
+    message.index < 0 ||
+    message.index >= upload.totalChunks
+  ) {
+    return;
+  }
+  upload.requested.add(message.index);
+  jsonSend(client.ws, {
+    type: 'fs_upload_chunk_request',
+    requestId: message.requestId,
+    index: message.index,
+  });
+}
+
+/** A finished or failed direct upload stops accepting chunks. */
+export function settleFsUpload(client: RelayClient, requestId: unknown): void {
+  if (typeof requestId === 'string') client.fsUploads?.delete(requestId);
+}
+
 /** The file's text the workstation read for the window. */
 export function forwardFsPreview(client: RelayClient, message: HostFsPreviewResponseMessage): void {
   if (typeof message.requestId !== 'string' || !FS_REQUEST_ID.test(message.requestId)) return;
@@ -286,12 +441,13 @@ export function forwardFsPreview(client: RelayClient, message: HostFsPreviewResp
   });
 }
 
-/** A rename or delete the workstation confirmed. */
+/** A rename, delete, mkdir or direct upload the workstation confirmed. */
 export function forwardFsMutationDone(
   client: RelayClient,
   message: HostFsMutationDoneMessage,
 ): void {
   if (typeof message.requestId !== 'string' || !FS_REQUEST_ID.test(message.requestId)) return;
+  settleFsUpload(client, message.requestId);
   jsonSend(client.ws, { type: 'fs_mutation_done', requestId: message.requestId });
 }
 

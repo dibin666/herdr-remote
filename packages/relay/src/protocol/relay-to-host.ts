@@ -131,12 +131,7 @@ export type RelayToHostMessage =
   | RelayPasteFileMessage
   | RelayPasteFileBeginMessage
   | RelayPasteFileChunkMessage
-  | Fs.RelayFsListRequestMessage
-  | Fs.RelayFsDownloadRequestMessage
-  | Fs.RelayFsDownloadChunkRequestMessage
-  | Fs.RelayFsPreviewRequestMessage
-  | Fs.RelayFsRenameRequestMessage
-  | Fs.RelayFsDeleteRequestMessage
+  | Fs.RelayFsRequestMessage
   | Clipboard.RelayClipboardReadReplyMessage
   | P2p.RelayP2pToHostMessage
   | RelayErrorMessage;

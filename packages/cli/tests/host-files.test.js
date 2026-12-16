@@ -1,10 +1,18 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { HostFiles } from '../src/connector/host-files.js';
-import { FS_DOWNLOAD_CHUNK_BYTES, FS_DOWNLOAD_MAX_BYTES } from 'herdr-remote-relay/protocol';
+import { P2pClientDispatcher } from '../src/connector/p2p-client-dispatch.js';
+import { P2P_DIRECT_HOST_TYPES } from '../src/connector/p2p-loader.js';
+import {
+  FS_DOWNLOAD_CHUNK_BYTES,
+  FS_DOWNLOAD_MAX_BYTES,
+  FS_UPLOAD_CHUNK_BYTES,
+  FS_UPLOAD_MAX_BYTES,
+} from 'herdr-remote-relay/protocol';
 import { tempDir } from './helpers.js';
 
 function makeFiles(directory, overrides = {}) {
@@ -462,4 +470,312 @@ test('concurrent async list calls across streams resolve independently with sort
     resB.entries.map((e) => e.name),
     ['only.txt'],
   );
+});
+
+test('list supports multi-level parent chains like ../..', async (t) => {
+  const directory = tempDir(t, 'host-files-chain-');
+  const deep = path.join(directory, 'a', 'b', 'c');
+  fs.mkdirSync(deep, { recursive: true });
+  const { files, sent } = makeFiles(directory, {
+    requestHerdr: () => Promise.resolve({ pane: { foreground_cwd: deep } }),
+  });
+
+  await files.list('stream-1', 'l1');
+  await files.list('stream-1', 'l2', '../..');
+  const jumped = sent.find((m) => m.requestId === 'l2');
+  assert.equal(jumped.type, 'fs_list_response');
+  assert.equal(jumped.cwd, path.join(directory, 'a'));
+});
+
+test('mkdir creates a directory in the listed dir, updates whitelist, and rejects duplicates', async (t) => {
+  const directory = tempDir(t, 'host-files-mkdir-');
+  fs.writeFileSync(path.join(directory, 'existing.txt'), 'hi');
+  const { files, sent } = makeFiles(directory);
+
+  // Before listing: refused without touching disk.
+  files.mkdir('stream-1', 'mk-0', 'early');
+  assert.equal(sent.find((m) => m.requestId === 'mk-0').code, 'fs_mkdir_failed');
+  assert.ok(!fs.existsSync(path.join(directory, 'early')));
+
+  await files.list('stream-1', 'l1');
+  files.mkdir('stream-1', 'mk-1', 'new-folder');
+  assert.equal(sent.find((m) => m.requestId === 'mk-1').type, 'fs_mutation_done');
+  assert.ok(fs.statSync(path.join(directory, 'new-folder')).isDirectory());
+
+  // Whitelist updated: entering the freshly created folder works immediately.
+  await files.list('stream-1', 'l2', 'new-folder');
+  assert.equal(sent.find((m) => m.requestId === 'l2').cwd, path.join(directory, 'new-folder'));
+
+  // Step back and verify duplicate / traversal rejections.
+  await files.list('stream-1', 'l3', '..');
+  files.mkdir('stream-1', 'mk-dup', 'new-folder');
+  assert.equal(sent.find((m) => m.requestId === 'mk-dup').code, 'fs_exists');
+  files.mkdir('stream-1', 'mk-file', 'existing.txt');
+  assert.equal(sent.find((m) => m.requestId === 'mk-file').code, 'fs_exists');
+
+  for (const bad of ['../escape', 'sub/dir', '.', '..']) {
+    files.mkdir('stream-1', `mk-${bad}`, bad);
+    assert.equal(sent.find((m) => m.requestId === `mk-${bad}`).code, 'fs_mkdir_failed');
+  }
+});
+
+/** Feed every fs_upload_chunk_request emitted for `requestId` from `bytes`. */
+function feedFsUpload(files, sent, streamId, requestId, bytes) {
+  let answered = 0;
+  for (;;) {
+    const pulls = sent.filter(
+      (m) => m.type === 'fs_upload_chunk_request' && m.requestId === requestId,
+    );
+    if (pulls.length <= answered) break;
+    const pull = pulls[answered];
+    const offset = pull.index * FS_UPLOAD_CHUNK_BYTES;
+    const slice = bytes.subarray(offset, Math.min(bytes.length, offset + FS_UPLOAD_CHUNK_BYTES));
+    files.handle(streamId, {
+      type: 'fs_upload_chunk',
+      requestId,
+      index: pull.index,
+      dataBase64: Buffer.from(slice).toString('base64'),
+    });
+    answered += 1;
+  }
+}
+
+test('direct upload streams chunks into temp file, renames atomically, and updates whitelist', async (t) => {
+  const directory = tempDir(t, 'host-files-upload-');
+  const bytes = crypto.randomBytes(FS_UPLOAD_CHUNK_BYTES * 2 + 512);
+  const { files, sent } = makeFiles(directory);
+  await files.list('stream-1', 'l1');
+
+  files.handle('stream-1', {
+    type: 'fs_upload_begin',
+    requestId: 'up-1',
+    name: 'uploaded.bin',
+    size: bytes.length,
+  });
+
+  // In-flight temp file is hidden from concurrent listings.
+  await files.list('stream-1', 'l-mid', '.');
+  const mid = sent.find((m) => m.requestId === 'l-mid');
+  assert.deepEqual(mid.entries, []);
+
+  feedFsUpload(files, sent, 'stream-1', 'up-1', bytes);
+  assert.equal(
+    sent.find((m) => m.requestId === 'up-1' && m.type === 'fs_mutation_done')?.type,
+    'fs_mutation_done',
+  );
+  assert.deepEqual(fs.readFileSync(path.join(directory, 'uploaded.bin')), bytes);
+  assert.deepEqual(fs.readdirSync(directory), ['uploaded.bin'], 'no temp files left behind');
+
+  // Whitelist updated: file can be downloaded immediately without re-listing.
+  await files.download('stream-1', 'dl-1', ['uploaded.bin']);
+  assert.equal(sent.find((m) => m.requestId === 'dl-1').type, 'fs_download_ready');
+
+  // 0-byte empty file uploads via one empty slice.
+  files.handle('stream-1', {
+    type: 'fs_upload_begin',
+    requestId: 'up-empty',
+    name: '.gitkeep',
+    size: 0,
+  });
+  feedFsUpload(files, sent, 'stream-1', 'up-empty', Buffer.alloc(0));
+  assert.equal(
+    sent.find((m) => m.requestId === 'up-empty' && m.type === 'fs_mutation_done')?.type,
+    'fs_mutation_done',
+  );
+  assert.equal(fs.statSync(path.join(directory, '.gitkeep')).size, 0);
+});
+
+test('direct upload refuses existing files by default, symlinks always, traversal, and oversized files', async (t) => {
+  const directory = tempDir(t, 'host-files-upload-sec-');
+  const outside = tempDir(t, 'host-files-outside-');
+  const outsideFile = path.join(outside, 'secret.txt');
+  fs.writeFileSync(outsideFile, 'untouched');
+  fs.writeFileSync(path.join(directory, 'exist.txt'), 'original');
+  fs.mkdirSync(path.join(directory, 'folder'));
+  fs.symlinkSync(outsideFile, path.join(directory, 'link.txt'));
+  fs.symlinkSync(path.join(outside, 'missing.txt'), path.join(directory, 'broken-link.txt'));
+
+  const { files, sent } = makeFiles(directory);
+
+  // Before listing: refused.
+  files.handle('stream-1', {
+    type: 'fs_upload_begin',
+    requestId: 'u-nolist',
+    name: 'a.txt',
+    size: 1,
+  });
+  assert.equal(sent.find((m) => m.requestId === 'u-nolist').code, 'fs_upload_failed');
+
+  await files.list('stream-1', 'l1');
+
+  // Existing file refused without overwrite.
+  files.handle('stream-1', {
+    type: 'fs_upload_begin',
+    requestId: 'u-exists',
+    name: 'exist.txt',
+    size: 3,
+  });
+  assert.equal(sent.find((m) => m.requestId === 'u-exists').code, 'fs_exists');
+  assert.equal(fs.readFileSync(path.join(directory, 'exist.txt'), 'utf8'), 'original');
+
+  // Existing file replaced when overwrite: true.
+  files.handle('stream-1', {
+    type: 'fs_upload_begin',
+    requestId: 'u-over',
+    name: 'exist.txt',
+    size: 3,
+    overwrite: true,
+  });
+  feedFsUpload(files, sent, 'stream-1', 'u-over', Buffer.from('new'));
+  assert.equal(
+    sent.find((m) => m.requestId === 'u-over' && m.type === 'fs_mutation_done')?.type,
+    'fs_mutation_done',
+  );
+  assert.equal(fs.readFileSync(path.join(directory, 'exist.txt'), 'utf8'), 'new');
+
+  // Directory refused even with overwrite: true.
+  files.handle('stream-1', {
+    type: 'fs_upload_begin',
+    requestId: 'u-dir',
+    name: 'folder',
+    size: 3,
+    overwrite: true,
+  });
+  assert.equal(sent.find((m) => m.requestId === 'u-dir').code, 'fs_exists');
+
+  // Symlinks (live and broken) ALWAYS refused even with overwrite: true.
+  for (const [id, name] of [
+    ['u-link', 'link.txt'],
+    ['u-broken', 'broken-link.txt'],
+  ]) {
+    files.handle('stream-1', {
+      type: 'fs_upload_begin',
+      requestId: id,
+      name,
+      size: 5,
+      overwrite: true,
+    });
+    assert.equal(sent.find((m) => m.requestId === id).code, 'fs_upload_failed');
+  }
+  assert.equal(fs.readFileSync(outsideFile, 'utf8'), 'untouched');
+
+  // Traversal & oversized rejected.
+  files.handle('stream-1', {
+    type: 'fs_upload_begin',
+    requestId: 'u-trav',
+    name: '../escape.txt',
+    size: 2,
+  });
+  assert.equal(sent.find((m) => m.requestId === 'u-trav').code, 'fs_upload_failed');
+  files.handle('stream-1', {
+    type: 'fs_upload_begin',
+    requestId: 'u-big',
+    name: 'giant.bin',
+    size: FS_UPLOAD_MAX_BYTES + 1,
+  });
+  assert.equal(sent.find((m) => m.requestId === 'u-big').code, 'fs_too_large');
+});
+
+test('direct upload cleans up partial temp files on corrupt slice, stream drop, and timeout', async (t) => {
+  const directory = tempDir(t, 'host-files-upload-clean-');
+  const { files, sent } = makeFiles(directory);
+  await files.list('stream-1', 'l1');
+
+  // 1. Corrupt slice aborts and removes temp file.
+  files.handle('stream-1', {
+    type: 'fs_upload_begin',
+    requestId: 'u-bad',
+    name: 'bad.bin',
+    size: 100,
+  });
+  files.handle('stream-1', {
+    type: 'fs_upload_chunk',
+    requestId: 'u-bad',
+    index: 0,
+    dataBase64: Buffer.from('wrong-size').toString('base64'),
+  });
+  assert.equal(
+    sent.find((m) => m.requestId === 'u-bad' && m.type === 'error')?.code,
+    'fs_upload_corrupt',
+  );
+  assert.deepEqual(fs.readdirSync(directory), []);
+
+  // 2. Disconnect (`drop`) removes partial temp file.
+  files.handle('stream-1', {
+    type: 'fs_upload_begin',
+    requestId: 'u-drop',
+    name: 'dropped.bin',
+    size: FS_UPLOAD_CHUNK_BYTES * 2,
+  });
+  assert.equal(fs.readdirSync(directory).length, 1);
+  files.drop('stream-1');
+  assert.deepEqual(fs.readdirSync(directory), []);
+
+  // 3. Timeout (`sweep`) aborts stalled upload and removes temp file.
+  await files.list('stream-2', 'l2');
+  files.handle('stream-2', {
+    type: 'fs_upload_begin',
+    requestId: 'u-stale',
+    name: 'stale.bin',
+    size: FS_UPLOAD_CHUNK_BYTES * 2,
+  });
+  assert.equal(fs.readdirSync(directory).length, 1);
+  files.sweep(Date.now() + 11 * 60 * 1000);
+  assert.equal(
+    sent.find((m) => m.requestId === 'u-stale' && m.type === 'error')?.code,
+    'fs_upload_failed',
+  );
+  assert.deepEqual(fs.readdirSync(directory), []);
+});
+
+test('P2P direct dispatcher routes fs_mkdir_request and fs_upload_* and routes pulls directly', async (t) => {
+  const directory = tempDir(t, 'host-files-p2p-');
+  const { files, sent } = makeFiles(directory);
+  const dispatcher = new P2pClientDispatcher({
+    sessions: { resize() {}, startHerdrFor() {} },
+    font: { refresh() {}, sendChunk() {}, sendSubset() {} },
+    files,
+    pasteUploads: { handle() {} },
+    tools: { resolveClipboardReadReply() {} },
+    openAdminTab() {},
+    runPaneAction() {},
+    sendDirectJson() {},
+  });
+
+  assert.equal(P2P_DIRECT_HOST_TYPES.has('fs_upload_chunk_request'), true);
+
+  await files.list('stream-p2p', 'l1');
+  dispatcher.dispatch(
+    'stream-p2p',
+    JSON.stringify({ type: 'fs_mkdir_request', requestId: 'mk-p2p', name: 'direct-dir' }),
+  );
+  assert.equal(sent.find((m) => m.requestId === 'mk-p2p')?.type, 'fs_mutation_done');
+  assert.ok(fs.statSync(path.join(directory, 'direct-dir')).isDirectory());
+
+  const payload = Buffer.from('direct-upload-payload');
+  dispatcher.dispatch(
+    'stream-p2p',
+    JSON.stringify({
+      type: 'fs_upload_begin',
+      requestId: 'up-p2p',
+      name: 'direct.txt',
+      size: payload.length,
+    }),
+  );
+  const pull = sent.find((m) => m.type === 'fs_upload_chunk_request' && m.requestId === 'up-p2p');
+  assert.ok(pull);
+  dispatcher.dispatch(
+    'stream-p2p',
+    JSON.stringify({
+      type: 'fs_upload_chunk',
+      requestId: 'up-p2p',
+      index: pull.index,
+      dataBase64: payload.toString('base64'),
+    }),
+  );
+  assert.equal(
+    sent.find((m) => m.requestId === 'up-p2p' && m.type === 'fs_mutation_done')?.type,
+    'fs_mutation_done',
+  );
+  assert.deepEqual(fs.readFileSync(path.join(directory, 'direct.txt')), payload);
 });

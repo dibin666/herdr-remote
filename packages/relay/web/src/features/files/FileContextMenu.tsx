@@ -9,7 +9,7 @@ import { useSettings } from '@/context/TerminalContext';
 import { isPreviewableName } from './fileList';
 
 export interface FileMenuAction {
-  kind: 'preview' | 'download' | 'rename' | 'delete' | 'properties';
+  kind: 'preview' | 'download' | 'copyPath' | 'insertPath' | 'rename' | 'delete' | 'properties';
   entry: FsListEntry;
 }
 
@@ -39,6 +39,8 @@ export function FileContextMenu({
       ? [{ kind: 'preview' as const, label: t('files.menuPreview') }]
       : []),
     { kind: 'download', label: t('files.menuDownload') },
+    { kind: 'copyPath', label: t('files.menuCopyPath') },
+    { kind: 'insertPath', label: t('files.menuInsertPath') },
     { kind: 'rename', label: t('files.menuRename') },
     { kind: 'delete', label: t('files.menuDelete'), danger: true },
     { kind: 'properties', label: t('files.menuProperties') },

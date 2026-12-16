@@ -20,6 +20,8 @@ export interface SessionState {
   adminTerminalSupported?: boolean;
   /** The workstation can list its terminal's working directory and send files from it. */
   fileListSupported?: boolean;
+  /** The workstation accepts folder creation and direct uploads into listed directories. */
+  fileWriteSupported?: boolean;
   /** The workstation pulls chunked uploads; without it only 3 MB one-shot pastes work. */
   pasteStreamSupported?: boolean;
   /** The workstation can focus its Herdr panes and send them the canned keys. */
@@ -88,6 +90,7 @@ export type SessionEvent =
       shellProfile?: ShellProfile;
       adminTerminalSupported?: boolean;
       fileListSupported?: boolean;
+      fileWriteSupported?: boolean;
       pasteStreamSupported?: boolean;
       paneActionsSupported?: boolean;
       paneReplySupported?: boolean;
@@ -121,6 +124,7 @@ const HOST_PRESENTATION = {
   platform: undefined,
   adminTerminalSupported: undefined,
   fileListSupported: undefined,
+  fileWriteSupported: undefined,
   pasteStreamSupported: undefined,
   paneActionsSupported: undefined,
   paneReplySupported: undefined,
@@ -159,6 +163,7 @@ export function sessionReducer(state: SessionState, event: SessionEvent): Sessio
         platform: message.platform,
         adminTerminalSupported: message.adminTerminalSupported,
         fileListSupported: message.fileListSupported,
+        fileWriteSupported: message.fileWriteSupported,
         pasteStreamSupported: message.pasteStreamSupported,
         paneActionsSupported: message.paneActionsSupported,
         paneReplySupported: message.paneReplySupported,
@@ -192,6 +197,7 @@ export function sessionReducer(state: SessionState, event: SessionEvent): Sessio
         platform: event.platform,
         adminTerminalSupported: event.adminTerminalSupported,
         fileListSupported: event.fileListSupported,
+        fileWriteSupported: event.fileWriteSupported,
         pasteStreamSupported: event.pasteStreamSupported,
         paneActionsSupported: event.paneActionsSupported,
         paneReplySupported: event.paneReplySupported,

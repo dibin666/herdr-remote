@@ -16,6 +16,7 @@ import type {
   ServerFsListResponseMessage,
   ServerFsMutationDoneMessage,
   ServerFsPreviewResponseMessage,
+  ServerFsUploadChunkRequestMessage,
 } from '@protocol/files';
 import type { HostTerminalFont } from '@protocol/terminal';
 import type { ConnectionState, P2pTransportDetails, TransportMode } from './types';
@@ -76,8 +77,9 @@ export type AdapterEventMap = {
     pasteStreamSupported?: boolean,
     paneActionsSupported?: boolean,
     paneReplySupported?: boolean,
+    fileWriteSupported?: boolean,
   ) => void;
-  error: (error: { code: string | number; message: string }) => void;
+  error: (error: { code: string | number; message: string; requestId?: string }) => void;
   binaryData: (data: Uint8Array) => void;
   rttUpdate: (rttMs: number) => void;
   /** Active data path changed (local, negotiating P2P, direct P2P, or relay fallback). */
@@ -112,8 +114,10 @@ export type AdapterEventMap = {
   fsDownloadChunk: (message: FsDownloadChunkEvent) => void;
   /** The file's text the workstation read for the preview window. */
   fsPreviewResponse: (message: ServerFsPreviewResponseMessage) => void;
-  /** A rename or delete this window asked for went through. */
+  /** A rename, delete, mkdir or direct upload this window asked for went through. */
   fsMutationDone: (message: ServerFsMutationDoneMessage) => void;
+  /** The workstation asks for one slice of a direct upload this window announced. */
+  fsUploadChunkRequest: (message: ServerFsUploadChunkRequestMessage) => void;
 };
 
 export class AdapterEvents {
@@ -150,6 +154,7 @@ export class AdapterEvents {
     fsDownloadChunk: new Set(),
     fsPreviewResponse: new Set(),
     fsMutationDone: new Set(),
+    fsUploadChunkRequest: new Set(),
   };
 
   public on<K extends keyof AdapterEventMap>(event: K, listener: AdapterEventMap[K]): () => void {

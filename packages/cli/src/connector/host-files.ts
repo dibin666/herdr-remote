@@ -20,6 +20,7 @@ import {
   FS_PREVIEW_MAX_BYTES,
   type P2pBinaryChunkMeta,
   isFsEntryName,
+  isFsParentChain,
   type RelayFsRequestMessage,
   sanitizePasteFileName,
 } from 'herdr-remote-relay/protocol';
@@ -27,7 +28,8 @@ import { ensureDir } from 'herdr-remote-relay/state';
 import { requestHerdr } from '../herdr-api.js';
 import { stateDir } from '../paths.js';
 import { writeZipArchiveToFile } from '../zip-archive.js';
-import { collectZipEntries, readDirectoryListing } from './host-files-io.js';
+import { HostFileUploads } from './host-file-uploads.js';
+import { type HostListing, collectZipEntries, readDirectoryListing } from './host-files-io.js';
 
 /** A staged transfer a window stopped pulling is dropped after this long. */
 const TRANSFER_TTL_MS = 10 * 60 * 1000;
@@ -35,20 +37,12 @@ const TRANSFER_TTL_MS = 10 * 60 * 1000;
 /** Bytes a zip may gather before it is even built. */
 const ZIP_INPUT_MAX_BYTES = FS_DOWNLOAD_MAX_BYTES;
 
-interface Listing {
-  dir: string;
-  /** Entry name → kind, exactly what the window was shown. */
-  entries: Map<string, 'file' | 'dir'>;
-}
-
 interface Transfer {
-  /** What the chunks are read from: the file itself, or a built zip. */
   filePath: string;
   name: string;
   size: number;
   totalChunks: number;
   fd: number | null;
-  /** A zip the connector wrote; deleted when the transfer ends. */
   temporary: boolean;
   touchedAtMs: number;
 }
@@ -72,10 +66,11 @@ export class HostFiles {
   private readonly send: (payload: unknown) => void;
   private readonly sendBinaryChunk?: HostFilesOptions['sendBinaryChunk'];
 
-  private readonly listings = new Map<string, Listing>();
+  private readonly listings = new Map<string, HostListing>();
   private readonly transfers = new Map<string, Transfer>();
   /** Incremented by stopAll so in-flight async list/stage calls discard stale work. */
   private generation = 0;
+  readonly uploads: HostFileUploads;
 
   constructor(options: HostFilesOptions, send: (payload: unknown) => void) {
     this.socketPath = options.socketPath;
@@ -84,6 +79,7 @@ export class HostFiles {
     this.send = send;
     this.sendBinaryChunk = options.sendBinaryChunk;
     this.downloadsDir = options.downloadsDir || path.join(stateDir(), 'downloads');
+    this.uploads = new HostFileUploads(send, (streamId) => this.listings.get(streamId ?? ''));
     // Zips of abandoned downloads from a previous run have no owner left.
     try {
       for (const stale of fs.readdirSync(this.downloadsDir)) {
@@ -113,6 +109,15 @@ export class HostFiles {
       case 'fs_delete_request':
         this.remove(streamId, message.requestId, message.name);
         return undefined;
+      case 'fs_mkdir_request':
+        this.mkdir(streamId, message.requestId, message.name);
+        return undefined;
+      case 'fs_upload_begin':
+        this.uploads.begin(streamId, message);
+        return undefined;
+      case 'fs_upload_chunk':
+        this.uploads.chunk(streamId, message);
+        return undefined;
     }
   }
 
@@ -138,11 +143,12 @@ export class HostFiles {
     this.send({ type: 'error', clientId: streamId, code, message, requestId });
   }
 
-  /** Drop staged transfers a window abandoned. */
-  private sweep(now = Date.now()): void {
+  /** Drop staged transfers and stalled uploads a window abandoned. */
+  sweep(now = Date.now()): void {
     for (const [key, transfer] of this.transfers) {
       if (now - transfer.touchedAtMs > TRANSFER_TTL_MS) this.closeTransfer(key);
     }
+    this.uploads.sweep(now);
   }
 
   /**
@@ -165,8 +171,10 @@ export class HostFiles {
       }
       if (dir === '.') {
         target = previous.dir;
-      } else if (dir === '..') {
-        target = path.dirname(previous.dir);
+      } else if (isFsParentChain(dir)) {
+        const steps = (dir.length + 1) / 3;
+        target = previous.dir;
+        for (let i = 0; i < steps; i++) target = path.dirname(target);
       } else if (typeof dir === 'string' && previous.entries.get(dir) === 'dir') {
         target = path.join(previous.dir, dir);
       } else {
@@ -176,7 +184,7 @@ export class HostFiles {
     }
     let result: Awaited<ReturnType<typeof readDirectoryListing>>;
     try {
-      result = await readDirectoryListing(target);
+      result = await readDirectoryListing(target, (fullPath) => this.uploads.isTempPath(fullPath));
     } catch (error) {
       if (this.generation !== gen) return;
       this.fail(streamId, requestId, 'fs_list_failed', (error as Error).message);
@@ -288,6 +296,34 @@ export class HostFiles {
     this.send({ type: 'fs_mutation_done', clientId: streamId, requestId });
   }
 
+  /** `fs_mkdir_request`: create a subdirectory inside this stream's last listed dir. */
+  mkdir(streamId: string | null, requestId: string, name: unknown): void {
+    this.sweep();
+    const listing = this.listings.get(streamId ?? '');
+    if (!listing) {
+      this.fail(streamId, requestId, 'fs_mkdir_failed', 'list the directory first');
+      return;
+    }
+    if (!isFsEntryName(name)) {
+      this.fail(streamId, requestId, 'fs_mkdir_failed', 'not a usable name');
+      return;
+    }
+    try {
+      if (!fs.lstatSync(listing.dir).isDirectory()) {
+        this.fail(streamId, requestId, 'fs_mkdir_failed', 'listed directory is no longer valid');
+        return;
+      }
+      fs.mkdirSync(path.join(listing.dir, name));
+    } catch (error) {
+      const code =
+        (error as NodeJS.ErrnoException).code === 'EEXIST' ? 'fs_exists' : 'fs_mkdir_failed';
+      this.fail(streamId, requestId, code, (error as Error).message);
+      return;
+    }
+    listing.entries.set(name, 'dir');
+    this.send({ type: 'fs_mutation_done', clientId: streamId, requestId });
+  }
+
   /** `fs_download_request`: stage the picked names, then say it is ready. */
   async download(streamId: string | null, requestId: string, names: unknown): Promise<void> {
     this.sweep();
@@ -362,7 +398,7 @@ export class HostFiles {
   }
 
   /** Anything beyond one file — several names, or a directory — becomes a zip. */
-  private async stageZip(listing: Listing, names: string[]): Promise<Transfer> {
+  private async stageZip(listing: HostListing, names: string[]): Promise<Transfer> {
     const entries = await collectZipEntries(
       listing.dir,
       listing.entries,
@@ -386,7 +422,6 @@ export class HostFiles {
       touchedAtMs: Date.now(),
     };
   }
-
   /** `fs_download_chunk_request`: one slice of a staged transfer. */
   sendChunk(streamId: string | null, requestId: string, index: unknown): void {
     const key = `${streamId} ${requestId}`;
@@ -431,10 +466,21 @@ export class HostFiles {
     }
   }
 
-  /** Every staged transfer and listing, gone: connector stopping or relay lost. */
+  /** Drop every listing, download transfer, and partial upload for a disconnected stream. */
+  drop(streamId: string | null): void {
+    const prefix = `${streamId} `;
+    for (const key of [...this.transfers.keys()]) {
+      if (key.startsWith(prefix)) this.closeTransfer(key);
+    }
+    this.uploads.drop(streamId);
+    this.listings.delete(streamId ?? '');
+  }
+
+  /** Every staged transfer, upload, and listing, gone: connector stopping or relay lost. */
   stopAll(): void {
     this.generation += 1;
     for (const key of [...this.transfers.keys()]) this.closeTransfer(key);
+    this.uploads.stopAll();
     this.listings.clear();
   }
 }

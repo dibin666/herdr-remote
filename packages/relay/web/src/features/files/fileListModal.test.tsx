@@ -36,7 +36,7 @@ const ENTRIES = [
   { name: 'docs', kind: 'dir' as const, size: 0, mtimeMs: 1000 },
 ];
 
-function setupSession() {
+function setupSession({ fileWriteSupported = false }: { fileWriteSupported?: boolean } = {}) {
   saveSettings({ toolbarVisible: true, language: 'en' });
   let capturedCtx: ReturnType<typeof useTerminal> | null = null;
   const ContextCollector = () => {
@@ -62,13 +62,18 @@ function setupSession() {
         role: 'controller',
         hostId: 'host-1',
         fileListSupported: true,
+        fileWriteSupported,
       }),
     );
   });
   return { getCtx: () => capturedCtx, ws };
 }
 
-function openDialog(getCtx: () => ReturnType<typeof useTerminal> | null, ws: MockWebSocket) {
+function openDialog(
+  getCtx: () => ReturnType<typeof useTerminal> | null,
+  ws: MockWebSocket,
+  entries: typeof ENTRIES = ENTRIES,
+) {
   fireEvent.click(screen.getByTestId('file-list-btn'));
   const request = sentMessages(ws, 'fs_list_request').at(-1);
   expect(request).toBeTruthy();
@@ -77,7 +82,7 @@ function openDialog(getCtx: () => ReturnType<typeof useTerminal> | null, ws: Moc
       type: 'fs_list_response',
       requestId: request!.requestId,
       cwd: '/home/user/project',
-      entries: ENTRIES,
+      entries,
     });
   });
 }
@@ -98,7 +103,12 @@ describe('file list dialog', () => {
   it('opens from the key bar and lists the terminal directory', async () => {
     const { getCtx, ws } = setupSession();
     openDialog(getCtx, ws);
-    expect(await screen.findByText('/home/user/project')).toBeInTheDocument();
+    const crumbs = await screen.findByTestId('files-breadcrumbs');
+    expect(crumbs).toHaveTextContent('/home/user/project');
+    expect(crumbs).toHaveAttribute('title', '/home/user/project');
+    // Write buttons stay hidden when the host does not advertise fs_write.
+    expect(screen.queryByTestId('files-mkdir-btn')).toBeNull();
+    expect(screen.queryByTestId('files-upload-btn')).toBeNull();
     // Directories group first; files sort by name within their group.
     // Body rows: [.. parent row, then the entries].
     const rows = screen.getAllByRole('row').slice(2);
@@ -377,7 +387,7 @@ describe('file list dialog', () => {
     // Still where it was: no error page, no trip back to the terminal's directory.
     expect(screen.queryByTestId('files-error')).toBeNull();
     expect(screen.getByText('a-one.txt')).toBeInTheDocument();
-    expect(screen.getByText('/home/user/project')).toBeInTheDocument();
+    expect(screen.getByTestId('files-breadcrumbs')).toHaveTextContent('/home/user/project');
   });
 
   it('stays on the listing it came from when a directory cannot be opened', async () => {
@@ -397,7 +407,7 @@ describe('file list dialog', () => {
 
     expect(await screen.findByTestId('files-action-error')).toBeInTheDocument();
     expect(screen.getByText('docs/')).toBeInTheDocument();
-    expect(screen.getByText('/home/user/project')).toBeInTheDocument();
+    expect(screen.getByTestId('files-breadcrumbs')).toHaveTextContent('/home/user/project');
   });
 
   it('does not enter a directory when the finger lifts from a long press on it', async () => {
@@ -448,6 +458,221 @@ describe('file list dialog', () => {
     expect(await screen.findByTestId('files-error')).toHaveTextContent(
       'Could not read the terminal directory',
     );
+  });
+
+  it('filters entries in real time with match count and clear button', async () => {
+    const { getCtx, ws } = setupSession();
+    openDialog(getCtx, ws);
+    await screen.findByText('a-one.txt');
+
+    expect(screen.getByTestId('files-filter-count')).toHaveTextContent('3');
+    const filterInput = screen.getByTestId('files-filter-input');
+    fireEvent.change(filterInput, { target: { value: 'TWO' } });
+    expect(screen.getByTestId('files-filter-count')).toHaveTextContent('1 / 3');
+    expect(screen.getByText('b-two.txt')).toBeInTheDocument();
+    expect(screen.queryByText('a-one.txt')).toBeNull();
+
+    // Non-matching query displays empty filter state.
+    fireEvent.change(filterInput, { target: { value: 'zzzzz' } });
+    expect(screen.getByTestId('files-no-matches')).toBeInTheDocument();
+    expect(screen.getByTestId('files-filter-count')).toHaveTextContent('0 / 3');
+
+    // Clear button restores every row.
+    fireEvent.click(screen.getByTestId('files-filter-clear'));
+    expect(screen.getByText('a-one.txt')).toBeInTheDocument();
+    expect(screen.getByTestId('files-filter-count')).toHaveTextContent('3');
+
+    // Escape inside a non-empty filter clears the filter without closing the dialog.
+    fireEvent.change(filterInput, { target: { value: 'docs' } });
+    fireEvent.keyDown(filterInput, { key: 'Escape' });
+    expect(filterInput).toHaveValue('');
+    expect(screen.getByTestId('files-breadcrumbs')).toBeInTheDocument();
+  });
+
+  it('jumps directly to ancestor directories via clickable breadcrumbs', async () => {
+    const { getCtx, ws } = setupSession({ fileWriteSupported: true });
+    openDialog(getCtx, ws);
+    await screen.findByTestId('files-breadcrumbs');
+
+    // Breadcrumbs: [0: '/', 1: 'home', 2: 'user', 3: 'project']. Clicking 'home' jumps 2 levels up.
+    fireEvent.click(screen.getByTestId('files-crumb-1'));
+    const jumped = sentMessages(ws, 'fs_list_request').at(-1);
+    expect(jumped.dir).toBe('../..');
+
+    act(() => {
+      emitAdapterEvent(getCtx(), 'fsListResponse', {
+        type: 'fs_list_response',
+        requestId: jumped.requestId,
+        cwd: '/home',
+        entries: [{ name: 'user', kind: 'dir', size: 0, mtimeMs: 1 }],
+      });
+    });
+    expect(await screen.findByTestId('files-breadcrumbs')).toHaveTextContent('/home');
+  });
+
+  it('creates a new folder and refreshes on fs_mutation_done', async () => {
+    const { getCtx, ws } = setupSession({ fileWriteSupported: true });
+    openDialog(getCtx, ws);
+    await screen.findByText('a-one.txt');
+
+    fireEvent.click(screen.getByTestId('files-mkdir-btn'));
+    const input = await screen.findByTestId('files-mkdir-input');
+    fireEvent.change(input, { target: { value: 'assets' } });
+    fireEvent.click(screen.getByTestId('files-mkdir-submit'));
+
+    const mkdirReq = sentMessages(ws, 'fs_mkdir_request').at(-1);
+    expect(mkdirReq).toBeTruthy();
+    expect(mkdirReq.name).toBe('assets');
+
+    act(() => {
+      emitAdapterEvent(getCtx(), 'fsMutationDone', {
+        type: 'fs_mutation_done',
+        requestId: mkdirReq.requestId,
+      });
+    });
+    await waitFor(() => {
+      expect(sentMessages(ws, 'fs_list_request').at(-1).dir).toBe('.');
+    });
+  });
+
+  it('uploads files directly into the browsed directory with progress gauge and auto-refresh', async () => {
+    const { getCtx, ws } = setupSession({ fileWriteSupported: true });
+    openDialog(getCtx, ws);
+    await screen.findByText('a-one.txt');
+
+    const file = new File(['hello-dir'], 'notes.txt', { type: 'text/plain' });
+    fireEvent.change(screen.getByTestId('files-upload-input'), { target: { files: [file] } });
+
+    const begin = sentMessages(ws, 'fs_upload_begin').at(-1);
+    expect(begin).toBeTruthy();
+    expect(begin.name).toBe('notes.txt');
+    expect(begin.size).toBe(9);
+    expect(screen.getByTestId('files-upload-progress')).toBeInTheDocument();
+
+    await act(async () => {
+      emitAdapterEvent(getCtx(), 'fsUploadChunkRequest', {
+        type: 'fs_upload_chunk_request',
+        requestId: begin.requestId,
+        index: 0,
+      });
+    });
+    await waitFor(() => expect(sentMessages(ws, 'fs_upload_chunk')).toHaveLength(1));
+    const chunk = sentMessages(ws, 'fs_upload_chunk')[0];
+    expect(chunk.requestId).toBe(begin.requestId);
+    expect(chunk.index).toBe(0);
+    expect(atob(chunk.dataBase64)).toBe('hello-dir');
+
+    act(() => {
+      emitAdapterEvent(getCtx(), 'fsMutationDone', {
+        type: 'fs_mutation_done',
+        requestId: begin.requestId,
+      });
+    });
+    await waitFor(() => {
+      expect(sentMessages(ws, 'fs_list_request').at(-1).dir).toBe('.');
+    });
+  });
+
+  it('previews image files inside ImageLightbox without using blob URLs', async () => {
+    const bitmap = { width: 120, height: 80, close: vi.fn() } as unknown as ImageBitmap;
+    vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue(bitmap));
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      drawImage: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+
+    const { getCtx, ws } = setupSession();
+    openDialog(getCtx, ws, [
+      ...ENTRIES,
+      { name: 'shot.png', kind: 'file', size: 8, mtimeMs: 4000 },
+    ]);
+    await screen.findByText('shot.png');
+
+    fireEvent.contextMenu(screen.getByText('shot.png'));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Preview' }));
+
+    const dl = sentMessages(ws, 'fs_download_request').at(-1);
+    expect(dl.names).toEqual(['shot.png']);
+    await act(async () => {
+      emitAdapterEvent(getCtx(), 'fsDownloadReady', {
+        type: 'fs_download_ready',
+        requestId: dl.requestId,
+        name: 'shot.png',
+        size: 4,
+        totalChunks: 1,
+      });
+    });
+    await waitFor(() => expect(sentMessages(ws, 'fs_download_chunk_request')).toHaveLength(1));
+    await act(async () => {
+      emitAdapterEvent(getCtx(), 'fsDownloadChunk', {
+        type: 'fs_download_chunk',
+        requestId: dl.requestId,
+        index: 0,
+        dataBase64: btoa('PNG!'),
+      });
+    });
+
+    expect(
+      await screen.findByRole('dialog', { name: 'Terminal image preview' }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Close image preview' }));
+    expect(bitmap.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows inline error when direct upload collides with an existing file', async () => {
+    const { getCtx, ws } = setupSession({ fileWriteSupported: true });
+    openDialog(getCtx, ws);
+    await screen.findByText('a-one.txt');
+
+    const file = new File(['dup'], 'a-one.txt', { type: 'text/plain' });
+    fireEvent.change(screen.getByTestId('files-upload-input'), { target: { files: [file] } });
+    const begin = sentMessages(ws, 'fs_upload_begin').at(-1);
+    act(() => {
+      emitAdapterEvent(getCtx(), 'error', {
+        code: 'fs_exists',
+        message: 'already exists: a-one.txt',
+        requestId: begin.requestId,
+      });
+    });
+
+    expect(await screen.findByTestId('files-action-error')).toHaveTextContent(
+      'A file with that name already exists.',
+    );
+    expect(screen.getByTestId('files-breadcrumbs')).toHaveTextContent('/home/user/project');
+  });
+
+  it('copies full path and inserts shell-quoted path into terminal from context menu', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const { getCtx, ws } = setupSession();
+    openDialog(getCtx, ws, [
+      ...ENTRIES,
+      { name: 'my file (1).txt', kind: 'file', size: 12, mtimeMs: 5000 },
+    ]);
+    await screen.findByText('my file (1).txt');
+
+    // Copy path
+    fireEvent.contextMenu(screen.getByText('my file (1).txt'));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Copy path' }));
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith('/home/user/project/my file (1).txt'),
+    );
+    expect(await screen.findByText('Path copied to clipboard')).toBeInTheDocument();
+
+    // Insert path into terminal sends shell-quoted bytes and closes modal.
+    const beforeSent = ws.sent.length;
+    fireEvent.contextMenu(screen.getByText('my file (1).txt'));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Insert path into terminal' }));
+
+    await waitFor(() => expect(screen.queryByTestId('files-breadcrumbs')).toBeNull());
+    const binaryFrames = ws.sent
+      .slice(beforeSent)
+      .filter((frame): frame is Uint8Array => frame instanceof Uint8Array);
+    const sentText = binaryFrames.map((b) => new TextDecoder().decode(b)).join('');
+    expect(sentText).toBe("'/home/user/project/my file (1).txt'");
   });
 });
 

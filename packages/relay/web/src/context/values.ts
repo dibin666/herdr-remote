@@ -70,6 +70,8 @@ export interface ConnectionContextValue {
   adminTerminalSupported?: boolean;
   /** The workstation can list its terminal's working directory and send files from it. */
   fileListSupported?: boolean;
+  /** The workstation accepts folder creation and direct uploads into listed directories. */
+  fileWriteSupported?: boolean;
   /** The workstation can focus its Herdr panes and send them the canned keys. */
   paneActionsSupported?: boolean;
   /** The workstation can send sanitized text replies into its Herdr panes. */

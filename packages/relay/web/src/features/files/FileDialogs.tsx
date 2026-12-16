@@ -9,7 +9,7 @@ import { formatByteSize } from '@/features/paste/imagePaste';
 import { Button } from '@/shared/ui/buttons';
 import { Input } from '@/shared/ui/fields';
 import { Modal } from '@/shared/ui/modal';
-import { formatFsTime } from './fileList';
+import { formatFsTime, joinFsPath } from './fileList';
 
 export function RenameDialog({
   entry,
@@ -127,6 +127,71 @@ export function DeleteDialog({
   );
 }
 
+export function MkdirDialog({
+  busy,
+  onSubmit,
+  onClose,
+}: {
+  busy: boolean;
+  onSubmit: (name: string) => void;
+  onClose: () => void;
+}) {
+  const { t } = useSettings();
+  const [name, setName] = useState('');
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, []);
+
+  const valid = isFsEntryName(name);
+  const submit = () => {
+    if (valid && !busy) onSubmit(name);
+  };
+
+  return (
+    <Modal
+      isOpen={true}
+      onClose={onClose}
+      title={t('files.newFolderTitle')}
+      closeLabel={t('common.closeDialog')}
+      size="sm"
+      footer={
+        <>
+          <Button onClick={onClose}>{t('common.cancel')}</Button>
+          <Button
+            variant="primary"
+            onClick={submit}
+            disabled={!valid || busy}
+            data-testid="files-mkdir-submit"
+          >
+            {t('files.create')}
+          </Button>
+        </>
+      }
+    >
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit();
+        }}
+      >
+        <Input
+          ref={inputRef}
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          disabled={busy}
+          placeholder={t('files.newFolderPlaceholder')}
+          aria-label={t('files.newFolderName')}
+          spellCheck={false}
+          autoComplete="off"
+          data-testid="files-mkdir-input"
+        />
+      </form>
+    </Modal>
+  );
+}
+
 export function PropertiesDialog({
   entry,
   cwd,
@@ -139,7 +204,7 @@ export function PropertiesDialog({
   const { t } = useSettings();
   const rows: Array<[string, string]> = [
     [t('files.propName'), entry.name],
-    [t('files.propPath'), `${cwd.replace(/\/$/, '')}/${entry.name}`],
+    [t('files.propPath'), joinFsPath(cwd, entry.name)],
     [t('files.propType'), entry.kind === 'dir' ? t('files.propDir') : t('files.propFile')],
     [t('files.propSize'), entry.kind === 'dir' ? '—' : formatByteSize(entry.size)],
     [t('files.propMtime'), formatFsTime(entry.mtimeMs)],

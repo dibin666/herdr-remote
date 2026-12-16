@@ -1,457 +1,184 @@
-// The file list dialog: what the terminal's working directory holds, sorted
-// the way the window asks, with the picked entries pulled down as one file or
-// a zip.
+// The file list dialog: browse the terminal's working directory with
+// breadcrumbs and live search, preview text or images, copy/insert paths,
+// create folders, upload directly into the browsed directory, and download.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FsListEntry } from '@protocol/files';
-import { useConnection, useSettings } from '@/context/TerminalContext';
-import { cn } from '@/shared/lib/cn';
-import { Button, Gauge, Modal, Notice, Spinner } from '@/shared/ui';
-import type { TranslationKey } from '@/shared/i18n';
-import { formatByteSize } from '@/features/paste/imagePaste';
+import { useSettings } from '@/context/TerminalContext';
+import { ImageLightbox } from '@/features/terminal/images/ImageLightbox';
 import { isCoarsePointerDevice } from '@/features/terminal/terminalLayout';
-import { type FileMenuAction, FileContextMenu } from './FileContextMenu';
-import { DeleteDialog, PropertiesDialog, RenameDialog } from './FileDialogs';
-import { FilePreviewModal, type PreviewView } from './FilePreviewModal';
-import {
-  formatFsTime,
-  type FsSortDir,
-  type FsSortKey,
-  parentDirOf,
-  saveBlobAs,
-  sortFsEntries,
-} from './fileList';
-import { FsRequestError, useHostFiles } from './useHostFiles';
+import { Button, Gauge, Modal, Notice, Spinner } from '@/shared/ui';
+import { FileContextMenu } from './FileContextMenu';
+import { DeleteDialog, MkdirDialog, PropertiesDialog, RenameDialog } from './FileDialogs';
+import { FileListTable } from './FileListTable';
+import { FileListToolbar } from './FileListToolbar';
+import { FilePreviewModal } from './FilePreviewModal';
+import { parentDirOf } from './fileList';
+import { useFileListController } from './useFileListController';
 import { useRowLongPress } from './useRowLongPress';
-
-const FS_ERROR_KEYS: Record<string, TranslationKey | undefined> = {
-  fs_unsupported: 'files.errors.unsupported',
-  fs_list_failed: 'files.errors.listFailed',
-  fs_download_failed: 'files.errors.downloadFailed',
-  fs_not_found: 'files.errors.notFound',
-  fs_too_large: 'files.errors.tooLarge',
-  fs_download_unavailable: 'files.errors.unavailable',
-  fs_timeout: 'files.errors.timeout',
-  fs_not_text: 'files.errors.notText',
-  fs_exists: 'files.errors.exists',
-  fs_preview_failed: 'files.errors.previewFailed',
-  fs_rename_failed: 'files.errors.renameFailed',
-  fs_delete_failed: 'files.errors.deleteFailed',
-  disconnected: 'files.errors.disconnected',
-};
-
-function fsErrorText(error: unknown, t: (key: TranslationKey) => string): string {
-  if (error instanceof FsRequestError) {
-    const key = FS_ERROR_KEYS[error.code];
-    return key ? t(key) : error.message || t('files.errors.failed');
-  }
-  return error instanceof Error && error.message ? error.message : t('files.errors.failed');
-}
-
-type ReadyView = { state: 'ready'; cwd: string; entries: FsListEntry[] };
-type ListView = { state: 'loading' } | { state: 'error'; message: string } | ReadyView;
 
 export function FileListModal({ isOpen, onClose }: { isOpen: boolean; onClose: () => void }) {
   const { t } = useSettings();
-  const { adapter } = useConnection();
   // Dir rows enter on one tap where double tap is not a thing.
   const coarse = isCoarsePointerDevice();
-  const { listFiles, downloadFiles, previewFile, renameEntry, deleteEntry } = useHostFiles(adapter);
+  const ctrl = useFileListController(isOpen, onClose);
+  const longPress = useRowLongPress<FsListEntry>((x, y, entry) => ctrl.setMenu({ x, y, entry }));
 
-  const [view, setView] = useState<ListView>({ state: 'loading' });
-  const [sortKey, setSortKey] = useState<FsSortKey>('name');
-  const [sortDir, setSortDir] = useState<FsSortDir>('asc');
-  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
-  const [download, setDownload] = useState<{ received: number; total: number } | null>(null);
-  const [menu, setMenu] = useState<{ x: number; y: number; entry: FsListEntry } | null>(null);
-  const [preview, setPreview] = useState<{ name: string; view: PreviewView } | null>(null);
-  const [renaming, setRenaming] = useState<FsListEntry | null>(null);
-  const [deleting, setDeleting] = useState<FsListEntry | null>(null);
-  const [propsOf, setPropsOf] = useState<FsListEntry | null>(null);
-  const [mutating, setMutating] = useState(false);
-  /* What went wrong with the last thing asked of the listing on screen. The
-     listing stays: a failed rename three directories down is not a reason to
-     be sent back to where the terminal is. */
-  const [actionError, setActionError] = useState<string | null>(null);
-  const shownRef = useRef<ReadyView | null>(null);
-
-  /**
-   * `dir` moves relative to the shown listing — `'.'` re-reads it, `'..'` its
-   * parent, a name the directory it lists. Without one the terminal's own
-   * directory is resolved again: how the dialog opens, and how it retries.
-   */
-  const navigate = useCallback(
-    async (dir?: string) => {
-      // Without `dir` the dialog starts over from the terminal's directory.
-      if (dir === undefined) shownRef.current = null;
-      setView({ state: 'loading' });
-      setSelected(new Set());
-      setMenu(null);
-      setActionError(null);
-      try {
-        const result = await listFiles(dir);
-        const ready: ReadyView = { state: 'ready', cwd: result.cwd, entries: result.entries };
-        shownRef.current = ready;
-        setView(ready);
-      } catch (error) {
-        const message = fsErrorText(error, t);
-        // A step that failed leaves the host on the listing it came from, so
-        // that listing goes back up with the reason above it.
-        if (shownRef.current) {
-          setView(shownRef.current);
-          setActionError(message);
-        } else {
-          setView({ state: 'error', message });
-        }
-      }
-    },
-    [listFiles, t],
-  );
-
-  useEffect(() => {
-    if (isOpen) void navigate();
-  }, [isOpen, navigate]);
-
-  const sorted = useMemo(
-    () => (view.state === 'ready' ? sortFsEntries(view.entries, sortKey, sortDir) : []),
-    [view, sortKey, sortDir],
-  );
-
-  const toggleSort = (key: FsSortKey) => {
-    if (key === sortKey) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
-    else {
-      setSortKey(key);
-      setSortDir(key === 'name' ? 'asc' : 'desc');
-    }
-  };
-
-  const toggle = (name: string) => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(name)) next.delete(name);
-      else next.add(name);
-      return next;
-    });
-  };
-
-  const allSelected = sorted.length > 0 && selected.size === sorted.length;
-  const toggleAll = () => {
-    setSelected(allSelected ? new Set() : new Set(sorted.map((entry) => entry.name)));
-  };
-
-  const startDownload = async (names: string[]) => {
-    if (names.length === 0 || download) return;
-    setDownload({ received: 0, total: 0 });
-    setActionError(null);
-    try {
-      const result = await downloadFiles(names, (received, total) =>
-        setDownload({ received, total }),
-      );
-      saveBlobAs(result.name, result.blob);
-      setSelected(new Set());
-    } catch (error) {
-      setActionError(fsErrorText(error, t));
-    } finally {
-      setDownload(null);
-    }
-  };
-
-  const openMenu = (x: number, y: number, entry: FsListEntry) => setMenu({ x, y, entry });
-  const longPress = useRowLongPress(openMenu);
-
-  const onMenuAction = async (action: FileMenuAction) => {
-    const entry = action.entry;
-    setMenu(null);
-    switch (action.kind) {
-      case 'preview': {
-        setPreview({ name: entry.name, view: { state: 'loading' } });
-        try {
-          const result = await previewFile(entry.name);
-          setPreview({
-            name: entry.name,
-            view: { state: 'ready', text: result.text, truncated: result.truncated },
-          });
-        } catch (error) {
-          setPreview({
-            name: entry.name,
-            view: { state: 'error', message: fsErrorText(error, t) },
-          });
-        }
-        break;
-      }
-      case 'download':
-        await startDownload([entry.name]);
-        break;
-      case 'rename':
-        setRenaming(entry);
-        break;
-      case 'delete':
-        setDeleting(entry);
-        break;
-      case 'properties':
-        setPropsOf(entry);
-        break;
-    }
-  };
-
-  const submitRename = async (newName: string) => {
-    const entry = renaming;
-    if (!entry) return;
-    setMutating(true);
-    try {
-      await renameEntry(entry.name, newName);
-      setRenaming(null);
-      await navigate('.');
-    } catch (error) {
-      setRenaming(null);
-      setActionError(fsErrorText(error, t));
-    } finally {
-      setMutating(false);
-    }
-  };
-
-  const submitDelete = async () => {
-    const entry = deleting;
-    if (!entry) return;
-    setMutating(true);
-    try {
-      await deleteEntry(entry.name);
-      setDeleting(null);
-      await navigate('.');
-    } catch (error) {
-      setDeleting(null);
-      setActionError(fsErrorText(error, t));
-    } finally {
-      setMutating(false);
-    }
-  };
-
-  const sortMark = (key: FsSortKey) => (sortKey === key ? (sortDir === 'asc' ? ' ▲' : ' ▼') : '');
-
-  const sortAria = (key: FsSortKey) =>
-    sortKey === key ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none';
-
-  const headerButton = (key: FsSortKey, label: string, alignRight = false) => (
-    <button
-      type="button"
-      onClick={() => toggleSort(key)}
-      className={cn(
-        'tui-focusable w-full select-none whitespace-nowrap text-tui-sm font-bold text-tui-muted hover:text-tui-accent',
-        alignRight ? 'text-right' : 'text-left',
-      )}
-    >
-      {label}
-      {sortMark(key)}
-    </button>
-  );
+  const uploadLabel = ctrl.upload
+    ? `${t('files.uploadingFile', { name: ctrl.upload.name })}${ctrl.upload.count > 1 ? ` (${ctrl.upload.index + 1}/${ctrl.upload.count})` : ''}`
+    : t('files.uploading');
 
   return (
     <Modal
       isOpen={isOpen}
       onClose={onClose}
       title={t('files.title')}
-      subtitle={view.state === 'ready' ? view.cwd : undefined}
       closeLabel={t('common.closeDialog')}
       size="lg"
       className="max-h-[75dvh] min-h-[10rem] sm:max-h-[85dvh] sm:min-h-[16rem]"
       footer={
-        view.state === 'ready' ? (
+        ctrl.view.state === 'ready' ? (
           <>
             <Button
-              onClick={() => void navigate('.')}
-              disabled={Boolean(download)}
+              onClick={() => void ctrl.navigate('.')}
+              disabled={ctrl.busy}
               title={t('files.refresh')}
             >
               {t('files.refresh')}
             </Button>
             <Button
               variant="primary"
-              onClick={() => void startDownload([...selected])}
-              disabled={selected.size === 0 || Boolean(download)}
+              onClick={() => void ctrl.startDownload([...ctrl.selected])}
+              disabled={ctrl.selected.size === 0 || ctrl.busy}
               data-testid="files-download"
             >
-              {t('files.download', { count: selected.size })}
+              {t('files.download', { count: ctrl.selected.size })}
             </Button>
           </>
         ) : undefined
       }
     >
-      {view.state === 'loading' ? (
+      {ctrl.view.state === 'loading' ? (
         <div className="flex items-center justify-center gap-2 px-1 py-8 text-tui text-tui-faint">
           <Spinner />
           <span>{t('files.loading')}</span>
         </div>
-      ) : view.state === 'error' ? (
+      ) : ctrl.view.state === 'error' ? (
         <div className="flex flex-col items-start gap-3 px-1 py-4">
           <p className="text-tui text-tui-bad" data-testid="files-error">
-            {view.message}
+            {ctrl.view.message}
           </p>
-          <Button onClick={() => void navigate()}>{t('files.retry')}</Button>
+          <Button onClick={() => void ctrl.navigate()}>{t('files.retry')}</Button>
         </div>
       ) : (
         <div className="flex flex-col gap-2">
-          {actionError ? (
+          <FileListToolbar
+            cwd={ctrl.view.cwd}
+            filter={ctrl.filter}
+            onFilterChange={ctrl.setFilter}
+            shownCount={ctrl.sorted.length}
+            totalCount={ctrl.view.entries.length}
+            fileWriteSupported={ctrl.fileWriteSupported}
+            busy={ctrl.busy}
+            onJumpUp={(steps) => void ctrl.jumpUp(steps)}
+            onOpenMkdir={() => ctrl.setMkdirOpen(true)}
+            onPickUploadFiles={(files) => void ctrl.startUpload(files)}
+          />
+          {ctrl.actionError ? (
             <Notice
               tone="bad"
-              action={<Button onClick={() => setActionError(null)}>{t('common.close')}</Button>}
+              action={
+                <Button onClick={() => ctrl.setActionError(null)}>{t('common.close')}</Button>
+              }
             >
-              <span data-testid="files-action-error">{actionError}</span>
+              <span data-testid="files-action-error">{ctrl.actionError}</span>
             </Notice>
           ) : null}
-          {download ? (
+          {ctrl.download ? (
             <Gauge
-              ratio={download.total > 0 ? download.received / download.total : 0}
+              ratio={ctrl.download.total > 0 ? ctrl.download.received / ctrl.download.total : 0}
               label={t('files.downloading')}
               tone="accent"
               aria-label={t('files.downloading')}
             />
           ) : null}
-          {sorted.length === 0 && !(view.state === 'ready' && parentDirOf(view.cwd)) ? (
+          {ctrl.upload ? (
+            <div data-testid="files-upload-progress">
+              <Gauge
+                ratio={ctrl.upload.total > 0 ? ctrl.upload.sent / ctrl.upload.total : 1}
+                label={uploadLabel}
+                tone="accent"
+                aria-label={uploadLabel}
+              />
+            </div>
+          ) : null}
+          {ctrl.view.entries.length === 0 && !parentDirOf(ctrl.view.cwd) ? (
             <div className="px-1 py-4 text-center text-tui text-tui-faint">{t('files.empty')}</div>
           ) : (
-            <div className="w-full overflow-x-auto">
-              <table className="w-full border-collapse text-tui">
-                <thead>
-                  <tr className="border-b border-tui-border">
-                    <th scope="col" className="w-[3ch] px-1 py-1 text-left">
-                      <input
-                        type="checkbox"
-                        checked={allSelected}
-                        ref={(el) => {
-                          // Half the rows picked shows the in-between mark.
-                          if (el) el.indeterminate = selected.size > 0 && !allSelected;
-                        }}
-                        onChange={toggleAll}
-                        aria-label={t('files.selectAll')}
-                        className="tui-focusable accent-tui-accent"
-                        data-testid="files-select-all"
-                      />
-                    </th>
-                    <th scope="col" className="px-2 py-1 text-left" aria-sort={sortAria('name')}>
-                      {headerButton('name', t('files.colName'))}
-                    </th>
-                    <th
-                      scope="col"
-                      className="w-[10ch] px-2 py-1 text-right"
-                      aria-sort={sortAria('size')}
-                    >
-                      {headerButton('size', t('files.colSize'), true)}
-                    </th>
-                    <th
-                      scope="col"
-                      className="hidden w-[18ch] px-2 py-1 text-right sm:table-cell"
-                      aria-sort={sortAria('mtime')}
-                    >
-                      {headerButton('mtime', t('files.colModified'), true)}
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {view.state === 'ready' && parentDirOf(view.cwd) ? (
-                    <tr
-                      onClick={() => void navigate('..')}
-                      className="cursor-pointer border-b border-tui-border-dim hover:bg-tui-selection"
-                      title={t('files.parentDir')}
-                      data-testid="files-parent"
-                    >
-                      <td className="px-1 py-1" />
-                      <td className="px-2 py-1 text-tui-muted">../</td>
-                      <td className="whitespace-nowrap px-2 py-1 text-right text-tui-muted">—</td>
-                      <td className="hidden whitespace-nowrap px-2 py-1 text-right text-tui-muted sm:table-cell">
-                        —
-                      </td>
-                    </tr>
-                  ) : null}
-                  {sorted.map((entry) => {
-                    const checked = selected.has(entry.name);
-                    return (
-                      <tr
-                        key={entry.name}
-                        onClick={() => {
-                          if (longPress.isReleaseClick()) return;
-                          // On a coarse pointer there is no reliable double tap: a
-                          // dir opens on the first tap, selection goes through the
-                          // row's checkbox. Desktop keeps click to pick, double
-                          // click to enter.
-                          if (entry.kind === 'dir' && coarse) void navigate(entry.name);
-                          else toggle(entry.name);
-                        }}
-                        onDoubleClick={
-                          entry.kind === 'dir' ? () => void navigate(entry.name) : undefined
-                        }
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          openMenu(e.clientX, e.clientY, entry);
-                        }}
-                        {...longPress.touchHandlers(entry)}
-                        className={cn(
-                          'cursor-pointer border-b border-tui-border-dim last:border-b-0 hover:bg-tui-selection',
-                          checked && 'bg-tui-selection',
-                        )}
-                        data-selected={checked || undefined}
-                      >
-                        <td className="px-1 py-1 text-left text-tui-muted">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggle(entry.name)}
-                            onClick={(e) => e.stopPropagation()}
-                            aria-label={entry.name}
-                            className="accent-tui-accent"
-                          />
-                        </td>
-                        <td className="max-w-0 truncate px-2 py-1 text-tui-text" title={entry.name}>
-                          {entry.name}
-                          {entry.kind === 'dir' ? '/' : ''}
-                        </td>
-                        <td className="whitespace-nowrap px-2 py-1 text-right text-tui-muted">
-                          {entry.kind === 'dir' ? '—' : formatByteSize(entry.size)}
-                        </td>
-                        <td className="hidden whitespace-nowrap px-2 py-1 text-right text-tui-muted sm:table-cell">
-                          {formatFsTime(entry.mtimeMs)}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+            <FileListTable
+              entries={ctrl.sorted}
+              selected={ctrl.selected}
+              hasParent={Boolean(parentDirOf(ctrl.view.cwd))}
+              filtering={ctrl.filter.trim().length > 0}
+              sortKey={ctrl.sortKey}
+              sortDir={ctrl.sortDir}
+              coarse={coarse}
+              longPress={longPress}
+              onToggleSort={ctrl.toggleSort}
+              onToggle={ctrl.toggle}
+              onToggleAll={ctrl.toggleAll}
+              onNavigate={(dir) => void ctrl.navigate(dir)}
+              onOpenMenu={(x, y, entry) => ctrl.setMenu({ x, y, entry })}
+            />
           )}
         </div>
       )}
-      {menu ? (
+      {ctrl.menu ? (
         <FileContextMenu
-          entry={menu.entry}
-          anchor={{ x: menu.x, y: menu.y }}
-          onAction={(action) => void onMenuAction(action)}
-          onClose={() => setMenu(null)}
+          entry={ctrl.menu.entry}
+          anchor={{ x: ctrl.menu.x, y: ctrl.menu.y }}
+          onAction={(action) => void ctrl.onMenuAction(action)}
+          onClose={() => ctrl.setMenu(null)}
         />
       ) : null}
-      {preview ? (
+      {ctrl.preview ? (
         <FilePreviewModal
-          name={preview.name}
-          view={preview.view}
-          onClose={() => setPreview(null)}
+          name={ctrl.preview.name}
+          view={ctrl.preview.view}
+          onClose={() => ctrl.setPreview(null)}
         />
       ) : null}
-      {renaming ? (
+      {ctrl.imagePreview ? (
+        <ImageLightbox image={ctrl.imagePreview} onClose={ctrl.closeImagePreview} />
+      ) : null}
+      {ctrl.renaming ? (
         <RenameDialog
-          entry={renaming}
-          busy={mutating}
-          onSubmit={(newName) => void submitRename(newName)}
-          onClose={() => setRenaming(null)}
+          entry={ctrl.renaming}
+          busy={ctrl.mutating}
+          onSubmit={(newName) => void ctrl.submitRename(newName)}
+          onClose={() => ctrl.setRenaming(null)}
         />
       ) : null}
-      {deleting ? (
+      {ctrl.deleting ? (
         <DeleteDialog
-          entry={deleting}
-          busy={mutating}
-          onConfirm={() => void submitDelete()}
-          onClose={() => setDeleting(null)}
+          entry={ctrl.deleting}
+          busy={ctrl.mutating}
+          onConfirm={() => void ctrl.submitDelete()}
+          onClose={() => ctrl.setDeleting(null)}
         />
       ) : null}
-      {propsOf && view.state === 'ready' ? (
-        <PropertiesDialog entry={propsOf} cwd={view.cwd} onClose={() => setPropsOf(null)} />
+      {ctrl.mkdirOpen ? (
+        <MkdirDialog
+          busy={ctrl.mutating}
+          onSubmit={(name) => void ctrl.submitMkdir(name)}
+          onClose={() => ctrl.setMkdirOpen(false)}
+        />
+      ) : null}
+      {ctrl.propsOf && ctrl.view.state === 'ready' ? (
+        <PropertiesDialog
+          entry={ctrl.propsOf}
+          cwd={ctrl.view.cwd}
+          onClose={() => ctrl.setPropsOf(null)}
+        />
       ) : null}
     </Modal>
   );

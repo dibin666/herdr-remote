@@ -85,14 +85,12 @@ export const TerminalProvider: React.FC<{ children: ReactNode }> = ({ children }
     resetConnectionPresentation();
     adapterRef.current?.reconnectWith(buildConnectionConfig(next));
   });
-
   const t = useCallback<Translate>(
     (key, params) => translate(settings.language, key, params),
     [settings.language],
   );
   const tRef = useRef(t);
   tRef.current = t;
-
   const { herdrLaunch, startHerdr, handleLaunchError, forgetHerdrLaunch } = useHerdrLaunch(
     adapterRef,
     tRef,
@@ -181,6 +179,7 @@ export const TerminalProvider: React.FC<{ children: ReactNode }> = ({ children }
       pasteStreamSupported,
       paneActionsSupported,
       paneReplySupported,
+      fileWriteSupported,
     ) => {
       clearPendingOutput();
       dispatch({
@@ -191,6 +190,7 @@ export const TerminalProvider: React.FC<{ children: ReactNode }> = ({ children }
         shellProfile,
         adminTerminalSupported,
         fileListSupported,
+        fileWriteSupported,
         pasteStreamSupported,
         paneActionsSupported,
         paneReplySupported,
@@ -326,24 +326,11 @@ export const TerminalProvider: React.FC<{ children: ReactNode }> = ({ children }
     },
     [dimensionsRef],
   );
-
-  const disconnect = useCallback(() => {
-    adapterRef.current?.disconnect();
-  }, []);
-
-  const retryP2p = useCallback(() => {
-    adapterRef.current?.retryP2p();
-  }, []);
-
-  const claimControl = useCallback((force: boolean = false) => {
-    adapterRef.current?.claimControl(force);
-  }, []);
-
+  const disconnect = useCallback(() => adapterRef.current?.disconnect(), []);
+  const retryP2p = useCallback(() => adapterRef.current?.retryP2p(), []);
+  const claimControl = useCallback((force = false) => adapterRef.current?.claimControl(force), []);
   /** Kept inert for protocol-1 callers; every paired window now has full input. */
-  const releaseControl = useCallback(() => {
-    adapterRef.current?.releaseControl();
-  }, []);
-
+  const releaseControl = useCallback(() => adapterRef.current?.releaseControl(), []);
   const setLanguage = useCallback(
     (language: Language) => updateSettings({ language }),
     [updateSettings],

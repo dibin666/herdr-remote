@@ -61,6 +61,8 @@ export interface RelayHost {
   pasteStream: boolean;
   /** The host lists its terminal's working directory and stages downloads from it. */
   fsBrowse: boolean;
+  /** The host creates folders and accepts direct uploads into listed directories. */
+  fsWrite: boolean;
   /** The host can focus its Herdr panes and send them keys on a window's behalf. */
   paneActions: boolean;
   /** The host can send sanitized text replies into its Herdr panes. */
@@ -150,8 +152,18 @@ export interface RelayClient {
   fsChunkRequests?: number[];
   /** Transfers this window may pull by request id, with their chunk counts. */
   fsDownloads?: Map<string, number>;
+  /** Direct directory uploads this window announced, by request id. */
+  fsUploads?: Map<string, FsUpload>;
   /** Chunked uploads this window announced, by request id. */
   pasteUploads?: Map<string, PasteUpload>;
+}
+
+/** What the relay remembers about one direct directory upload a window announced. */
+interface FsUpload {
+  /** Slices the upload consists of: `max(1, ceil(size / FS_UPLOAD_CHUNK_BYTES))`. */
+  totalChunks: number;
+  /** Slices the workstation asked for and the window has not yet answered. */
+  requested: Set<number>;
 }
 
 /** What the relay remembers about one chunked upload a window announced. */

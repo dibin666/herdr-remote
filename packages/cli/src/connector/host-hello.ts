@@ -41,6 +41,7 @@ export function hostHello(identity: HostHelloIdentity) {
       CAPABILITY.pasteAnyFile,
       CAPABILITY.pasteStream,
       CAPABILITY.fsBrowse,
+      CAPABILITY.fsWrite,
       CAPABILITY.paneActions,
       CAPABILITY.paneReply,
       ...(identity.p2pAvailable ? [CAPABILITY.p2pWebrtc] : []),

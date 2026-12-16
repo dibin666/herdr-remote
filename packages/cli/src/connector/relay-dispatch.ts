@@ -83,6 +83,7 @@ export function dispatchRelayMessage(
         targets.sessions.stop(streamId);
       }
       targets.pasteUploads.drop(streamId);
+      targets.files.drop(streamId);
       return undefined;
     }
     case 'p2p_probe_result':
@@ -111,6 +112,9 @@ export function dispatchRelayMessage(
     case 'fs_preview_request':
     case 'fs_rename_request':
     case 'fs_delete_request':
+    case 'fs_mkdir_request':
+    case 'fs_upload_begin':
+    case 'fs_upload_chunk':
       return targets.files.handle(streamOf(message), message);
     case 'clipboard_read_reply':
       targets.tools.resolveClipboardReadReply(message.requestId, message.text);

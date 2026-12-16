@@ -10,6 +10,7 @@ import {
 } from '@/context/TerminalContext';
 import { attentionCounts } from '@/features/agents/agentAttention';
 import { applyDocumentTitle } from '@/features/agents/documentTitle';
+import { cn } from '@/shared/lib/cn';
 import { KeyboardOfferButton, useKeyboardOffer } from './KeyboardOfferButton';
 import { isCoarsePointerDevice } from './terminalLayout';
 import type { AttachedRenderer } from './terminalRenderer';
@@ -24,6 +25,7 @@ import {
   type TouchDebugState,
   useInboundMetrics,
 } from './touchDebug';
+import { useFileDrop } from './useFileDrop';
 import { useLatest } from './useLatest';
 import { usePasteActions } from './usePasteActions';
 import { usePredictiveEcho } from '@/features/prediction/usePredictiveEcho';
@@ -104,7 +106,15 @@ export const TerminalView: React.FC<TerminalViewProps> = ({ onTerminalFocus, isA
     subscribeToOutput,
     subscribeToPasteFileReady,
   } = useTerminalIO();
-  const { uploadImage } = useUpload();
+  const { uploadImage, uploadImages, uploadFiles, resetUploadProgress } = useUpload();
+  const fileDrop = useFileDrop({
+    isController,
+    warnViewerMode,
+    uploadImage,
+    uploadImages,
+    uploadFiles,
+    resetUploadProgress,
+  });
 
   /**
    * The host's own terminal colors, in xterm's theme shape. Not a theme this
@@ -280,6 +290,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({ onTerminalFocus, isA
         // biome-ignore lint/a11y/noNoninteractiveTabindex: the terminal surface takes focus, like a text field
         tabIndex={0}
         onContextMenu={suppressBrowserMenu}
+        {...fileDrop.handlers}
         aria-label={t('terminal.bufferAriaLabel')}
         role="region"
       >
@@ -338,6 +349,27 @@ export const TerminalView: React.FC<TerminalViewProps> = ({ onTerminalFocus, isA
           onOpen={keyboardOffer.open}
         />
       )}
+
+      {fileDrop.isDragging ? (
+        <div
+          data-testid="terminal-drop-overlay"
+          className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-tui-crust/80 p-4"
+        >
+          <div
+            className={cn(
+              'flex max-w-md flex-col items-center gap-1.5 border-2 border-dashed bg-tui-base/95 px-6 py-5 text-center font-mono',
+              isController ? 'border-tui-accent text-tui-accent' : 'border-tui-warn text-tui-warn',
+            )}
+          >
+            <span className="text-tui-lg font-bold">
+              {isController ? t('terminal.dropOverlayTitle') : t('terminal.dropOverlayViewer')}
+            </span>
+            {isController ? (
+              <span className="text-tui-sm text-tui-muted">{t('terminal.dropOverlayHint')}</span>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
 
       {previewImage ? (
         <ImageLightbox image={previewImage} onClose={() => setPreviewImage(null)} />

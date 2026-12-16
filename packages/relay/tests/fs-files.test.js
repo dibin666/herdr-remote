@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { FS_UPLOAD_MAX_BYTES } from '../src/protocol/index';
 import { RelayServer } from '../src/relay-server';
 import { nextJson, nextMessage, openWebSocket, postJson, relayConfig } from './helpers.js';
 
@@ -22,16 +23,19 @@ async function startRelay(t, config = {}) {
   };
 }
 
-async function connectHost(wsBase, { fsBrowse = true } = {}) {
+async function connectHost(wsBase, { fsBrowse = true, fsWrite = false } = {}) {
   const ws = await openWebSocket(`${wsBase}/ws/host`);
   const ready = nextJson(ws, (msg) => msg.type === 'host_ready');
+  const capabilities = [];
+  if (fsBrowse) capabilities.push('fs_browse');
+  if (fsWrite) capabilities.push('fs_write');
   ws.send(
     JSON.stringify({
       type: 'host_hello',
       protocol: 1,
       hostId: 'host-test',
       token: HOST_AUTH['X-Herdr-Host-Token'],
-      capabilities: fsBrowse ? ['fs_browse'] : [],
+      capabilities,
     }),
   );
   await ready;
@@ -41,7 +45,7 @@ async function connectHost(wsBase, { fsBrowse = true } = {}) {
 async function connectClient(base, wsBase) {
   const pairing = await postJson(`${base}/api/pair/start`, HOST_AUTH);
   const ws = await openWebSocket(`${wsBase}/ws/client`);
-  const ready = nextJson(ws, (msg) => msg.type === 'ready');
+  const readyPromise = nextJson(ws, (msg) => msg.type === 'ready');
   ws.send(
     JSON.stringify({
       type: 'hello',
@@ -52,8 +56,8 @@ async function connectClient(base, wsBase) {
       rows: 24,
     }),
   );
-  await ready;
-  return { ws };
+  const ready = await readyPromise;
+  return { ws, ready };
 }
 
 test('a list request reaches the host stamped with the window stream, and its answer returns', async (t) => {
@@ -286,6 +290,220 @@ test('bad names on preview, rename and delete are dropped before the host', asyn
   assert.equal(await gone(), null);
   client.send(JSON.stringify({ type: 'fs_delete_request', requestId: 'd', name: './a' }));
   assert.equal(await gone(), null);
+
+  client.close();
+  host.close();
+});
+
+test('ready exposes fileWriteSupported from fs_write capability and refuses writes without it', async (t) => {
+  const { base, wsBase } = await startRelay(t);
+  const host = await connectHost(wsBase, { fsBrowse: true, fsWrite: false });
+  const { ws: client, ready } = await connectClient(base, wsBase);
+  assert.equal(ready.fileListSupported, true);
+  assert.equal(ready.fileWriteSupported, false);
+
+  const mkdirErr = nextJson(client, (msg) => msg.type === 'error');
+  client.send(JSON.stringify({ type: 'fs_mkdir_request', requestId: 'mk-1', name: 'notes' }));
+  const err1 = await mkdirErr;
+  assert.equal(err1.code, 'fs_unsupported');
+  assert.equal(err1.requestId, 'mk-1');
+
+  const upErr = nextJson(client, (msg) => msg.type === 'error');
+  client.send(
+    JSON.stringify({ type: 'fs_upload_begin', requestId: 'up-1', name: 'a.txt', size: 10 }),
+  );
+  const err2 = await upErr;
+  assert.equal(err2.code, 'fs_unsupported');
+  assert.equal(err2.requestId, 'up-1');
+
+  client.close();
+  host.close();
+});
+
+test('fs_mkdir_request forwards validated basename and returns fs_mutation_done', async (t) => {
+  const { base, wsBase } = await startRelay(t);
+  const host = await connectHost(wsBase, { fsBrowse: true, fsWrite: true });
+  const { ws: client, ready } = await connectClient(base, wsBase);
+  assert.equal(ready.fileWriteSupported, true);
+
+  // Bad names are dropped before reaching the host.
+  const gone = () => nextMessage(host, () => false, 80).catch(() => null);
+  for (const bad of ['../evil', 'a/b', '.', '..', '']) {
+    client.send(JSON.stringify({ type: 'fs_mkdir_request', requestId: 'mk-bad', name: bad }));
+    assert.equal(await gone(), null, `bad mkdir name ${JSON.stringify(bad)} must be dropped`);
+  }
+
+  const forwarded = nextJson(host, (msg) => msg.type === 'fs_mkdir_request');
+  client.send(JSON.stringify({ type: 'fs_mkdir_request', requestId: 'mk-2', name: 'docs' }));
+  const req = await forwarded;
+  assert.equal(req.requestId, 'mk-2');
+  assert.equal(req.name, 'docs');
+  assert.ok(req.streamId && req.clientId === req.streamId);
+
+  const done = nextJson(client, (msg) => msg.type === 'fs_mutation_done');
+  host.send(
+    JSON.stringify({ type: 'fs_mutation_done', clientId: req.clientId, requestId: 'mk-2' }),
+  );
+  assert.equal((await done).requestId, 'mk-2');
+
+  client.close();
+  host.close();
+});
+
+test('fs_upload pull-based flow registers, enforces pulls, and settles on fs_mutation_done', async (t) => {
+  const { base, wsBase } = await startRelay(t);
+  const host = await connectHost(wsBase, { fsBrowse: true, fsWrite: true });
+  const { ws: client } = await connectClient(base, wsBase);
+
+  const hostBegin = nextJson(host, (msg) => msg.type === 'fs_upload_begin');
+  client.send(
+    JSON.stringify({
+      type: 'fs_upload_begin',
+      requestId: 'fu-1',
+      name: 'report.bin',
+      size: 300 * 1024,
+      overwrite: true,
+    }),
+  );
+  const begin = await hostBegin;
+  assert.equal(begin.requestId, 'fu-1');
+  assert.equal(begin.name, 'report.bin');
+  assert.equal(begin.size, 300 * 1024);
+  assert.equal(begin.overwrite, true);
+  assert.ok(begin.streamId);
+
+  // Uninvited slices must not reach the host.
+  const noChunk = nextMessage(host, (msg) => msg.type === 'fs_upload_chunk', 80).catch(() => null);
+  client.send(
+    JSON.stringify({
+      type: 'fs_upload_chunk',
+      requestId: 'fu-1',
+      index: 0,
+      dataBase64: Buffer.from('uninvited').toString('base64'),
+    }),
+  );
+  assert.equal(await noChunk, null);
+
+  // Host pulls slices 0 and 1.
+  const pull0 = nextJson(client, (msg) => msg.type === 'fs_upload_chunk_request');
+  host.send(
+    JSON.stringify({
+      type: 'fs_upload_chunk_request',
+      clientId: begin.streamId,
+      requestId: 'fu-1',
+      index: 0,
+    }),
+  );
+  assert.equal((await pull0).index, 0);
+
+  const pull1 = nextJson(client, (msg) => msg.type === 'fs_upload_chunk_request');
+  host.send(
+    JSON.stringify({
+      type: 'fs_upload_chunk_request',
+      clientId: begin.streamId,
+      requestId: 'fu-1',
+      index: 1,
+    }),
+  );
+  assert.equal((await pull1).index, 1);
+
+  // Out-of-order answered slices cross cleanly.
+  const got1 = nextJson(host, (msg) => msg.type === 'fs_upload_chunk' && msg.index === 1);
+  client.send(
+    JSON.stringify({
+      type: 'fs_upload_chunk',
+      requestId: 'fu-1',
+      index: 1,
+      dataBase64: Buffer.from('tail').toString('base64'),
+    }),
+  );
+  assert.equal(Buffer.from((await got1).dataBase64, 'base64').toString(), 'tail');
+
+  // Duplicate of already answered slice 1 is dropped.
+  const dup = nextMessage(host, (msg) => msg.type === 'fs_upload_chunk', 80).catch(() => null);
+  client.send(
+    JSON.stringify({
+      type: 'fs_upload_chunk',
+      requestId: 'fu-1',
+      index: 1,
+      dataBase64: Buffer.from('dup').toString('base64'),
+    }),
+  );
+  assert.equal(await dup, null);
+
+  const got0 = nextJson(host, (msg) => msg.type === 'fs_upload_chunk' && msg.index === 0);
+  client.send(
+    JSON.stringify({
+      type: 'fs_upload_chunk',
+      requestId: 'fu-1',
+      index: 0,
+      dataBase64: Buffer.from('head').toString('base64'),
+    }),
+  );
+  assert.equal(Buffer.from((await got0).dataBase64, 'base64').toString(), 'head');
+
+  const done = nextJson(client, (msg) => msg.type === 'fs_mutation_done');
+  host.send(
+    JSON.stringify({ type: 'fs_mutation_done', clientId: begin.streamId, requestId: 'fu-1' }),
+  );
+  assert.equal((await done).requestId, 'fu-1');
+
+  client.close();
+  host.close();
+});
+
+test('fs_upload_begin validates basename, size cap, and allows empty files', async (t) => {
+  const { base, wsBase } = await startRelay(t);
+  const host = await connectHost(wsBase, { fsBrowse: true, fsWrite: true });
+  const { ws: client } = await connectClient(base, wsBase);
+
+  // Oversized upload is rejected with fs_too_large.
+  const tooLargeErr = nextJson(client, (msg) => msg.type === 'error');
+  client.send(
+    JSON.stringify({
+      type: 'fs_upload_begin',
+      requestId: 'fu-big',
+      name: 'huge.bin',
+      size: FS_UPLOAD_MAX_BYTES + 1,
+    }),
+  );
+  const err = await tooLargeErr;
+  assert.equal(err.code, 'fs_too_large');
+  assert.equal(err.requestId, 'fu-big');
+
+  // Traversal basename is dropped before reaching host.
+  const dropped = nextMessage(host, () => false, 80).catch(() => null);
+  client.send(
+    JSON.stringify({ type: 'fs_upload_begin', requestId: 'fu-bad', name: '../x', size: 10 }),
+  );
+  assert.equal(await dropped, null);
+
+  // Empty file (size 0) is allowed and pulls 1 empty slice.
+  const emptyBegin = nextJson(host, (msg) => msg.type === 'fs_upload_begin');
+  client.send(
+    JSON.stringify({ type: 'fs_upload_begin', requestId: 'fu-0', name: 'empty.txt', size: 0 }),
+  );
+  const req = await emptyBegin;
+  assert.equal(req.size, 0);
+
+  client.close();
+  host.close();
+});
+
+test('fs_list_request allows multi-parent chains like ../.. while dropping mixed paths', async (t) => {
+  const { base, wsBase } = await startRelay(t);
+  const host = await connectHost(wsBase, { fsBrowse: true, fsWrite: true });
+  const { ws: client } = await connectClient(base, wsBase);
+
+  const forwarded = nextJson(host, (msg) => msg.type === 'fs_list_request');
+  client.send(JSON.stringify({ type: 'fs_list_request', requestId: 'up-2', dir: '../..' }));
+  const req = await forwarded;
+  assert.equal(req.dir, '../..');
+
+  await new Promise((r) => setTimeout(r, 250));
+  const dropped = nextMessage(host, () => false, 80).catch(() => null);
+  client.send(JSON.stringify({ type: 'fs_list_request', requestId: 'up-bad', dir: '../../etc' }));
+  assert.equal(await dropped, null);
 
   client.close();
   host.close();

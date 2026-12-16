@@ -6,11 +6,20 @@ import path from 'node:path';
 import { FS_LIST_MAX_ENTRIES, type FsListEntry, isFsEntryName } from 'herdr-remote-relay/protocol';
 import type { ZipFileEntry } from '../zip-archive.js';
 
+/** What one stream was last shown; downloads and mutations are whitelisted against it. */
+export interface HostListing {
+  dir: string;
+  entries: Map<string, 'file' | 'dir'>;
+}
+
 /** Max concurrent stat calls while listing a large directory. */
 const LIST_STAT_CONCURRENCY = 32;
 
 /** Read a directory asynchronously, skipping symlinks and capping entries. */
-export async function readDirectoryListing(target: string): Promise<{
+export async function readDirectoryListing(
+  target: string,
+  exclude?: (fullPath: string) => boolean,
+): Promise<{
   entries: FsListEntry[];
   kinds: Map<string, 'file' | 'dir'>;
 }> {
@@ -18,6 +27,7 @@ export async function readDirectoryListing(target: string): Promise<{
   const candidates: { name: string; kind: 'file' | 'dir' }[] = [];
   for (const dirent of dirents) {
     if (!isFsEntryName(dirent.name)) continue;
+    if (exclude?.(path.join(target, dirent.name))) continue;
     const kind = dirent.isDirectory() ? 'dir' : dirent.isFile() ? 'file' : null;
     // Links stay out: nothing a name points at outside this directory is listed.
     if (kind) candidates.push({ name: dirent.name, kind });

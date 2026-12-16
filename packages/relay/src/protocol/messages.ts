@@ -46,6 +46,8 @@ export const CAPABILITY = {
   clipboardForward: 'clipboard_forward',
   /** The host lists its terminal's working directory and stages downloads from it. */
   fsBrowse: 'fs_browse',
+  /** The host creates folders and accepts direct uploads into listed directories. */
+  fsWrite: 'fs_write',
   /** The host can focus one of its Herdr panes and send keys to it. */
   paneActions: 'pane_actions',
   /** The host can send sanitized text replies (and optional Enter) to a Herdr pane. */
@@ -167,12 +169,7 @@ export type ClientJsonMessage =
   | ClientHerdrStartMessage
   | ClientAdminTabOpenMessage
   | ClientPaneActionMessage
-  | Fs.ClientFsListRequestMessage
-  | Fs.ClientFsDownloadRequestMessage
-  | Fs.ClientFsDownloadChunkRequestMessage
-  | Fs.ClientFsPreviewRequestMessage
-  | Fs.ClientFsRenameRequestMessage
-  | Fs.ClientFsDeleteRequestMessage
+  | Fs.ClientFsMessage
   | P2p.ClientP2pMessage;
 
 // ---------------------------------------------------------------------------
@@ -191,6 +188,8 @@ export interface ServerReadyMessage {
   adminTerminalSupported?: boolean;
   /** The workstation can list its terminal's working directory and send files from it. */
   fileListSupported?: boolean;
+  /** The workstation accepts folder creation and direct uploads into listed directories. */
+  fileWriteSupported?: boolean;
   /** The workstation pulls chunked uploads; without it only 3 MB one-shot pastes work. */
   pasteStreamSupported?: boolean;
   /** The workstation can focus its Herdr panes and send them the canned keys. */
@@ -253,6 +252,8 @@ export interface ServerSessionRestartedMessage {
   adminTerminalSupported?: boolean;
   /** As in `ready`: the host may have come back on another release. */
   fileListSupported?: boolean;
+  /** As in `ready`: the host may have come back on another release. */
+  fileWriteSupported?: boolean;
   /** As in `ready`: the host may have come back on another release. */
   pasteStreamSupported?: boolean;
   /** As in `ready`: the host may have come back on another release. */
@@ -351,11 +352,7 @@ export type ServerJsonMessage =
   | ServerPasteFileReadyMessage
   | ServerPasteFileChunkRequestMessage
   | ServerOpenLinkMessage
-  | Fs.ServerFsListResponseMessage
-  | Fs.ServerFsDownloadReadyMessage
-  | Fs.ServerFsDownloadChunkMessage
-  | Fs.ServerFsPreviewResponseMessage
-  | Fs.ServerFsMutationDoneMessage
+  | Fs.ServerFsMessage
   | Clipboard.ServerClipboardWriteMessage
   | Clipboard.ServerClipboardReadMessage
   | Status.ServerAgentStatusMessage
@@ -485,11 +482,7 @@ export type HostMessage =
   | HostPasteFileReadyMessage
   | HostPasteFileChunkRequestMessage
   | HostOpenLinkMessage
-  | Fs.HostFsListResponseMessage
-  | Fs.HostFsDownloadReadyMessage
-  | Fs.HostFsDownloadChunkMessage
-  | Fs.HostFsPreviewResponseMessage
-  | Fs.HostFsMutationDoneMessage
+  | Fs.HostFsMessage
   | Clipboard.HostClipboardWriteMessage
   | Clipboard.HostClipboardReadMessage
   | P2p.HostP2pMessage

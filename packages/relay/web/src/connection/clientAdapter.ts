@@ -106,6 +106,7 @@ export class HerdrClientAdapter extends RelaySocket {
           msg.pasteStreamSupported,
           msg.paneActionsSupported,
           msg.paneReplySupported,
+          msg.fileWriteSupported,
         );
         this.emit('terminalFont', msg.terminalFont ?? null);
         this.applySessionP2p(msg);
@@ -159,7 +160,11 @@ export class HerdrClientAdapter extends RelaySocket {
           this.authFailureCode = String(msg.code);
           this.setState('error', msg.message, this.authFailureCode);
         }
-        this.emit('error', { code: msg.code, message: msg.message });
+        this.emit('error', {
+          code: msg.code,
+          message: msg.message,
+          ...(msg.requestId ? { requestId: msg.requestId } : {}),
+        });
         break;
       }
 
@@ -235,6 +240,11 @@ export class HerdrClientAdapter extends RelaySocket {
 
       case 'fs_mutation_done': {
         this.emit('fsMutationDone', msg);
+        break;
+      }
+
+      case 'fs_upload_chunk_request': {
+        this.emit('fsUploadChunkRequest', msg);
         break;
       }
 
@@ -458,5 +468,31 @@ export class HerdrClientAdapter extends RelaySocket {
   /** Remove a listed entry. */
   public sendFsDeleteRequest(requestId: string, name: string): void {
     this.sendJson({ type: 'fs_delete_request', requestId, name });
+  }
+
+  /** Create a new folder inside the currently listed directory. */
+  public sendFsMkdirRequest(requestId: string, name: string): void {
+    this.sendJson({ type: 'fs_mkdir_request', requestId, name });
+  }
+
+  /** Announce a direct file upload into the currently listed directory. */
+  public sendFsUploadBegin(
+    requestId: string,
+    name: string,
+    size: number,
+    overwrite?: boolean,
+  ): void {
+    this.sendJson({
+      type: 'fs_upload_begin',
+      requestId,
+      name,
+      size,
+      ...(overwrite ? { overwrite: true } : {}),
+    });
+  }
+
+  /** One slice of a direct directory upload, answering the workstation's pull. */
+  public sendFsUploadChunk(requestId: string, index: number, dataBase64: string): void {
+    this.sendJson({ type: 'fs_upload_chunk', requestId, index, dataBase64 });
   }
 }

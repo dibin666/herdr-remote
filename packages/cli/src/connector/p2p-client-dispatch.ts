@@ -4,6 +4,7 @@
 
 import {
   type ClientJsonMessage,
+  FS_REQUEST_ID,
   type P2pBinaryChunkMeta,
   PASTE_FILE_MIME,
   type PaneActionKind,
@@ -236,6 +237,7 @@ export class P2pClientDispatcher {
       }
 
       case 'fs_list_request': {
+        if (typeof message.requestId !== 'string' || !FS_REQUEST_ID.test(message.requestId)) return;
         const rate = this.rateFor(streamId);
         if (rate.fsListAt && now - rate.fsListAt < FS_LIST_REPEAT_MS) return;
         rate.fsListAt = now;
@@ -251,7 +253,11 @@ export class P2pClientDispatcher {
       case 'fs_download_chunk_request':
       case 'fs_preview_request':
       case 'fs_rename_request':
-      case 'fs_delete_request': {
+      case 'fs_delete_request':
+      case 'fs_mkdir_request':
+      case 'fs_upload_begin':
+      case 'fs_upload_chunk': {
+        if (typeof message.requestId !== 'string' || !FS_REQUEST_ID.test(message.requestId)) return;
         void this.targets.files.handle(streamId, {
           ...message,
           clientId: streamId,

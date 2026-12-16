@@ -24,8 +24,11 @@ import {
   requestFsDelete,
   requestFsDownload,
   requestFsList,
+  requestFsMkdir,
   requestFsPreview,
   requestFsRename,
+  requestFsUploadBegin,
+  requestFsUploadChunk,
 } from './fs-proxy.js';
 import {
   allowClientHandshake,
@@ -212,6 +215,7 @@ export function handleClientConnection(
         ...(host.shellProfile ? { shellProfile: host.shellProfile } : {}),
         adminTerminalSupported: host.adminTabsAvailable,
         fileListSupported: host.fsBrowse,
+        fileWriteSupported: host.fsWrite,
         pasteStreamSupported: host.pasteStream,
         paneActionsSupported: host.paneActions,
         paneReplySupported: host.paneReply,
@@ -439,6 +443,12 @@ function handleClientMessage(
     requestFsRename(host, client, message);
   } else if (message.type === 'fs_delete_request') {
     requestFsDelete(host, client, message);
+  } else if (message.type === 'fs_mkdir_request') {
+    requestFsMkdir(host, client, message);
+  } else if (message.type === 'fs_upload_begin') {
+    requestFsUploadBegin(host, client, message);
+  } else if (message.type === 'fs_upload_chunk') {
+    requestFsUploadChunk(host, client, message);
   } else if (message.type === 'claim_control') {
     // Control is no longer a lease. Answering the old request keeps clients
     // built against the previous protocol working.

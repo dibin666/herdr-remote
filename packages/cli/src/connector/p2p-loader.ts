@@ -105,6 +105,7 @@ export const P2P_DIRECT_HOST_TYPES = new Set([
   'fs_download_chunk',
   'fs_preview_response',
   'fs_mutation_done',
+  'fs_upload_chunk_request',
   'paste_file_ready',
   'paste_file_chunk_request',
   'open_link',

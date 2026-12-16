@@ -16,12 +16,21 @@ export const FS_LIST_MAX_ENTRIES = 4096;
 /** A slice of a download, before base64. The same size fonts use. */
 export const FS_DOWNLOAD_CHUNK_BYTES = 256 * 1024;
 
+/** A slice of a direct directory upload, before base64. Matches download chunks. */
+export const FS_UPLOAD_CHUNK_BYTES = 256 * 1024;
+
 /**
  * The most a whole download may be, zipped or not. Base64 grows it by a third
  * on the wire, but the browser assembles the decoded bytes, so the cap is on
  * what those bytes are — generous, still short of what a phone's tab survives.
  */
 export const FS_DOWNLOAD_MAX_BYTES = 128 * 1024 * 1024;
+
+/** Largest single file accepted for direct upload into a listed directory. */
+export const FS_UPLOAD_MAX_BYTES = 128 * 1024 * 1024;
+
+/** Maximum parent steps one `fs_list_request.dir` chain (`../..`) may walk. */
+export const FS_PARENT_CHAIN_MAX_STEPS = 64;
 
 /** The most names one `fs_download_request` may pick. */
 export const FS_DOWNLOAD_MAX_NAMES = 1024;
@@ -67,13 +76,28 @@ export function isFsEntryName(value: unknown): value is string {
 }
 
 /**
+ * Whether `value` is a chain of `'..'` segments (`'..'`, `'../..'`, …) within
+ * the allowed depth. Only parent traversal is matched — never a mixed path.
+ */
+export function isFsParentChain(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\.\.(?:\/\.\.)*$/.test(value)) return false;
+  return (value.length + 1) / 3 <= FS_PARENT_CHAIN_MAX_STEPS;
+}
+
+/**
  * Whether `value` may ride on `fs_list_request.dir`: `'.'` re-reads the
- * directory the last listing pinned, `'..'` goes to its parent, and anything
- * else must be one of the names it contained — which `isFsEntryName` rules
- * out for both sentinels, so they can never collide with a real entry.
+ * directory the last listing pinned, `'..'` (or a chain like `'../..'`) walks
+ * to an ancestor, and anything else must be one of the names it contained —
+ * which `isFsEntryName` rules out for sentinels, so they never collide.
  */
 export function isFsListDir(value: unknown): value is string {
-  return value === '.' || value === '..' || isFsEntryName(value);
+  return value === '.' || isFsParentChain(value) || isFsEntryName(value);
+}
+
+/** Decoded length an `fs_upload_chunk` slice must carry, by position. */
+export function fsUploadChunkSize(size: number, totalChunks: number, index: number): number {
+  if (index < 0 || index >= totalChunks) return -1;
+  return index === totalChunks - 1 ? size - index * FS_UPLOAD_CHUNK_BYTES : FS_UPLOAD_CHUNK_BYTES;
 }
 
 /**
@@ -128,6 +152,31 @@ export interface ClientFsDeleteRequestMessage {
   name: string;
 }
 
+/** Create a new subdirectory inside the currently listed directory. */
+export interface ClientFsMkdirRequestMessage {
+  type: 'fs_mkdir_request';
+  requestId: string;
+  name: string;
+}
+
+/** Announce a direct file upload into the currently listed directory. */
+export interface ClientFsUploadBeginMessage {
+  type: 'fs_upload_begin';
+  requestId: string;
+  name: string;
+  size: number;
+  /** Replace an existing regular file when true; default rejects with `fs_exists`. */
+  overwrite?: boolean;
+}
+
+/** One slice of a direct directory upload, answering the workstation's pull. */
+export interface ClientFsUploadChunkMessage {
+  type: 'fs_upload_chunk';
+  requestId: string;
+  index: number;
+  dataBase64: string;
+}
+
 /** The directory's entries; `cwd` is where they were listed, for display. */
 export interface ServerFsListResponseMessage {
   type: 'fs_list_response';
@@ -171,10 +220,17 @@ export interface ServerFsPreviewResponseMessage {
   truncated: boolean;
 }
 
-/** A rename or delete went through; the window re-reads for fresh entries. */
+/** A rename, delete, mkdir or upload went through; the window re-reads for fresh entries. */
 export interface ServerFsMutationDoneMessage {
   type: 'fs_mutation_done';
   requestId: string;
+}
+
+/** The workstation asks for one slice of a direct upload this window announced. */
+export interface ServerFsUploadChunkRequestMessage {
+  type: 'fs_upload_chunk_request';
+  requestId: string;
+  index: number;
 }
 
 export interface HostFsListResponseMessage extends ServerFsListResponseMessage {
@@ -198,6 +254,11 @@ export interface HostFsPreviewResponseMessage extends ServerFsPreviewResponseMes
 }
 
 export interface HostFsMutationDoneMessage extends ServerFsMutationDoneMessage {
+  clientId?: string;
+  streamId?: string;
+}
+
+export interface HostFsUploadChunkRequestMessage extends ServerFsUploadChunkRequestMessage {
   clientId?: string;
   streamId?: string;
 }
@@ -232,6 +293,51 @@ export interface RelayFsDeleteRequestMessage extends ClientFsDeleteRequestMessag
   streamId?: string;
 }
 
+export interface RelayFsMkdirRequestMessage extends ClientFsMkdirRequestMessage {
+  clientId?: string;
+  streamId?: string;
+}
+
+export interface RelayFsUploadBeginMessage extends ClientFsUploadBeginMessage {
+  clientId?: string;
+  streamId?: string;
+}
+
+export interface RelayFsUploadChunkMessage extends ClientFsUploadChunkMessage {
+  clientId?: string;
+  streamId?: string;
+}
+
+/** Every fs message a browser may send. */
+export type ClientFsMessage =
+  | ClientFsListRequestMessage
+  | ClientFsDownloadRequestMessage
+  | ClientFsDownloadChunkRequestMessage
+  | ClientFsPreviewRequestMessage
+  | ClientFsRenameRequestMessage
+  | ClientFsDeleteRequestMessage
+  | ClientFsMkdirRequestMessage
+  | ClientFsUploadBeginMessage
+  | ClientFsUploadChunkMessage;
+
+/** Every fs message the relay may send a browser. */
+export type ServerFsMessage =
+  | ServerFsListResponseMessage
+  | ServerFsDownloadReadyMessage
+  | ServerFsDownloadChunkMessage
+  | ServerFsPreviewResponseMessage
+  | ServerFsMutationDoneMessage
+  | ServerFsUploadChunkRequestMessage;
+
+/** Every fs message a host may send the relay. */
+export type HostFsMessage =
+  | HostFsListResponseMessage
+  | HostFsDownloadReadyMessage
+  | HostFsDownloadChunkMessage
+  | HostFsPreviewResponseMessage
+  | HostFsMutationDoneMessage
+  | HostFsUploadChunkRequestMessage;
+
 /** Every fs request a host may be handed, after the relay stamped its stream. */
 export type RelayFsRequestMessage =
   | RelayFsListRequestMessage
@@ -239,4 +345,7 @@ export type RelayFsRequestMessage =
   | RelayFsDownloadChunkRequestMessage
   | RelayFsPreviewRequestMessage
   | RelayFsRenameRequestMessage
-  | RelayFsDeleteRequestMessage;
+  | RelayFsDeleteRequestMessage
+  | RelayFsMkdirRequestMessage
+  | RelayFsUploadBeginMessage
+  | RelayFsUploadChunkMessage;

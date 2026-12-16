@@ -29,6 +29,8 @@ import {
   forwardFsMutationDone,
   forwardFsPreview,
   forwardFsReady,
+  forwardFsUploadChunkRequest,
+  settleFsUpload,
 } from './fs-proxy.js';
 import { forwardPasteFileChunkRequest, settlePasteUpload } from './paste-proxy.js';
 import { generateProbeNonce } from './p2p-probe.js';
@@ -118,6 +120,7 @@ function createHostRecord(
     pasteAnyFile: capabilities.includes(CAPABILITY.pasteAnyFile),
     pasteStream: capabilities.includes(CAPABILITY.pasteStream),
     fsBrowse: capabilities.includes(CAPABILITY.fsBrowse),
+    fsWrite: capabilities.includes(CAPABILITY.fsWrite),
     paneActions: capabilities.includes(CAPABILITY.paneActions),
     paneReply: capabilities.includes(CAPABILITY.paneReply),
     p2pWebrtc,
@@ -358,8 +361,11 @@ function handleHostMessage(
     forwardFsPreview(client, message);
   } else if (message.type === 'fs_mutation_done') {
     forwardFsMutationDone(client, message);
+  } else if (message.type === 'fs_upload_chunk_request') {
+    forwardFsUploadChunkRequest(client, message);
   } else if (message.type === 'paste_file_ready') {
     settlePasteUpload(client, message.requestId);
+    settleFsUpload(client, message.requestId);
     jsonSend(client.ws, {
       type: 'paste_file_ready',
       path: message.path,
@@ -393,6 +399,7 @@ function handleHostMessage(
     }
     if (message.code === 'host_font_subset_failed') settleFontSubset(client);
     settlePasteUpload(client, message.requestId);
+    settleFsUpload(client, message.requestId);
     jsonSend(client.ws, {
       type: 'error',
       code: message.code || 'host_error',

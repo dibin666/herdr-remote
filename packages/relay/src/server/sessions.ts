@@ -49,6 +49,7 @@ export function releaseSession(
   client.session = null;
   // Uploads lived on that stream's host pulls; they do not survive it.
   client.pasteUploads?.clear();
+  client.fsUploads?.clear();
 }
 
 /** Start a dedicated PTY session for one attached client, sending `session_start` before any browser P2P bootstrap. */
@@ -108,6 +109,7 @@ export function startSession(
       ...(host.shellProfile ? { shellProfile: host.shellProfile } : {}),
       adminTerminalSupported: host.adminTabsAvailable,
       fileListSupported: host.fsBrowse,
+      fileWriteSupported: host.fsWrite,
       pasteStreamSupported: host.pasteStream,
       paneActionsSupported: host.paneActions,
       paneReplySupported: host.paneReply,

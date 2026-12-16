@@ -4,9 +4,15 @@
 // no — the same discipline font transfers use.
 
 import { useCallback, useEffect, useRef } from 'react';
-import type { FsListEntry } from '@protocol/files';
+import {
+  FS_UPLOAD_CHUNK_BYTES,
+  FS_UPLOAD_MAX_BYTES,
+  type FsListEntry,
+  isFsEntryName,
+} from '@protocol/files';
 import type { HerdrClientAdapter } from '@/connection/clientAdapter';
 import { decodeBase64 } from '@/features/hostFont/hostFont';
+import { encodeBase64 } from '@/features/paste/imagePaste';
 import { newFsRequestId } from './fileList';
 
 /** A listing that has not arrived by now is not coming. */
@@ -15,6 +21,19 @@ const LIST_TIMEOUT_MS = 15_000;
 const READY_TIMEOUT_MS = 60_000;
 /** One slice that has not arrived by now is not coming. */
 const CHUNK_TIMEOUT_MS = 30_000;
+/** How long the host may stay silent mid-upload before we give up. */
+const UPLOAD_STALL_TIMEOUT_MS = 30_000;
+
+/** Read one upload slice from a browser File/Blob without loading the whole file. */
+function readUploadSlice(file: Blob, index: number): Promise<Uint8Array> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(new Uint8Array(reader.result as ArrayBuffer));
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to read slice'));
+    const start = index * FS_UPLOAD_CHUNK_BYTES;
+    reader.readAsArrayBuffer(file.slice(start, start + FS_UPLOAD_CHUNK_BYTES));
+  });
+}
 
 interface Pending<T> {
   resolve: (value: T) => void;
@@ -37,6 +56,14 @@ interface PendingDownload extends Pending<{ name: string; blob: Blob }> {
   onProgress?: (received: number, total: number) => void;
 }
 
+interface PendingUpload extends Pending<void> {
+  file: Blob;
+  size: number;
+  totalChunks: number;
+  sentBytes: number;
+  onProgress?: (sent: number, total: number) => void;
+}
+
 export class FsRequestError extends Error {
   code: string;
   constructor(code: string, message: string) {
@@ -52,6 +79,7 @@ export function useHostFiles(adapter: HerdrClientAdapter | null) {
   const pendingChunksRef = useRef(new Map<string, Pending<Uint8Array>>());
   const pendingPreviewsRef = useRef(new Map<string, Pending<FsPreviewResult>>());
   const pendingMutationsRef = useRef(new Map<string, Pending<void>>());
+  const pendingUploadsRef = useRef(new Map<string, PendingUpload>());
 
   const rejectAll = useCallback((code: string, message: string) => {
     for (const map of [
@@ -60,6 +88,7 @@ export function useHostFiles(adapter: HerdrClientAdapter | null) {
       pendingChunksRef.current,
       pendingPreviewsRef.current,
       pendingMutationsRef.current,
+      pendingUploadsRef.current,
     ] as Array<Map<string, Pending<unknown>>>) {
       for (const pending of map.values()) {
         clearTimeout(pending.timer);
@@ -208,6 +237,51 @@ export function useHostFiles(adapter: HerdrClientAdapter | null) {
     [adapter, mutateEntry],
   );
 
+  const createDir = useCallback(
+    (name: string) => mutateEntry((requestId) => adapter?.sendFsMkdirRequest(requestId, name)),
+    [adapter, mutateEntry],
+  );
+
+  /** Upload one file directly into the currently listed directory, pulled in slices. */
+  const uploadFileToDir = useCallback(
+    (
+      file: File,
+      options?: { overwrite?: boolean; onProgress?: (sent: number, total: number) => void },
+    ): Promise<void> =>
+      new Promise<void>((resolve, reject) => {
+        if (adapter?.getState() !== 'connected') {
+          reject(new FsRequestError('disconnected', 'no connection'));
+          return;
+        }
+        if (!isFsEntryName(file.name)) {
+          reject(new FsRequestError('fs_upload_failed', 'not a usable name'));
+          return;
+        }
+        if (file.size > FS_UPLOAD_MAX_BYTES) {
+          reject(new FsRequestError('fs_too_large', 'file exceeds 128 MB upload limit'));
+          return;
+        }
+        const requestId = newFsRequestId();
+        const totalChunks = Math.max(1, Math.ceil(file.size / FS_UPLOAD_CHUNK_BYTES));
+        const timer = setTimeout(() => {
+          pendingUploadsRef.current.delete(requestId);
+          reject(new FsRequestError('fs_timeout', 'the workstation stopped answering'));
+        }, UPLOAD_STALL_TIMEOUT_MS);
+        pendingUploadsRef.current.set(requestId, {
+          file,
+          size: file.size,
+          totalChunks,
+          sentBytes: 0,
+          onProgress: options?.onProgress,
+          resolve,
+          reject,
+          timer,
+        });
+        adapter.sendFsUploadBegin(requestId, file.name, file.size, options?.overwrite);
+      }),
+    [adapter],
+  );
+
   useEffect(() => {
     if (!adapter) return undefined;
     const pendingLists = pendingListsRef.current;
@@ -215,6 +289,7 @@ export function useHostFiles(adapter: HerdrClientAdapter | null) {
     const pendingChunks = pendingChunksRef.current;
     const pendingPreviews = pendingPreviewsRef.current;
     const pendingMutations = pendingMutationsRef.current;
+    const pendingUploads = pendingUploadsRef.current;
 
     const offList = adapter.on('fsListResponse', (message) => {
       const waiting = pendingLists.get(message.requestId);
@@ -280,20 +355,59 @@ export function useHostFiles(adapter: HerdrClientAdapter | null) {
 
     const offMutation = adapter.on('fsMutationDone', (message) => {
       const waiting = pendingMutations.get(message.requestId);
-      if (!waiting) return;
-      pendingMutations.delete(message.requestId);
-      clearTimeout(waiting.timer);
-      waiting.resolve();
+      if (waiting) {
+        pendingMutations.delete(message.requestId);
+        clearTimeout(waiting.timer);
+        waiting.resolve();
+        return;
+      }
+      const upload = pendingUploads.get(message.requestId);
+      if (!upload) return;
+      pendingUploads.delete(message.requestId);
+      clearTimeout(upload.timer);
+      upload.onProgress?.(upload.size, upload.size);
+      upload.resolve();
+    });
+
+    const offUploadPull = adapter.on('fsUploadChunkRequest', (message) => {
+      const upload = pendingUploads.get(message.requestId);
+      if (!upload || !Number.isInteger(message.index)) return;
+      if (message.index < 0 || message.index >= upload.totalChunks) return;
+      const rearm = () => {
+        clearTimeout(upload.timer);
+        upload.timer = setTimeout(() => {
+          pendingUploads.delete(message.requestId);
+          upload.reject(new FsRequestError('fs_timeout', 'the workstation stopped answering'));
+        }, UPLOAD_STALL_TIMEOUT_MS);
+      };
+      rearm();
+      void readUploadSlice(upload.file, message.index)
+        .then((bytes) => {
+          if (pendingUploads.get(message.requestId) !== upload) return;
+          adapter.sendFsUploadChunk(message.requestId, message.index, encodeBase64(bytes));
+          upload.sentBytes = Math.min(upload.size, upload.sentBytes + bytes.length);
+          upload.onProgress?.(upload.sentBytes, upload.size);
+          rearm();
+        })
+        .catch(() => {
+          if (pendingUploads.get(message.requestId) !== upload) return;
+          pendingUploads.delete(message.requestId);
+          clearTimeout(upload.timer);
+          upload.reject(new FsRequestError('fs_upload_failed', 'failed to read upload slice'));
+        });
     });
 
     const offError = adapter.on('error', (error) => {
       const code = typeof error.code === 'string' ? error.code : 'fs_failed';
       if (!code.startsWith('fs_')) return;
-      const requestId = (error as { requestId?: string }).requestId;
+      const requestId = error.requestId;
       if (requestId) {
-        for (const map of [pendingLists, pendingPreviews, pendingMutations] as Array<
-          Map<string, Pending<unknown>>
-        >) {
+        for (const map of [
+          pendingLists,
+          pendingPreviews,
+          pendingMutations,
+          pendingUploads,
+        ] as Array<Map<string, Pending<unknown>>>) {
           const waiting = map.get(requestId);
           if (!waiting) continue;
           map.delete(requestId);
@@ -310,7 +424,8 @@ export function useHostFiles(adapter: HerdrClientAdapter | null) {
         pendingLists.size > 0 ||
         pendingDownloads.size > 0 ||
         pendingPreviews.size > 0 ||
-        pendingMutations.size > 0
+        pendingMutations.size > 0 ||
+        pendingUploads.size > 0
       ) {
         rejectAll(code, error.message);
       }
@@ -326,11 +441,20 @@ export function useHostFiles(adapter: HerdrClientAdapter | null) {
       offChunk();
       offPreview();
       offMutation();
+      offUploadPull();
       offError();
       offState();
       rejectAll('disconnected', 'the connection dropped');
     };
   }, [adapter, rejectAll, rejectDownload, requestChunk]);
 
-  return { listFiles, downloadFiles, previewFile, renameEntry, deleteEntry };
+  return {
+    listFiles,
+    downloadFiles,
+    previewFile,
+    renameEntry,
+    deleteEntry,
+    createDir,
+    uploadFileToDir,
+  };
 }
