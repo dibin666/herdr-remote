@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import dgram from 'node:dgram';
 import { test } from 'vitest';
 import {
   P2P_DC_BUFFERED_HIGH_BYTES,
@@ -10,8 +11,14 @@ import {
 import { AutoNatProbeManager } from '../src/connector/p2p-autonat.js';
 import { P2pDataChannelBridge } from '../src/connector/p2p-datachannel.js';
 import { DirectEndpointHost } from '../src/connector/p2p-endpoint-host.js';
+import { mergeHostIceServers } from '../src/connector/p2p-ice-helpers.js';
 import { resolveDirectPortRange } from '../src/connector/p2p-loader.js';
 import { P2pPeers } from '../src/connector/p2p-peers.js';
+import {
+  P2pPinholeWarmer,
+  isAllowedCandidatePair,
+  isBlockedLocalCandidateLine,
+} from '../src/connector/p2p-punch.js';
 import { WebRtcHostSession } from '../src/connector/p2p-webrtc.js';
 
 function createFakeWerift() {
@@ -209,7 +216,7 @@ test('host symmetric_sequential strategy trickles predicted local srflx ports to
       sdpMLineIndex: 0,
     },
   });
-  // Local srflx candidate triggers 10 predicted srflx candidates at stride +3.
+  // Local srflx candidate triggers 20 predicted srflx candidates at stride +3.
   pc.onicecandidate({
     candidate: {
       candidate:
@@ -226,8 +233,8 @@ test('host symmetric_sequential strategy trickles predicted local srflx ports to
   );
   assert.ok(cands.some((c) => c.includes('198.51.100.5 50000 typ srflx')));
   assert.ok(cands.some((c) => c.includes('198.51.100.5 50003 typ srflx')));
-  assert.ok(cands.some((c) => c.includes('198.51.100.5 50030 typ srflx')));
-  assert.equal(cands.length, 11);
+  assert.ok(cands.some((c) => c.includes('198.51.100.5 50060 typ srflx')));
+  assert.equal(cands.length, 21);
 
   session.close();
 });
@@ -923,4 +930,369 @@ test('DirectEndpointHost skips IPv4 literal stunHost for IPv6 reachability and f
   );
   assert.ok(v6Calls4.some((c) => c.host === 'stun.cloudflare.com' && c.port === 3478));
   assert.equal(published4[published4.length - 1]?.ipv6Status, 'firewalled');
+});
+
+test('host filters dead raddr srflx candidates, VPN-to-public pairs, and dead/proxied STUN servers', async (t) => {
+  const hostContext = {
+    natType: 'port_restricted',
+    ipv6Status: 'firewalled',
+    upnpMapped: { udp: false, tcp: false },
+    upnpAvailable: false,
+    iceTcpEnabled: true,
+    probedStunUrls: ['stun:stun.douyucdn.cn:18002', 'stun:stun.chat.bilibili.com:3478'],
+    blockedInterfaceIps: new Set(['172.17.0.1', '198.18.0.0']),
+    vpnInterfaceIps: new Set(['100.122.248.117', 'fd7a:115c:a1e0::7338:f876']),
+    redundantIpv6Ips: new Set(['2409:8a55:6054:7e00:f6d6:d1a5:6bac:4f0b']),
+    preferredIpv4: '192.168.1.10',
+    portMapper: null,
+    allowLoopbackForTest: false,
+  };
+
+  // Keep real LAN srflx and active IPv6 host; drop docker0, Clash utun, Tailscale, wildcard, and deprecated IPv6.
+  assert.equal(
+    isBlockedLocalCandidateLine(
+      'candidate:a 1 udp 1679818751 120.235.200.139 55487 typ srflx raddr 192.168.1.10 rport 41297',
+      hostContext,
+      true,
+    ),
+    false,
+  );
+  assert.equal(
+    isBlockedLocalCandidateLine(
+      'candidate:b 1 udp 1679818751 120.235.200.139 55332 typ srflx raddr 172.17.0.1 rport 39720',
+      hostContext,
+      true,
+    ),
+    true,
+  );
+  assert.equal(
+    isBlockedLocalCandidateLine(
+      'candidate:c 1 udp 1679818751 120.235.200.139 55341 typ srflx raddr 198.18.0.0 rport 41626',
+      hostContext,
+      true,
+    ),
+    true,
+  );
+  assert.equal(
+    isBlockedLocalCandidateLine(
+      'candidate:d 1 udp 1679818751 120.235.200.139 55420 typ srflx raddr 100.122.248.117 rport 46942',
+      hostContext,
+      true,
+    ),
+    true,
+  );
+  assert.equal(
+    isBlockedLocalCandidateLine(
+      'candidate:e 1 udp 1679818751 120.235.200.139 55531 typ srflx raddr 0.0.0.0 rport 33558',
+      hostContext,
+      true,
+    ),
+    true,
+  );
+  assert.equal(
+    isBlockedLocalCandidateLine(
+      'candidate:f 1 udp 2122316799 2409:8a55:6054:7e00:f6d6:d1a5:6bac:4f0b 37925 typ host',
+      hostContext,
+      true,
+    ),
+    true,
+  );
+
+  // Pair filtering: Tailscale pairs with Tailscale, NOT public CGNAT; deprecated IPv6 rejected.
+  assert.equal(
+    isAllowedCandidatePair(
+      {
+        localCandidate: { host: '100.122.248.117' },
+        remoteCandidate: { host: '203.0.113.50' },
+      },
+      hostContext,
+    ),
+    false,
+  );
+  assert.equal(
+    isAllowedCandidatePair(
+      {
+        localCandidate: { host: '100.122.248.117' },
+        remoteCandidate: { host: '100.64.10.20' },
+      },
+      hostContext,
+    ),
+    true,
+  );
+  assert.equal(
+    isAllowedCandidatePair(
+      {
+        localCandidate: { host: '2409:8a55:6054:7e00:f6d6:d1a5:6bac:4f0b' },
+        remoteCandidate: { host: '2409:8a00::1' },
+      },
+      hostContext,
+    ),
+    false,
+  );
+
+  // mergeHostIceServers replaces unreachable/proxied relay STUNs with verified direct STUNs while keeping TURN.
+  const merged = mergeHostIceServers(
+    [
+      { urls: 'stun:dead-tunnel.example:3478' },
+      { urls: 'stun:stun.cloudflare.com:3478' },
+      { urls: 'turn:turn.example:3478?transport=udp', username: 'u', credential: 'p' },
+    ],
+    ['stun:stun.douyucdn.cn:18002', 'stun:stun.chat.bilibili.com:3478'],
+  );
+  assert.deepEqual(merged, [
+    { urls: 'stun:stun.douyucdn.cn:18002' },
+    { urls: 'stun:stun.chat.bilibili.com:3478' },
+    { urls: 'turn:turn.example:3478?transport=udp', username: 'u', credential: 'p' },
+  ]);
+
+  // DirectEndpointHost reports relayStunReachable=false when relay STUN failed and prefers otherAddress server.
+  const published = [];
+  let classifiedPrimary = null;
+  const host = new DirectEndpointHost({
+    enabled: true,
+    portMapper: null,
+    collectInterfaces: () => ({
+      lan: [{ address: '192.168.1.10', interfaceName: 'wlan0', family: 'IPv4', scope: 'lan' }],
+      vpn: [],
+      ipv6: [],
+      publicIpv4: [],
+    }),
+    getRawInterfaces: () => ({}),
+    probeStun: async () => [
+      {
+        url: 'stun:stun.chat.bilibili.com:3478',
+        host: 'stun.chat.bilibili.com',
+        ip: '106.12.251.52',
+        port: 3478,
+        rttMs: 50,
+        mappedAddress: { ip: '120.235.200.139', port: 55000 },
+      },
+      {
+        url: 'stun:stun.miwifi.com:3478',
+        host: 'stun.miwifi.com',
+        ip: '111.206.174.3',
+        port: 3478,
+        rttMs: 70,
+        mappedAddress: { ip: '120.235.200.139', port: 55000 },
+        otherAddress: { ip: '111.206.174.3', port: 3479 },
+      },
+      {
+        url: 'stun:stun.cloudflare.com:3478',
+        host: 'stun.cloudflare.com',
+        ip: '162.159.207.0',
+        port: 3478,
+        rttMs: 250,
+        mappedAddress: { ip: '14.137.237.60', port: 24000 },
+      },
+    ],
+    classifyNat: async (opts) => {
+      classifiedPrimary = opts.primaryStun.host;
+      return {
+        natType: 'port_restricted',
+        samples: [],
+        filtering: 'port_restricted',
+        mapping: 'endpoint_independent',
+      };
+    },
+    rescanIntervalMs: 60_000,
+    onPublishStatus: (s) => published.push(s),
+    log: () => {},
+  });
+  t.onTestFinished(() => host.stop());
+
+  await host.onRelayReady({
+    enabled: true,
+    stunHost: 'tunnel.example.com',
+    stunPort: 3478,
+    iceServers: [{ urls: 'stun:tunnel.example.com:3478' }],
+    companionStunServers: ['stun:stun.chat.bilibili.com:3478', 'stun:stun.miwifi.com:3478'],
+  });
+
+  assert.equal(published[published.length - 1]?.relayStunReachable, false);
+  assert.equal(classifiedPrimary, 'stun.miwifi.com');
+  assert.deepEqual(host.getContext().probedStunUrls, [
+    'stun:stun.chat.bilibili.com:3478',
+    'stun:stun.miwifi.com:3478',
+  ]);
+});
+
+test('P2pPinholeWarmer sends paced authenticated ICE STUN requests on the primary IPv4 UDP socket and stops when connected', async () => {
+  const sent = [];
+  let connected = false;
+  const fakeConn = {
+    localUsername: 'locu',
+    remoteUsername: 'remu',
+    remotePassword: 'remote-ice-password-22ch',
+    iceControlling: false,
+    protocols: [
+      {
+        type: 'stun',
+        localIp: '172.17.0.1',
+        localCandidate: { transport: 'udp', host: '172.17.0.1', type: 'host' },
+        async sendStun(_msg, addr) {
+          sent.push({ from: 'docker0', addr });
+        },
+      },
+      {
+        type: 'stun',
+        localIp: '100.122.248.117',
+        localCandidate: { transport: 'udp', host: '100.122.248.117', type: 'host' },
+        async sendStun(_msg, addr) {
+          sent.push({ from: 'tailscale0', addr });
+        },
+      },
+      {
+        type: 'stun',
+        localIp: '192.168.1.10',
+        localCandidate: { transport: 'udp', host: '192.168.1.10', type: 'host' },
+        async sendStun(msg, addr) {
+          sent.push({ from: '192.168.1.10', addr, signed: msg.signed, fp: msg.fp });
+          if (sent.length >= 6) connected = true;
+        },
+      },
+    ],
+    buildRequest() {
+      const msg = {
+        signed: false,
+        fp: false,
+        addIntegrity(key) {
+          assert.equal(key.toString('utf8'), 'remote-ice-password-22ch');
+          this.signed = true;
+          return this;
+        },
+        addFingerprint() {
+          this.fp = true;
+          return this;
+        },
+      };
+      return msg;
+    },
+  };
+
+  const warmer = new P2pPinholeWarmer(
+    {
+      natType: 'port_restricted',
+      ipv6Status: 'none',
+      upnpMapped: { udp: false, tcp: false },
+      upnpAvailable: false,
+      iceTcpEnabled: true,
+      probedStunUrls: [],
+      blockedInterfaceIps: new Set(['172.17.0.1']),
+      vpnInterfaceIps: new Set(['100.122.248.117']),
+      preferredIpv4: '192.168.1.10',
+      portMapper: null,
+      allowLoopbackForTest: false,
+    },
+    {
+      getPc: () => ({}),
+      isDone: () => connected,
+      getTarget: () => ({
+        ip: '203.0.113.88',
+        observedPorts: [41300],
+        excludePorts: new Set([41301]),
+      }),
+    },
+    {
+      startDelayMs: 10,
+      batchSize: 3,
+      batchIntervalMs: 10,
+      wave2aMaxPorts: 20,
+      wave2bMaxPorts: 0,
+      resolveIceConnection: () => fakeConn,
+    },
+  );
+
+  warmer.arm();
+  await new Promise((r) => setTimeout(r, 80));
+  warmer.stop();
+
+  assert.equal(sent.length, 6);
+  assert.ok(sent.every((s) => s.from === '192.168.1.10' && s.signed && s.fp));
+  assert.ok(sent.every((s) => s.addr[0] === '203.0.113.88' && s.addr[1] !== 41301));
+});
+
+test('P2pPinholeWarmer transmits real RFC 8445 ICE STUN Binding Requests from a live werift RTCPeerConnection socket', async (t) => {
+  const { RTCPeerConnection } = await import('werift');
+  const receiver = dgram.createSocket('udp4');
+  await new Promise((resolve) => receiver.bind(0, '127.0.0.1', resolve));
+  t.onTestFinished(() => {
+    try {
+      receiver.close();
+    } catch {
+      // Already closed.
+    }
+  });
+  const receiverPort = receiver.address().port;
+
+  const offerer = new RTCPeerConnection({
+    iceServers: [],
+    iceUseDefaultStunServer: false,
+    iceUseTcp: false,
+    iceInterfaceAddresses: { udp4: '127.0.0.1' },
+  });
+  const answerer = new RTCPeerConnection({
+    iceServers: [],
+    iceUseDefaultStunServer: false,
+    iceUseTcp: false,
+    iceInterfaceAddresses: { udp4: '127.0.0.1' },
+  });
+  t.onTestFinished(() => offerer.close().catch(() => {}));
+  t.onTestFinished(() => answerer.close().catch(() => {}));
+
+  offerer.createDataChannel('herdr-p2p');
+  const offer = await offerer.createOffer();
+  await offerer.setLocalDescription(offer);
+  await answerer.setRemoteDescription(offer);
+  const answer = await answerer.createAnswer();
+  await answerer.setLocalDescription(answer);
+
+  const receivedPacketP = new Promise((resolve) => {
+    receiver.once('message', (msg) => resolve(msg));
+  });
+
+  const warmer = new P2pPinholeWarmer(
+    {
+      natType: 'port_restricted',
+      ipv6Status: 'none',
+      upnpMapped: { udp: false, tcp: false },
+      upnpAvailable: false,
+      iceTcpEnabled: false,
+      probedStunUrls: [],
+      blockedInterfaceIps: new Set(),
+      preferredIpv4: '127.0.0.1',
+      portMapper: null,
+      allowLoopbackForTest: true,
+    },
+    {
+      getPc: () => answerer,
+      isDone: () => false,
+      getTarget: () => ({
+        ip: '127.0.0.1',
+        observedPorts: [receiverPort - 1],
+        excludePorts: new Set(),
+      }),
+    },
+    {
+      startDelayMs: 5,
+      batchSize: 4,
+      batchIntervalMs: 10,
+      wave2aMaxPorts: 4,
+      wave2bMaxPorts: 0,
+    },
+  );
+  t.onTestFinished(() => warmer.stop());
+  warmer.arm();
+
+  const packet = await Promise.race([
+    receivedPacketP,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('timed out waiting for STUN warming packet')), 2_000),
+    ),
+  ]);
+  warmer.stop();
+
+  // Valid RFC 5389/8445 STUN Binding Request: type 0x0001 + magic cookie 0x2112a442.
+  assert.ok(Buffer.isBuffer(packet) && packet.length >= 20);
+  assert.equal(packet.readUInt16BE(0), 0x0001);
+  assert.equal(packet.readUInt32BE(4), 0x2112a442);
 });

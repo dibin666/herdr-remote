@@ -84,6 +84,7 @@ export const zh: TranslationSchema = {
     candidatePrflx: 'prflx',
     candidateRelay: 'relay',
     hostNat: '宿主机 NAT：{nat}',
+    browserNat: '客户端 NAT：{nat}',
     natOpen: '开放网络',
     natFullCone: '完全圆锥 NAT',
     natAddressRestricted: '地址受限 NAT',

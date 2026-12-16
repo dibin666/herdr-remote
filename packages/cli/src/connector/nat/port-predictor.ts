@@ -7,10 +7,15 @@ import { isBlockedCandidateIp, normalizeIp } from './interface-filter.js';
 const MIN_EPHEMERAL_PORT = 1024;
 const MAX_PORT = 65535;
 const MAX_SEQUENTIAL_STRIDE = 64;
+const MAX_NOISY_SEQUENTIAL_SPAN = 256;
 const FORWARD_PREDICTION_STEPS = 12;
 const JITTER_DISTANCES = [1, 2, 3, 4] as const;
-const DEFAULT_REMOTE_MAX_COUNT = 24;
-const DEFAULT_LOCAL_MAX_COUNT = 12;
+const DEFAULT_REMOTE_MAX_COUNT = 32;
+const DEFAULT_LOCAL_MAX_COUNT = 20;
+const DEFAULT_WARM_MAX_COUNT = 256;
+const WARM_PRIMARY_SWEEP = 96;
+const WARM_SECONDARY_SWEEP = 24;
+const CGNAT_PBA_BLOCK_SIZES = [256, 512] as const;
 // RFC 8445 §5.1.2.1 srflx type preference (100) << 24 | localPref (65535) << 8 | component (255).
 const DEFAULT_SRFLX_PRIORITY = ((100 << 24) | (65535 << 8) | 255) >>> 0;
 const FOUNDATION_SANITIZE_PATTERN = /[^a-zA-Z0-9+/]/g;
@@ -156,21 +161,52 @@ export function analyzePeerSrflxCandidates(
 
   const stride = deltas[0];
   const absStride = Math.abs(stride);
-  if (absStride < 1 || absStride > MAX_SEQUENTIAL_STRIDE) {
-    return { natType: 'symmetric_random', ip };
+
+  // Exact constant stride across all observations.
+  if (
+    absStride >= 1 &&
+    absStride <= MAX_SEQUENTIAL_STRIDE &&
+    deltas.every((delta) => delta === stride)
+  ) {
+    return {
+      natType: 'symmetric_sequential',
+      ip,
+      lastPort: orderedDistinct[orderedDistinct.length - 1],
+      stride,
+    };
   }
 
-  // With 3+ samples (2+ deltas), require consistent stride across observations.
-  if (deltas.some((delta) => delta !== stride)) {
-    return { natType: 'symmetric_random', ip };
+  // Carrier CGNATs share port pools across concurrent subscribers, producing
+  // noisy same-sign monotonic steps (e.g. +1, +9) or tight 256-port PBA clusters.
+  const minPort = Math.min(...orderedDistinct);
+  const maxPort = Math.max(...orderedDistinct);
+  const span = maxPort - minPort;
+  if (orderedDistinct.length >= 3 && span <= MAX_NOISY_SEQUENTIAL_SPAN) {
+    const sign = Math.sign(stride);
+    const allMonotonicBounded = deltas.every(
+      (delta) =>
+        Math.sign(delta) === sign &&
+        Math.abs(delta) >= 1 &&
+        Math.abs(delta) <= MAX_SEQUENTIAL_STRIDE,
+    );
+    if (allMonotonicBounded) {
+      const minStep = Math.min(...deltas.map((d) => Math.abs(d)));
+      return {
+        natType: 'symmetric_sequential',
+        ip,
+        lastPort: orderedDistinct[orderedDistinct.length - 1],
+        stride: minStep * sign,
+      };
+    }
+    return {
+      natType: 'symmetric_sequential',
+      ip,
+      lastPort: maxPort,
+      stride: 1,
+    };
   }
 
-  return {
-    natType: 'symmetric_sequential',
-    ip,
-    lastPort: orderedDistinct[orderedDistinct.length - 1],
-    stride,
-  };
+  return { natType: 'symmetric_random', ip };
 }
 
 /**
@@ -282,4 +318,74 @@ export function generatePredictedLocalSrflxCandidates(
       port,
     }),
   );
+}
+
+export interface PinholeWarmingOptions {
+  observedPorts: readonly number[];
+  excludePorts?: ReadonlySet<number>;
+  maxCount?: number;
+  stride?: number;
+}
+
+/**
+ * Build a prioritized list of candidate remote UDP ports for Wave 2 active
+ * NAT pinhole warming on a Cone-NAT host: covers noisy sequential CGNAT drift
+ * (+1..+96 / -1..-24) and aligned carrier Port Block Allocation (PBA) 256/512
+ * windows around the peer's observed srflx port(s).
+ */
+export function generatePinholeWarmingPorts(options: PinholeWarmingOptions): number[] {
+  const validObserved = options.observedPorts.filter(isPredictablePort);
+  const maxCount = Math.max(0, Math.floor(options.maxCount ?? DEFAULT_WARM_MAX_COUNT));
+  if (validObserved.length === 0 || maxCount === 0) return [];
+
+  const seen = new Set<number>(validObserved);
+  if (options.excludePorts) {
+    for (const p of options.excludePorts) seen.add(p);
+  }
+  const ports: number[] = [];
+  const push = (port: number): boolean => {
+    if (ports.length >= maxCount) return false;
+    if (!isPredictablePort(port) || seen.has(port)) return false;
+    seen.add(port);
+    ports.push(port);
+    return true;
+  };
+
+  const minObserved = Math.min(...validObserved);
+  const maxObserved = Math.max(...validObserved);
+  const anchor = validObserved[validObserved.length - 1];
+  const negativeDir = typeof options.stride === 'number' && options.stride < 0;
+
+  // 1. Primary directional sweep for noisy sequential carrier CGNATs.
+  if (negativeDir) {
+    for (let d = 1; d <= WARM_PRIMARY_SWEEP && ports.length < maxCount; d += 1) {
+      push(minObserved - d);
+    }
+    for (let d = 1; d <= WARM_SECONDARY_SWEEP && ports.length < maxCount; d += 1) {
+      push(maxObserved + d);
+    }
+  } else {
+    for (let d = 1; d <= WARM_PRIMARY_SWEEP && ports.length < maxCount; d += 1) {
+      push(maxObserved + d);
+    }
+    for (let d = 1; d <= WARM_SECONDARY_SWEEP && ports.length < maxCount; d += 1) {
+      push(minObserved - d);
+    }
+  }
+
+  // 2. Aligned carrier CGNAT PBA blocks (256-port then 512-port) expanding outward from anchor.
+  for (const blockSize of CGNAT_PBA_BLOCK_SIZES) {
+    if (ports.length >= maxCount) break;
+    const blockStart = Math.max(MIN_EPHEMERAL_PORT, Math.floor(anchor / blockSize) * blockSize);
+    const blockEnd = Math.min(MAX_PORT, blockStart + blockSize - 1);
+    const maxRadius = Math.max(anchor - blockStart, blockEnd - anchor);
+    for (let radius = 1; radius <= maxRadius && ports.length < maxCount; radius += 1) {
+      const hi = anchor + radius;
+      if (hi <= blockEnd) push(hi);
+      const lo = anchor - radius;
+      if (lo >= blockStart) push(lo);
+    }
+  }
+
+  return ports;
 }

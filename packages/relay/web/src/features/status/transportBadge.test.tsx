@@ -149,6 +149,22 @@ describe('transport mode display across WebUI', () => {
     expect(relayBadge.textContent).toBe('中转');
     expect(relayBadge.tagName).toBe('BUTTON');
 
+    // Relay state reporting both host and browser NAT displays both in tooltip/meta.
+    await act(async () => {
+      ws.simulateMessage(
+        JSON.stringify({
+          type: 'p2p_state',
+          mode: 'relay',
+          fallbackReason: 'timeout',
+          hostNatType: 'port_restricted',
+          browserNatType: 'symmetric_sequential',
+        }),
+      );
+    });
+    const natBadge = screen.getByTestId('transport-mode-badge');
+    expect(natBadge.getAttribute('title')).toContain('端口受限 NAT');
+    expect(natBadge.getAttribute('title')).toContain('客户端 NAT：顺序对称 NAT');
+
     await act(async () => {
       fireEvent.click(relayBadge);
     });

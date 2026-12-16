@@ -8,14 +8,11 @@ import {
   DEFAULT_COMPANION_STUN_SERVERS,
   type HostP2pStatusPayload,
   type HostReadyP2pConfig,
-  type IceServerConfig,
   type P2pIpv6Status,
   type P2pNatType,
   type P2pProbeCandidate,
   type P2pProbeResultEntry,
   type P2pUpnpMapped,
-  getIpFamily,
-  normalizeHostLiteral,
 } from 'herdr-remote-relay/protocol';
 import { type HostInterfaces, collectHostInterfaces } from './nat/interface-filter.js';
 import { PortMapper, type PortMapperOptions, type PortMapping } from './nat/port-mapper.js';
@@ -28,18 +25,24 @@ import {
   classifyNatBehavior,
   probeFastestStunServers,
   probeIpv6Reachability,
+  probePreferredLocalSource,
+  selectDirectStunServers,
 } from './nat/stun-probe.js';
 import {
   AutoNatProbeManager,
+  FALLBACK_IPV6_STUN_TARGETS,
   collectBlockedInterfaceIps,
+  collectIpv6StunTargets,
+  collectRedundantIpv6Ips,
+  collectVpnInterfaceIps,
+  extractStunUrls,
+  formatStunUrl,
   signatureOfInterfaces,
 } from './p2p-autonat.js';
 import { resolveDirectPortRange } from './p2p-loader.js';
 
 const INTERFACE_RESCAN_INTERVAL_MS = 60_000;
 const DISCOVERY_BACKOFF_DELAYS_MS = [5_000, 15_000, 30_000, 60_000] as const;
-const DEFAULT_STUN_PORT = 3478;
-const MAX_IPV6_PROBE_TARGETS = 8;
 
 export interface HostP2pContext {
   readonly natType: P2pNatType;
@@ -52,6 +55,9 @@ export interface HostP2pContext {
   readonly directPortRange?: [number, number];
   readonly probedStunUrls: readonly string[];
   readonly blockedInterfaceIps: ReadonlySet<string>;
+  readonly vpnInterfaceIps?: ReadonlySet<string>;
+  readonly redundantIpv6Ips?: ReadonlySet<string>;
+  readonly preferredIpv4?: string;
   readonly portMapper: PortMapper | null;
   readonly allowLoopbackForTest: boolean;
 }
@@ -77,63 +83,6 @@ export interface DirectEndpointHostOptions {
   log(message: string): void;
 }
 
-function formatStunUrl(host: string, port: number): string {
-  const clean = host.trim().replace(/^\[|\]$/g, '');
-  const bracketed = clean.includes(':') ? `[${clean}]` : clean;
-  return `stun:${bracketed}:${port}`;
-}
-
-function extractStunUrls(servers: readonly IceServerConfig[]): string[] {
-  const out: string[] = [];
-  for (const entry of servers) {
-    const urls = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
-    for (const raw of urls) {
-      if (/^stun:/i.test(raw.trim())) out.push(raw.trim());
-    }
-  }
-  return out;
-}
-
-// Build ordered, host-deduplicated STUN targets eligible for IPv6 probing
-// (excluding IPv4 literals so relay configs behind proxies fall back cleanly).
-function collectIpv6StunTargets(
-  config: HostReadyP2pConfig,
-  probed: readonly ProbedStunServer[],
-): Array<{ host: string; port: number }> {
-  const targets: Array<{ host: string; port: number }> = [];
-  const seenHosts = new Set<string>();
-  const addTarget = (rawHost: string | undefined, rawPort?: number) => {
-    if (!rawHost || targets.length >= MAX_IPV6_PROBE_TARGETS) return;
-    const host = normalizeHostLiteral(rawHost);
-    if (!host || getIpFamily(host) === 'ipv4') return;
-    const key = host.toLowerCase();
-    if (seenHosts.has(key)) return;
-    const port =
-      rawPort !== undefined && Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65_535
-        ? rawPort
-        : DEFAULT_STUN_PORT;
-    seenHosts.add(key);
-    targets.push({ host, port });
-  };
-  const addUrl = (rawUrl: string) => {
-    const match = /^stun:(?:\[([^\]]+)\]|([^:?/]+))(?::(\d+))?/i.exec(rawUrl.trim());
-    if (!match) return;
-    const port = match[3] ? Number.parseInt(match[3], 10) : DEFAULT_STUN_PORT;
-    if (!Number.isInteger(port) || port < 1 || port > 65_535) return;
-    addTarget(match[1] || match[2], port);
-  };
-
-  addTarget(config.stunHost, config.stunPort);
-  addTarget(config.stunAltHost, config.stunAltPort ?? config.stunPort);
-  for (const server of probed) addTarget(server.host, server.port);
-  for (const url of config.companionStunServers) addUrl(url);
-  for (const url of extractStunUrls(config.iceServers)) addUrl(url);
-  if (targets.length === 0) {
-    for (const url of DEFAULT_COMPANION_STUN_SERVERS) addUrl(url);
-  }
-  return targets;
-}
-
 export class DirectEndpointHost {
   private readonly iceTcpEnabled: boolean;
   private readonly directPortRange: [number, number] | undefined;
@@ -147,8 +96,12 @@ export class DirectEndpointHost {
   private ipv6Status: P2pIpv6Status = 'none';
   private upnpMapped: P2pUpnpMapped = { udp: false, tcp: false };
   private upnpAvailable: boolean | undefined;
+  private relayStunReachable: boolean | undefined;
   private probedStunServers: ProbedStunServer[] = [];
   private blockedInterfaceIps: Set<string> = new Set();
+  private vpnInterfaceIps: Set<string> = new Set();
+  private redundantIpv6Ips: Set<string> = new Set();
+  private preferredIpv4: string | undefined;
   private lastInterfaceSignature = '';
   private lastPublishedSignature = '';
   private retryTimer: NodeJS.Timeout | null = null;
@@ -185,6 +138,9 @@ export class DirectEndpointHost {
       ...(this.directPortRange ? { directPortRange: this.directPortRange } : {}),
       probedStunUrls: this.probedStunServers.map((s) => s.url),
       blockedInterfaceIps: this.blockedInterfaceIps,
+      vpnInterfaceIps: this.vpnInterfaceIps,
+      redundantIpv6Ips: this.redundantIpv6Ips,
+      ...(this.preferredIpv4 ? { preferredIpv4: this.preferredIpv4 } : {}),
       portMapper: this.portMapper,
       allowLoopbackForTest: this.allowLoopback,
     };
@@ -332,16 +288,35 @@ export class DirectEndpointHost {
     const probeStun = this.options.probeStun ?? probeFastestStunServers;
     const probed = await probeStun(allUrls, { allowLoopbackForTest: this.allowLoopback });
     if (gen !== this.generation) return;
-    this.probedStunServers = probed;
+    this.relayStunReachable = primaryUrl ? probed.some((s) => s.url === primaryUrl) : undefined;
+    const directProbed = selectDirectStunServers(probed);
+    this.probedStunServers = directProbed;
 
+    // Prefer reachable relay STUN or an RFC 5780 OTHER-ADDRESS capable server for filtering probes.
     const primaryServer =
-      (primaryUrl ? probed.find((s) => s.url === primaryUrl) : undefined) ?? probed[0];
-    const altPortServer = altPortUrl ? probed.find((s) => s.url === altPortUrl) : undefined;
-    const altHostServer = altHostUrl ? probed.find((s) => s.url === altHostUrl) : undefined;
+      (primaryUrl ? directProbed.find((s) => s.url === primaryUrl) : undefined) ??
+      directProbed.find((s) => Boolean(s.otherAddress)) ??
+      directProbed[0];
+    const altPortServer = altPortUrl ? directProbed.find((s) => s.url === altPortUrl) : undefined;
+    const altHostServer = altHostUrl ? directProbed.find((s) => s.url === altHostUrl) : undefined;
     const companionServer =
       (altHostServer && primaryServer && altHostServer.ip !== primaryServer.ip
         ? altHostServer
-        : undefined) ?? (primaryServer ? probed.find((s) => s.ip !== primaryServer.ip) : undefined);
+        : undefined) ??
+      (primaryServer ? directProbed.find((s) => s.ip !== primaryServer.ip) : undefined);
+
+    this.vpnInterfaceIps = collectVpnInterfaceIps(interfaces);
+    const [prefV4, prefV6] = await Promise.all([
+      primaryServer
+        ? probePreferredLocalSource('ipv4', primaryServer.ip, primaryServer.port)
+        : Promise.resolve(null),
+      interfaces.ipv6.length > 1
+        ? probePreferredLocalSource('ipv6', FALLBACK_IPV6_STUN_TARGETS[0].host, 3478)
+        : Promise.resolve(null),
+    ]);
+    if (gen !== this.generation) return;
+    this.preferredIpv4 = prefV4 ?? undefined;
+    this.redundantIpv6Ips = collectRedundantIpv6Ips(interfaces, prefV6);
 
     if (primaryServer) {
       const classify = this.options.classifyNat ?? classifyNatBehavior;
@@ -428,6 +403,9 @@ export class DirectEndpointHost {
       ipv6Status: this.ipv6Status,
       upnpMapped: { ...this.upnpMapped },
       iceTcpEnabled: this.iceTcpEnabled,
+      ...(this.relayStunReachable !== undefined
+        ? { relayStunReachable: this.relayStunReachable }
+        : {}),
       ...(probeCandidates && probeCandidates.length > 0 ? { probeCandidates } : {}),
     };
     const signature = JSON.stringify(status);

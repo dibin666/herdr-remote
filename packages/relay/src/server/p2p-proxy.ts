@@ -188,6 +188,7 @@ function hostStatusMateriallyChanged(
     prev.natType !== next.natType ||
     prev.ipv6Status !== next.ipv6Status ||
     prev.iceTcpEnabled !== next.iceTcpEnabled ||
+    prev.relayStunReachable !== next.relayStunReachable ||
     prev.upnpMapped?.udp !== next.upnpMapped?.udp ||
     prev.upnpMapped?.tcp !== next.upnpMapped?.tcp ||
     probeCandidateSignature(prev.probeCandidates) !== probeCandidateSignature(next.probeCandidates)

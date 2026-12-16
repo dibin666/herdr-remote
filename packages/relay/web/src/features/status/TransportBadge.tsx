@@ -77,6 +77,11 @@ function formatHostNat(details: P2pTransportDetails, t: Translate): string | nul
   return t('transport.hostNat', { nat: formatNatType(details.hostNatType, t) });
 }
 
+function formatBrowserNat(details: P2pTransportDetails, t: Translate): string | null {
+  if (!details.browserNatType || details.browserNatType === 'unknown') return null;
+  return t('transport.browserNat', { nat: formatNatType(details.browserNatType, t) });
+}
+
 function formatDirectMeta(details: P2pTransportDetails, t: Translate): string {
   const parts: string[] = [];
   if (details.protocol) parts.push(details.protocol.toUpperCase());
@@ -165,7 +170,8 @@ export function describeTransport(
   }
   const reasonText = describeFallbackReason(details.fallbackReason, t);
   const hostNat = formatHostNat(details, t);
-  const relayMeta = [reasonText, hostNat].filter(Boolean).join(' · ');
+  const browserNat = formatBrowserNat(details, t);
+  const relayMeta = [reasonText, hostNat, browserNat].filter(Boolean).join(' · ');
   const baseTitle = canRetry ? t('transport.relayRetryTitle') : t('transport.relayTitle');
   const title = relayMeta ? `${baseTitle} (${relayMeta})` : baseTitle;
   return {

@@ -9,6 +9,7 @@ import {
   encodeProbeRequest,
   probeFastestStunServers,
   probeIpv6Reachability,
+  selectDirectStunServers,
 } from '../src/connector/nat/stun-probe.js';
 
 const STUN_MAGIC_COOKIE = 0x2112a442;
@@ -277,6 +278,31 @@ test('classifyNatBehavior detects open, full_cone, address_restricted, and port_
   });
   assert.equal(prRes.natType, 'port_restricted');
   assert.equal(prRes.filtering, 'port_restricted');
+
+  // 5. RFC 5389-only STUN server that ignores CHANGE-REQUEST and replies from the SAME port
+  // must NOT be misclassified as address_restricted (real-world stun.chat.bilibili.com behavior).
+  const ignoreChangePrimary = await createMockStunServer(t, ({ sock, txId, rinfo }) => {
+    sock.send(
+      buildMockStunSuccess(txId, { mappedIp: '203.0.113.22', mappedPort: 46100 }),
+      rinfo.port,
+      rinfo.address,
+    );
+  });
+  const ignoreChangeAlt = await createMockStunServer(t, ({ sock, txId, rinfo }) => {
+    sock.send(
+      buildMockStunSuccess(txId, { mappedIp: '203.0.113.22', mappedPort: 46100 }),
+      rinfo.port,
+      rinfo.address,
+    );
+  });
+  const ignoreChangeRes = await classifyNatBehavior({
+    primaryStun: { ip: '127.0.0.1', port: ignoreChangePrimary.port },
+    altPortStun: { ip: '127.0.0.1', port: ignoreChangeAlt.port },
+    localPublicIps: [],
+    retryDelaysMs: [60, 80],
+  });
+  assert.equal(ignoreChangeRes.natType, 'port_restricted');
+  assert.equal(ignoreChangeRes.filtering, 'unknown');
 });
 
 test('classifyNatBehavior detects symmetric_sequential (+1, +2, -1), symmetric_random, udp_blocked, and unknown', async (t) => {
@@ -314,7 +340,13 @@ test('classifyNatBehavior detects symmetric_sequential (+1, +2, -1), symmetric_r
   assert.equal(seqMinus1.natType, 'symmetric_sequential');
   assert.equal(seqMinus1.portStride, -1);
 
-  const randInconsistent = await runSymmetricScenario([53000, 53002, 53040]);
+  // Noisy monotonic carrier CGNAT (+2, +38 within 256-port window) -> symmetric_sequential.
+  const noisySeq = await runSymmetricScenario([53000, 53002, 53040]);
+  assert.equal(noisySeq.natType, 'symmetric_sequential');
+  assert.equal(noisySeq.portStride, 2);
+
+  // Truly random non-monotonic jumps -> symmetric_random.
+  const randInconsistent = await runSymmetricScenario([53000, 41200, 61040]);
   assert.equal(randInconsistent.natType, 'symmetric_random');
   assert.equal(randInconsistent.portStride, undefined);
 
@@ -347,11 +379,14 @@ test('classifyNatBehavior detects symmetric_sequential (+1, +2, -1), symmetric_r
 
 test('probeIpv6Reachability distinguishes open, firewalled, and unreachable IPv6 over udp6', async (t) => {
   let openServer;
+  let openAltResponder;
   try {
+    openAltResponder = await createMockStunServer(t, () => {}, 'udp6');
     openServer = await createMockStunServer(
       t,
-      ({ sock, txId, rinfo }) => {
-        sock.send(
+      ({ sock, txId, changeFlags, rinfo }) => {
+        const sender = changeFlags & 0x02 ? openAltResponder.sock : sock;
+        sender.send(
           buildMockStunSuccess(txId, { mappedIp: '2001:db8::42', mappedPort: rinfo.port }),
           rinfo.port,
           rinfo.address,
@@ -375,6 +410,26 @@ test('probeIpv6Reachability distinguishes open, firewalled, and unreachable IPv6
   });
   assert.equal(openRes.status, 'open');
   assert.equal(openRes.mappedIp, '2001:db8::42');
+  assert.equal(openRes.changePortSupported, true);
+
+  // Server that ignores CHANGE-REQUEST and replies from the SAME port must not report 'open'.
+  const samePortServer = await createMockStunServer(
+    t,
+    ({ sock, txId, rinfo }) => {
+      sock.send(
+        buildMockStunSuccess(txId, { mappedIp: '2001:db8::55', mappedPort: rinfo.port }),
+        rinfo.port,
+        rinfo.address,
+      );
+    },
+    'udp6',
+  );
+  const samePortRes = await probeIpv6Reachability('::1', samePortServer.port, {
+    retryDelaysMs: [50, 50],
+    allowLoopbackForTest: true,
+  });
+  assert.equal(samePortRes.status, 'firewalled');
+  assert.equal(samePortRes.changePortSupported, false);
 
   const firewalledServer = await createMockStunServer(
     t,
@@ -531,4 +586,67 @@ test('createProbeResponder cleans up UDP on TCP bind failure and handles post-li
   assert.doesNotThrow(() =>
     capturedServer.emit('error', new Error('simulated transient TCP error')),
   );
+});
+
+test('selectDirectStunServers filters Clash-proxied VPN exit STUNs while preserving multi-IP CGNAT', () => {
+  // Domestic STUNs share real ISP IP at ~60ms; overseas STUNs routed via Clash proxy share VPN exit IP at ~255ms.
+  const mixed = selectDirectStunServers([
+    {
+      url: 'stun:stun.douyucdn.cn:18002',
+      host: 'stun.douyucdn.cn',
+      ip: '120.232.208.197',
+      port: 18002,
+      rttMs: 62,
+      mappedAddress: { ip: '120.235.200.139', port: 55500, family: 'IPv4' },
+    },
+    {
+      url: 'stun:stun.chat.bilibili.com:3478',
+      host: 'stun.chat.bilibili.com',
+      ip: '106.12.251.52',
+      port: 3478,
+      rttMs: 65,
+      mappedAddress: { ip: '120.235.200.139', port: 55500, family: 'IPv4' },
+    },
+    {
+      url: 'stun:stun.cloudflare.com:3478',
+      host: 'stun.cloudflare.com',
+      ip: '162.159.207.0',
+      port: 3478,
+      rttMs: 255,
+      mappedAddress: { ip: '14.137.237.60', port: 24743, family: 'IPv4' },
+    },
+    {
+      url: 'stun:stun.l.google.com:19302',
+      host: 'stun.l.google.com',
+      ip: '74.125.250.129',
+      port: 19302,
+      rttMs: 262,
+      mappedAddress: { ip: '14.137.237.60', port: 12224, family: 'IPv4' },
+    },
+  ]);
+  assert.deepEqual(
+    mixed.map((s) => s.url),
+    ['stun:stun.douyucdn.cn:18002', 'stun:stun.chat.bilibili.com:3478'],
+  );
+
+  // Multi-IP CGNAT (every STUN sees a unique IP): keep all servers so NAT classification sees multi-IP divergence.
+  const multiIp = selectDirectStunServers([
+    {
+      url: 'stun:a.test:3478',
+      host: 'a.test',
+      ip: '198.51.100.1',
+      port: 3478,
+      rttMs: 20,
+      mappedAddress: { ip: '203.0.113.1', port: 40000, family: 'IPv4' },
+    },
+    {
+      url: 'stun:b.test:3478',
+      host: 'b.test',
+      ip: '198.51.100.2',
+      port: 3478,
+      rttMs: 25,
+      mappedAddress: { ip: '203.0.113.2', port: 40001, family: 'IPv4' },
+    },
+  ]);
+  assert.equal(multiIp.length, 2);
 });

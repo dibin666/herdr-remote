@@ -113,7 +113,12 @@ export async function sendStunRequest(
     changePort?: boolean;
     retryDelaysMs?: readonly number[];
   } = {},
-): Promise<{ response: ParsedStunResponse; rttMs: number } | null> {
+): Promise<{
+  response: ParsedStunResponse;
+  rttMs: number;
+  fromIp: string;
+  fromPort: number;
+} | null> {
   const delays = options.retryDelaysMs?.length
     ? options.retryDelaysMs
     : DEFAULT_STUN_RETRY_DELAYS_MS;
@@ -126,18 +131,30 @@ export async function sendStunRequest(
   // Measure total elapsed time from the first send so packet-loss retries rank behind clean replies.
   const startedAt = performance.now();
   for (const waitMs of delays) {
-    const response = await new Promise<ParsedStunResponse | null>((resolve) => {
+    const reply = await new Promise<{
+      response: ParsedStunResponse;
+      fromIp: string;
+      fromPort: number;
+    } | null>((resolve) => {
       let settled = false;
-      const finish = (value: ParsedStunResponse | null) => {
+      const finish = (
+        value: { response: ParsedStunResponse; fromIp: string; fromPort: number } | null,
+      ) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         socket.off('message', onMessage);
         resolve(value);
       };
-      const onMessage = (msg: Buffer) => {
+      const onMessage = (msg: Buffer, rinfo: dgram.RemoteInfo) => {
         const parsed = parseStunResponse(msg, txId);
-        if (parsed) finish(parsed);
+        if (parsed) {
+          finish({
+            response: parsed,
+            fromIp: normalizeIp(rinfo.address),
+            fromPort: rinfo.port,
+          });
+        }
       };
       const timer = setTimeout(() => finish(null), waitMs);
       timer.unref?.();
@@ -146,11 +163,87 @@ export async function sendStunRequest(
         if (err) finish(null);
       });
     });
-    if (response) {
-      return { response, rttMs: Math.max(0, Math.round(performance.now() - startedAt)) };
+    if (reply) {
+      return {
+        ...reply,
+        rttMs: Math.max(0, Math.round(performance.now() - startedAt)),
+      };
     }
   }
   return null;
+}
+
+/**
+ * Filter out proxy-divergent STUN servers (e.g. overseas STUN routed through a
+ * Clash/Mihomo TUN proxy returning a different VPN exit IP) by keeping the
+ * lowest-RTT mapped-IP group with 2+ consistent servers when multiple distinct
+ * public IPs are observed. Preserves all servers when every server returns a
+ * unique IP (true multi-IP symmetric CGNAT).
+ */
+export function selectDirectStunServers(probed: readonly ProbedStunServer[]): ProbedStunServer[] {
+  if (probed.length <= 1) return [...probed];
+  const byMappedIp = new Map<string, ProbedStunServer[]>();
+  for (const server of probed) {
+    const key = normalizeIp(server.mappedAddress.ip);
+    const list = byMappedIp.get(key) ?? [];
+    list.push(server);
+    byMappedIp.set(key, list);
+  }
+  if (byMappedIp.size <= 1) return [...probed];
+
+  let bestGroup: ProbedStunServer[] | null = null;
+  let bestMinRtt = Number.POSITIVE_INFINITY;
+  for (const group of byMappedIp.values()) {
+    if (group.length < 2) continue;
+    const minRtt = Math.min(...group.map((s) => s.rttMs));
+    if (minRtt < bestMinRtt) {
+      bestMinRtt = minRtt;
+      bestGroup = group;
+    }
+  }
+  return bestGroup ? [...bestGroup].sort((a, b) => a.rttMs - b.rttMs) : [...probed];
+}
+
+/**
+ * Ask the OS routing table which local source IP it selects toward `targetIp`
+ * using a connected UDP socket (sends zero packets on the wire).
+ */
+export async function probePreferredLocalSource(
+  family: 'ipv4' | 'ipv6',
+  targetIp: string,
+  targetPort: number,
+): Promise<string | null> {
+  return new Promise<string | null>((resolve) => {
+    let settled = false;
+    const done = (addr: string | null) => {
+      if (settled) return;
+      settled = true;
+      closeSocketQuietly(socket);
+      resolve(addr);
+    };
+    let socket: dgram.Socket;
+    try {
+      socket = dgram.createSocket(
+        family === 'ipv6' ? { type: 'udp6', ipv6Only: true } : { type: 'udp4' },
+      );
+    } catch {
+      resolve(null);
+      return;
+    }
+    socket.once('error', () => done(null));
+    try {
+      socket.connect(targetPort, targetIp, () => {
+        try {
+          const addr = normalizeIp(socket.address().address);
+          done(isBlockedCandidateIp(addr) ? null : addr);
+        } catch {
+          done(null);
+        }
+      });
+    } catch {
+      done(null);
+    }
+  });
 }
 
 /**
@@ -276,7 +369,8 @@ export async function probeIpv6Reachability(
       changePort: true,
       retryDelaysMs,
     });
-    if (changePort?.response.type === 'success') {
+    // RFC 5780: a reply from the SAME port means the STUN server ignored CHANGE-REQUEST.
+    if (changePort?.response.type === 'success' && changePort.fromPort !== stunPort) {
       return {
         status: 'open',
         mappedIp: mapped.ip,
@@ -286,12 +380,14 @@ export async function probeIpv6Reachability(
       };
     }
 
+    const ignoredChangePort =
+      changePort?.response.type === 'success' && changePort.fromPort === stunPort;
     return {
       status: 'firewalled',
       mappedIp: mapped.ip,
       mappedPort: mapped.port,
       rttMs: initial.rttMs,
-      changePortSupported: changePort?.response.type !== 'error',
+      changePortSupported: !ignoredChangePort && changePort?.response.type !== 'error',
     };
   } catch {
     return { status: 'none' };

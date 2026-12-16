@@ -31,11 +31,13 @@ import {
   parseSrflxCandidateLine,
 } from './nat/port-predictor.js';
 import type { HostP2pContext } from './p2p-endpoint-host.js';
+import type { PinholeWarmingTarget } from './p2p-punch.js';
 
 const UPNP_UDP_PRIORITY = ((105 << 24) | (65_535 << 8) | 255) >>> 0;
 const UPNP_TCP_PRIORITY = ((95 << 24) | (65_535 << 8) | 255) >>> 0;
-const HOST_PREDICTION_MAX_COUNT = 10;
-const REMOTE_PREDICTION_MAX_COUNT = 24;
+const HOST_PREDICTION_MAX_COUNT = 20;
+const REMOTE_PREDICTION_MAX_COUNT = 32;
+const MAX_HOST_PROBED_STUNS = 3;
 
 interface ParsedHostCandidate {
   protocol: PortMapProtocol;
@@ -74,24 +76,39 @@ function formatUpnpCandidateLine(params: {
   return `candidate:upnpu${params.localPort} 1 udp ${UPNP_UDP_PRIORITY} ${params.externalIp} ${params.externalPort} typ srflx raddr ${params.localIp} rport ${params.localPort}`;
 }
 
+function isTurnEntry(entry: IceServerConfig): boolean {
+  const urls = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
+  return urls.some((u) => /^turns?:/i.test(u));
+}
+
+/**
+ * Build host-side `iceServers` for `werift`: when host discovery already
+ * verified fast direct STUN servers, use only those verified direct STUNs plus
+ * any TURN servers from the relay so unreachable relay STUN ports or
+ * proxy-exited overseas STUNs never delay gathering or poison `srflx` candidates.
+ */
 export function mergeHostIceServers(
   relayServers: readonly IceServerConfig[],
   probedStunUrls: readonly string[],
 ): IceServerConfig[] {
-  const result = sanitizeIceServers(relayServers);
+  const sanitizedRelay = sanitizeIceServers(relayServers);
+  if (probedStunUrls.length === 0) return sanitizedRelay;
+
+  const turnEntries = sanitizedRelay.filter(isTurnEntry);
+  const stunBudget = Math.max(0, P2P_MAX_ICE_SERVERS - turnEntries.length);
+  const result: IceServerConfig[] = [];
   const seen = new Set<string>();
-  for (const entry of result) {
-    const urls = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
-    for (const url of urls) seen.add(url.toLowerCase());
-  }
-  let addedProbed = 0;
+
   for (const url of probedStunUrls) {
-    if (result.length >= P2P_MAX_ICE_SERVERS || addedProbed >= 2) break;
+    if (result.length >= Math.min(stunBudget, MAX_HOST_PROBED_STUNS)) break;
     const key = url.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
     result.push({ urls: url });
-    addedProbed += 1;
+  }
+  for (const turn of turnEntries) {
+    if (result.length >= P2P_MAX_ICE_SERVERS) break;
+    result.push(turn);
   }
   return result;
 }
@@ -102,12 +119,14 @@ export function mergeHostIceServers(
  */
 export class HostCandidateEnhancer {
   private readonly observedRemoteSrflx: PeerSrflxCandidate[] = [];
+  private readonly predictedRemotePorts = new Set<number>();
   private readonly injectedPredictionKeys = new Set<string>();
   private readonly trickledLocalPredictionKeys = new Set<string>();
   private readonly upnpRequestedKeys = new Set<string>();
   readonly mappedPorts = new Set<string>();
   private readonly pendingUpnpTasks = new Set<Promise<void>>();
   private lastBrowserNat: P2pNatType | undefined;
+  private detectedRemoteStride: number | undefined;
 
   constructor(
     private readonly params: HostP2pSessionParams,
@@ -149,17 +168,49 @@ export class HostCandidateEnhancer {
       );
     }
     if (analysis.natType !== 'symmetric_sequential') return [];
+    this.detectedRemoteStride = analysis.stride;
 
     const key = `${analysis.ip}|${analysis.lastPort}|${analysis.stride}`;
     if (this.injectedPredictionKeys.has(key)) return [];
     this.injectedPredictionKeys.add(key);
 
-    return generatePredictedRemoteCandidates({
+    const predicted = generatePredictedRemoteCandidates({
       ip: analysis.ip,
       lastPort: analysis.lastPort,
       stride: analysis.stride,
       maxCount: REMOTE_PREDICTION_MAX_COUNT,
     });
+    for (const line of predicted) {
+      const parsed = parseSrflxCandidateLine(line);
+      if (parsed) this.predictedRemotePorts.add(parsed.port);
+    }
+    return predicted;
+  }
+
+  /** Return the primary remote IPv4 srflx peer target for Wave 2 pinhole warming. */
+  getPinholeWarmingTarget(): PinholeWarmingTarget | null {
+    const byIp = new Map<string, number[]>();
+    for (const cand of this.observedRemoteSrflx) {
+      if (getIpFamily(cand.ip) !== 'ipv4') continue;
+      const list = byIp.get(cand.ip) ?? [];
+      if (!list.includes(cand.port)) list.push(cand.port);
+      byIp.set(cand.ip, list);
+    }
+    let bestIp: string | null = null;
+    let bestPorts: number[] = [];
+    for (const [ip, ports] of byIp.entries()) {
+      if (ports.length > bestPorts.length) {
+        bestIp = ip;
+        bestPorts = ports;
+      }
+    }
+    if (!bestIp || bestPorts.length === 0) return null;
+    return {
+      ip: bestIp,
+      observedPorts: bestPorts,
+      excludePorts: new Set(this.predictedRemotePorts),
+      ...(this.detectedRemoteStride !== undefined ? { stride: this.detectedRemoteStride } : {}),
+    };
   }
 
   async waitForUpnpMappings(timeoutMs: number): Promise<void> {

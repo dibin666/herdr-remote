@@ -956,9 +956,11 @@ On host authentication, the relay attaches a `p2p` configuration object
     "stunAltHost": "203.0.113.11",
     "iceServers": [{ "urls": "stun:herdr.example.com:3478" }],
     "companionStunServers": [
-      "stun:stun.miwifi.com:3478",
       "stun:stun.chat.bilibili.com:3478",
+      "stun:stun.miwifi.com:3478",
+      "stun:stun.douyucdn.cn:18002",
       "stun:stun.cloudflare.com:3478",
+      "stun:stun.nextcloud.com:443",
       "stun:stun.l.google.com:19302"
     ],
     "probeNonce": "..."
@@ -992,6 +994,7 @@ On host authentication, the relay attaches a `p2p` configuration object
   "ipv6Status": "open",
   "upnpMapped": { "udp": true, "tcp": false },
   "iceTcpEnabled": true,
+  "relayStunReachable": true,
   "probeCandidates": [
     { "ip": "203.0.113.42", "port": 51820, "proto": "udp", "scope": "upnp" }
   ]

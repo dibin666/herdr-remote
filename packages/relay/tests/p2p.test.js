@@ -301,7 +301,7 @@ test('NAT-aware strategy engine selects expected strategies, RTT/2 sync delays, 
     'symmetric_random',
   );
 
-  // Curated peer ICE servers: relay primary + altPort + altIP + 2 fast companions + minted TURN.
+  // Curated peer ICE servers: relay primary + altPort + altIP + balanced 2 domestic + 2 dual-stack companions + minted TURN.
   const curated = buildPeerIceServers(
     {
       config: loadRelayConfig({
@@ -321,17 +321,48 @@ test('NAT-aware strategy engine selects expected strategies, RTT/2 sync delays, 
     1_700_000_000_000,
   );
   assert.deepEqual(
-    curated.slice(0, 5).map((s) => s.urls),
+    curated.slice(0, 7).map((s) => s.urls),
     [
       'stun:203.0.113.1:3478',
       'stun:203.0.113.1:3479',
       'stun:203.0.113.2:3478',
+      'stun:stun.chat.bilibili.com:3478',
       'stun:stun.miwifi.com:3478',
       'stun:stun.cloudflare.com:3478',
+      'stun:stun.nextcloud.com:443',
     ],
   );
-  assert.equal(curated[5].urls, 'turn:turn.example.com:3478?transport=udp');
-  assert.equal(curated[5].username, '1700003600:client_curated');
+  assert.equal(curated[7].urls, 'turn:turn.example.com:3478?transport=udp');
+  assert.equal(curated[7].username, '1700003600:client_curated');
+
+  // Unreachable relay STUN (e.g. behind Cloudflare Tunnel) is omitted and replaced with all 6 dual-stack companions.
+  const withoutDeadRelayStun = buildPeerIceServers(
+    {
+      config: loadRelayConfig({
+        env: {
+          RELAY_PUBLIC_URL: 'https://tunnel.example.com',
+          RELAY_STUN_HOST: 'tunnel.example.com',
+        },
+      }).config,
+      stunServer: {
+        getPorts: () => ({ port: 3478, altPort: 3479, altIpBound: false }),
+      },
+    },
+    'client_tunnel',
+    1_700_000_000_000,
+    { includeRelayStun: false },
+  );
+  assert.deepEqual(
+    withoutDeadRelayStun.map((s) => s.urls),
+    [
+      'stun:stun.chat.bilibili.com:3478',
+      'stun:stun.miwifi.com:3478',
+      'stun:stun.douyucdn.cn:18002',
+      'stun:stun.cloudflare.com:3478',
+      'stun:stun.nextcloud.com:443',
+      'stun:stun.l.google.com:19302',
+    ],
+  );
 });
 
 test('relay starts dual-port STUN automatically and falls back cleanly when altPort is busy', async (t) => {

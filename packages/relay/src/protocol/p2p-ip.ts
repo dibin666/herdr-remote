@@ -181,3 +181,17 @@ export function extractCandidateIp(candidateLine: string): string | null {
   if (tokens[6] !== 'typ') return null;
   return tokens[4] || null;
 }
+
+/** Extract the `raddr` related address from an RFC 8839 candidate line when present. */
+export function extractCandidateRaddr(candidateLine: string): string | null {
+  if (typeof candidateLine !== 'string') return null;
+  const trimmed = candidateLine.trim();
+  if (!trimmed) return null;
+  const tokens = trimmed.split(/\s+/);
+  if (tokens.length < 10) return null;
+  if (!tokens[0].startsWith('candidate:') && !tokens[0].startsWith('a=candidate:')) return null;
+  for (let i = 8; i + 1 < tokens.length; i += 2) {
+    if (tokens[i] === 'raddr') return tokens[i + 1] || null;
+  }
+  return null;
+}

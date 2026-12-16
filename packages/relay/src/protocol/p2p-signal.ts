@@ -333,6 +333,9 @@ export function sanitizeHostP2pStatus(
   if (typeof value.iceTcpEnabled === 'boolean') {
     status.iceTcpEnabled = value.iceTcpEnabled;
   }
+  if (typeof value.relayStunReachable === 'boolean') {
+    status.relayStunReachable = value.relayStunReachable;
+  }
   if (value.probeCandidates !== undefined) {
     status.probeCandidates = sanitizeP2pProbeCandidates(value.probeCandidates, options);
   }

@@ -21,8 +21,8 @@ import type { RelayClient, RelayContext, RelayHost } from './types.js';
 export { P2pObservationStore, clientObservationKeys };
 
 export const P2P_MAX_START_DELAY_MS = 250;
-const COMPANION_STUN_WITH_RELAY = 2;
-const COMPANION_STUN_WITHOUT_RELAY = 4;
+const COMPANION_STUN_WITH_RELAY = 4;
+const COMPANION_STUN_WITHOUT_RELAY = 6;
 
 export interface P2pStartDelays {
   hostStartDelayMs: number;
@@ -151,27 +151,34 @@ export function buildHostReadyIceConfig(relay: RelayContext): {
   return { iceServers, companionStunServers };
 }
 
+export interface BuildPeerIceServersOptions {
+  /** Omit relay's built-in STUN when host discovery proved its UDP port is unreachable (e.g. behind a tunnel/proxy). */
+  includeRelayStun?: boolean;
+}
+
 /**
  * Build a curated per-peer ICE server list for a negotiation attempt:
- * relay STUN (primary + altPort + optional altIP), 1-2 fast companion STUNs
- * (or up to 4 when built-in STUN is off), plus freshly minted TURN credentials.
+ * reachable relay STUN (primary + altPort + optional altIP), balanced domestic
+ * IPv4 + dual-stack IPv6 companion STUNs, plus freshly minted TURN credentials.
  */
 export function buildPeerIceServers(
   relay: RelayContext,
   userId: string,
   nowMs?: number,
+  options: BuildPeerIceServersOptions = {},
 ): IceServerConfig[] {
-  const relayStuns = buildRelayStunServers(relay);
+  const relayStuns = options.includeRelayStun === false ? [] : buildRelayStunServers(relay);
   const configured = sanitizeIceServers(relay.config.relay.iceServers);
   const turnMintEnabled = isTurnConfigured(relay);
   const staticTurns = configured.filter(isTurnEntry);
   const configuredStuns = configured.filter((entry) => !isTurnEntry(entry));
 
-  // When using the default 4-server pool alongside built-in STUN, pick one
-  // domestic + one global companion STUN so gathering stays fast everywhere.
+  // When using the default 6-server pool alongside reachable built-in STUN,
+  // pick 2 domestic IPv4 + 2 dual-stack IPv6 companions so multi-sample NAT
+  // classification and IPv6 srflx discovery both work inside and outside CN.
   const orderedCompanions =
     relayStuns.length > 0 && isDefaultCompanionPool(configuredStuns)
-      ? [configuredStuns[0], configuredStuns[2]]
+      ? [configuredStuns[0], configuredStuns[1], configuredStuns[3], configuredStuns[4]]
       : configuredStuns;
 
   const companionCap =
@@ -316,8 +323,16 @@ export function planP2pAttempt(
     host.wsRttMs,
     client.wsRttMs,
   );
-  const hostIceServers = buildPeerIceServers(relay, `host_${host.id}_${sessionId}`);
-  const browserIceServers = buildPeerIceServers(relay, `client_${client.id}_${sessionId}`);
+  const includeRelayStun = host.p2pStatus?.relayStunReachable !== false;
+  const hostIceServers = buildPeerIceServers(relay, `host_${host.id}_${sessionId}`, undefined, {
+    includeRelayStun,
+  });
+  const browserIceServers = buildPeerIceServers(
+    relay,
+    `client_${client.id}_${sessionId}`,
+    undefined,
+    { includeRelayStun },
+  );
   return {
     strategy,
     hostStartDelayMs,

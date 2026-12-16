@@ -82,6 +82,7 @@ export const en = {
     candidatePrflx: 'prflx',
     candidateRelay: 'relay',
     hostNat: 'Host NAT: {nat}',
+    browserNat: 'Client NAT: {nat}',
     natOpen: 'Open',
     natFullCone: 'Full Cone',
     natAddressRestricted: 'Address-Restricted',

@@ -3,12 +3,16 @@
 
 import os from 'node:os';
 import {
+  DEFAULT_COMPANION_STUN_SERVERS,
+  type HostReadyP2pConfig,
+  type IceServerConfig,
   P2P_MAX_PROBE_CANDIDATES,
   type P2pIpv6Status,
   type P2pProbeCandidate,
   type P2pProbeResultEntry,
   type P2pUpnpMapped,
   getIpFamily,
+  normalizeHostLiteral,
   sanitizeP2pProbeResults,
 } from 'herdr-remote-relay/protocol';
 import {
@@ -20,10 +24,77 @@ import type { PortMapProtocol, PortMapper } from './nat/port-mapper.js';
 import {
   type ProbeResponder,
   type ProbeResponderOptions,
+  type ProbedStunServer,
   createProbeResponder,
 } from './nat/stun-probe.js';
 
 const DEFAULT_PROBE_RESPONDER_TTL_MS = 15_000;
+const DEFAULT_STUN_PORT = 3478;
+const MAX_IPV6_PROBE_TARGETS = 10;
+
+// Last-resort IPv6 anycast STUN literals used only if hostname AAAA lookups fail (e.g. Fake-IP DNS).
+export const FALLBACK_IPV6_STUN_TARGETS: readonly { host: string; port: number }[] = [
+  { host: '2606:4700:49::', port: 3478 },
+  { host: '2001:4860:4864:5:8000::1', port: 19_302 },
+];
+
+export function formatStunUrl(host: string, port: number): string {
+  const clean = host.trim().replace(/^\[|\]$/g, '');
+  const bracketed = clean.includes(':') ? `[${clean}]` : clean;
+  return `stun:${bracketed}:${port}`;
+}
+
+export function extractStunUrls(servers: readonly IceServerConfig[]): string[] {
+  const out: string[] = [];
+  for (const entry of servers) {
+    const urls = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
+    for (const raw of urls) {
+      if (/^stun:/i.test(raw.trim())) out.push(raw.trim());
+    }
+  }
+  return out;
+}
+
+// Build ordered, host-deduplicated STUN targets eligible for IPv6 probing
+// (excluding IPv4 literals so relay configs behind proxies fall back cleanly).
+export function collectIpv6StunTargets(
+  config: HostReadyP2pConfig,
+  probed: readonly ProbedStunServer[],
+): Array<{ host: string; port: number }> {
+  const targets: Array<{ host: string; port: number }> = [];
+  const seenHosts = new Set<string>();
+  const addTarget = (rawHost: string | undefined, rawPort?: number) => {
+    if (!rawHost || targets.length >= MAX_IPV6_PROBE_TARGETS) return;
+    const host = normalizeHostLiteral(rawHost);
+    if (!host || getIpFamily(host) === 'ipv4') return;
+    const key = host.toLowerCase();
+    if (seenHosts.has(key)) return;
+    const port =
+      rawPort !== undefined && Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65_535
+        ? rawPort
+        : DEFAULT_STUN_PORT;
+    seenHosts.add(key);
+    targets.push({ host, port });
+  };
+  const addUrl = (rawUrl: string) => {
+    const match = /^stun:(?:\[([^\]]+)\]|([^:?/]+))(?::(\d+))?/i.exec(rawUrl.trim());
+    if (!match) return;
+    const port = match[3] ? Number.parseInt(match[3], 10) : DEFAULT_STUN_PORT;
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) return;
+    addTarget(match[1] || match[2], port);
+  };
+
+  addTarget(config.stunHost, config.stunPort);
+  addTarget(config.stunAltHost, config.stunAltPort ?? config.stunPort);
+  for (const server of probed) addTarget(server.host, server.port);
+  for (const url of config.companionStunServers) addUrl(url);
+  for (const url of extractStunUrls(config.iceServers)) addUrl(url);
+  if (targets.length === 0) {
+    for (const url of DEFAULT_COMPANION_STUN_SERVERS) addUrl(url);
+  }
+  for (const fallback of FALLBACK_IPV6_STUN_TARGETS) addTarget(fallback.host, fallback.port);
+  return targets;
+}
 
 export function signatureOfInterfaces(ifaces: HostInterfaces): string {
   const parts = [
@@ -52,6 +123,63 @@ export function collectBlockedInterfaceIps(
     }
   }
   return blocked;
+}
+
+export function collectVpnInterfaceIps(ifaces: HostInterfaces): Set<string> {
+  const vpn = new Set<string>();
+  for (const entry of ifaces.vpn) vpn.add(normalizeIp(entry.address));
+  return vpn;
+}
+
+function ipv6Prefix64(raw: string): string | null {
+  const norm = normalizeIp(raw).toLowerCase();
+  if (!norm.includes(':')) return null;
+  const halves = norm.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const groups = [...left, ...new Array<string>(missing).fill('0'), ...right];
+  return groups
+    .slice(0, 4)
+    .map((g) => g.padStart(4, '0'))
+    .join(':');
+}
+
+/**
+ * Return extra/deprecated global IPv6 addresses sharing the same `/64` prefix
+ * on one interface so werift checks only the single active IPv6 address per prefix.
+ */
+export function collectRedundantIpv6Ips(
+  ifaces: HostInterfaces,
+  preferredIpv6?: string | null,
+): Set<string> {
+  const redundant = new Set<string>();
+  if (ifaces.ipv6.length <= 1) return redundant;
+
+  const preferredNorm = preferredIpv6 ? normalizeIp(preferredIpv6).toLowerCase() : null;
+  const byPrefix = new Map<string, string[]>();
+  for (const entry of ifaces.ipv6) {
+    const addr = normalizeIp(entry.address);
+    const prefix = ipv6Prefix64(addr);
+    if (!prefix) continue;
+    const key = `${entry.interfaceName}|${prefix}`;
+    const list = byPrefix.get(key) ?? [];
+    list.push(addr);
+    byPrefix.set(key, list);
+  }
+
+  for (const addrs of byPrefix.values()) {
+    if (addrs.length <= 1) continue;
+    const keep =
+      (preferredNorm ? addrs.find((a) => a.toLowerCase() === preferredNorm) : undefined) ??
+      addrs[0];
+    for (const addr of addrs) {
+      if (addr.toLowerCase() !== keep.toLowerCase()) redundant.add(addr);
+    }
+  }
+  return redundant;
 }
 
 export interface AutoNatProbeResult {

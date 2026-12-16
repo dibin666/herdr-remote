@@ -18,7 +18,7 @@ export const P2P_FRAME_HEADER_BYTES = 5;
 /** Legacy direct-connect timeout option kept for relay config compatibility. */
 export const P2P_CONNECT_TIMEOUT_MS = 2_500;
 /** Default ceiling for one background WebRTC ICE + DTLS negotiation attempt. */
-export const P2P_ICE_TIMEOUT_MS = 10_000;
+export const P2P_ICE_TIMEOUT_MS = 15_000;
 export const P2P_RETRY_INITIAL_MS = 5_000;
 export const P2P_RETRY_MAX_MS = 60_000;
 
@@ -37,14 +37,17 @@ export interface IceServerConfig {
 }
 
 /**
- * Curated domestic + global companion STUN pool paired with the relay's
- * built-in RFC 5780 STUN server so NAT detection and ICE gathering work both
- * inside and outside mainland China.
+ * Curated domestic + global dual-stack companion STUN pool paired with the
+ * relay's built-in RFC 5780 STUN server so NAT detection, multi-sample
+ * symmetric stride analysis, and IPv6 srflx gathering work reliably both inside
+ * and outside mainland China.
  */
 export const DEFAULT_COMPANION_STUN_SERVERS: readonly string[] = [
-  'stun:stun.miwifi.com:3478',
   'stun:stun.chat.bilibili.com:3478',
+  'stun:stun.miwifi.com:3478',
+  'stun:stun.douyucdn.cn:18002',
   'stun:stun.cloudflare.com:3478',
+  'stun:stun.nextcloud.com:443',
   'stun:stun.l.google.com:19302',
 ];
 
@@ -160,6 +163,8 @@ export interface HostP2pStatusPayload {
   ipv6Status?: P2pIpv6Status;
   upnpMapped?: P2pUpnpMapped;
   iceTcpEnabled?: boolean;
+  /** False when the host probed the relay's advertised UDP STUN port and got no reply (e.g. behind a reverse proxy/tunnel). */
+  relayStunReachable?: boolean;
   probeCandidates?: P2pProbeCandidate[];
 }
 

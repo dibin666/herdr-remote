@@ -13,11 +13,17 @@ import {
 import type { StunAddress } from './stun-wire.js';
 
 const MAX_SEQUENTIAL_PORT_STRIDE = 64;
+const MAX_NOISY_SEQUENTIAL_SPAN = 256;
 
 export type { ProbeResponder, ProbeResponderOptions } from './probe-responder.js';
 export { createProbeResponder } from './probe-responder.js';
 export type { ProbedStunServer } from './stun-transport.js';
-export { probeFastestStunServers, probeIpv6Reachability } from './stun-transport.js';
+export {
+  probeFastestStunServers,
+  probeIpv6Reachability,
+  probePreferredLocalSource,
+  selectDirectStunServers,
+} from './stun-transport.js';
 export { decodeProbeAck, encodeProbeRequest } from './stun-wire.js';
 
 type NatType =
@@ -102,6 +108,18 @@ function analyzeSymmetricStride(
   }
   if (deltas.every((d) => d === stride)) {
     return { sequential: true, stride };
+  }
+  // Carrier CGNATs allocate sequentially across concurrent subscribers, causing
+  // noisy same-sign deltas (e.g. +1, +9 or +2, +16) within a tight port window.
+  const sign = Math.sign(stride);
+  const allMonotonicBounded = deltas.every(
+    (d) => Math.sign(d) === sign && Math.abs(d) >= 1 && Math.abs(d) <= MAX_SEQUENTIAL_PORT_STRIDE,
+  );
+  const ports = samples.map((s) => s.mappedPort);
+  const span = Math.max(...ports) - Math.min(...ports);
+  if (allMonotonicBounded && span <= MAX_NOISY_SEQUENTIAL_SPAN) {
+    const minStep = Math.min(...deltas.map((d) => Math.abs(d)));
+    return { sequential: true, stride: minStep * sign };
   }
   return { sequential: false };
 }
@@ -210,7 +228,12 @@ export async function classifyNatBehavior(
         options.primaryStun.port,
         { changeIp: true, changePort: true, retryDelaysMs },
       );
-      if (changeBoth?.response.type === 'success') {
+      const validChangeBoth =
+        changeBoth?.response.type === 'success' &&
+        (changeBoth.fromIp !== options.primaryStun.ip ||
+          (otherAddress.ip === options.primaryStun.ip &&
+            changeBoth.fromPort !== options.primaryStun.port));
+      if (validChangeBoth) {
         return {
           natType: hasLocalPublicMatch ? 'open' : 'full_cone',
           mappedIp: mapped1.ip,
@@ -233,7 +256,11 @@ export async function classifyNatBehavior(
       { changePort: true, retryDelaysMs },
     );
 
-    if (changePort?.response.type === 'success') {
+    // RFC 5780: a reply from the SAME port means the server ignored CHANGE-REQUEST.
+    if (
+      changePort?.response.type === 'success' &&
+      changePort.fromPort !== options.primaryStun.port
+    ) {
       const isOpen = hasLocalPublicMatch && !changeIpRejectedByFirewall;
       return {
         natType: isOpen ? 'open' : eimProven ? 'address_restricted' : 'unknown',
@@ -246,9 +273,12 @@ export async function classifyNatBehavior(
       };
     }
 
-    if (changePort?.response.type === 'error') {
+    const changePortIgnored =
+      changePort?.response.type === 'success' && changePort.fromPort === options.primaryStun.port;
+    if (changePort?.response.type === 'error' || changePortIgnored) {
       return {
-        natType: hasLocalPublicMatch && eimProven ? 'open' : 'unknown',
+        natType:
+          hasLocalPublicMatch && eimProven ? 'open' : eimProven ? 'port_restricted' : 'unknown',
         mappedIp: mapped1.ip,
         mappedPort: mapped1.port,
         samples,

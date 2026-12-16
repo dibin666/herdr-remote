@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import {
   analyzePeerSrflxCandidates,
+  generatePinholeWarmingPorts,
   generatePredictedLocalSrflxCandidates,
   generatePredictedRemoteCandidates,
   parseSrflxCandidateLine,
@@ -81,14 +82,34 @@ test('analyzePeerSrflxCandidates classifies cone, symmetric_sequential (+1/+2/-2
     { natType: 'symmetric_sequential', ip: '203.0.113.13', lastPort: 50006, stride: -2 },
   );
 
-  // Inconsistent 3rd sample -> symmetric_random.
+  // Noisy monotonic carrier CGNAT (+2, +23 within 256-port window) -> symmetric_sequential.
   assert.deepEqual(
     analyzePeerSrflxCandidates([
       { ip: '203.0.113.14', port: 50000 },
       { ip: '203.0.113.14', port: 50002 },
       { ip: '203.0.113.14', port: 50025 },
     ]),
-    { natType: 'symmetric_random', ip: '203.0.113.14' },
+    { natType: 'symmetric_sequential', ip: '203.0.113.14', lastPort: 50025, stride: 2 },
+  );
+
+  // Tight non-monotonic CGNAT PBA cluster (3 distinct ports inside 256-port span) -> symmetric_sequential.
+  assert.deepEqual(
+    analyzePeerSrflxCandidates([
+      { ip: '203.0.113.18', port: 41322 },
+      { ip: '203.0.113.18', port: 41387 },
+      { ip: '203.0.113.18', port: 41341 },
+    ]),
+    { natType: 'symmetric_sequential', ip: '203.0.113.18', lastPort: 41387, stride: 1 },
+  );
+
+  // Truly random jumps across ephemeral range -> symmetric_random.
+  assert.deepEqual(
+    analyzePeerSrflxCandidates([
+      { ip: '203.0.113.19', port: 50000 },
+      { ip: '203.0.113.19', port: 31415 },
+      { ip: '203.0.113.19', port: 58920 },
+    ]),
+    { natType: 'symmetric_random', ip: '203.0.113.19' },
   );
 
   // Stride > 64 -> symmetric_random.
@@ -197,4 +218,37 @@ test('generatePredictedLocalSrflxCandidates generates RFC 8839 trickle candidate
   });
   const lowPorts = lowLines.map((l) => parseSrflxCandidateLine(l)?.port);
   assert.deepEqual(lowPorts, [1026, 1025, 1024]);
+});
+
+test('generatePinholeWarmingPorts sweeps noisy sequential drift and aligned 256/512 CGNAT PBA blocks', () => {
+  // Single observed port on aligned 256-port block [41216..41471] with excluded Wave 1 ports.
+  const excluded = new Set([41301, 41302, 41303]);
+  const ports = generatePinholeWarmingPorts({
+    observedPorts: [41300],
+    excludePorts: excluded,
+    maxCount: 256,
+  });
+
+  assert.equal(ports.length, 256);
+  assert.equal(new Set(ports).size, 256);
+  assert.equal(ports.includes(41300), false);
+  assert.equal(ports.includes(41301), false);
+  // Starts with forward sweep (+4..+96) then backward sweep (-1..-24).
+  assert.equal(ports[0], 41304);
+  assert.ok(ports.includes(41396));
+  assert.ok(ports.includes(41299));
+  assert.ok(ports.includes(41276));
+  // Covers rest of the aligned 256-port CGNAT PBA block [41216..41471].
+  assert.ok(ports.includes(41216));
+  assert.ok(ports.includes(41471));
+  assert.ok(ports.every((p) => p >= 1024 && p <= 65535));
+
+  // Negative stride prioritizes backward sweep first.
+  const negPorts = generatePinholeWarmingPorts({
+    observedPorts: [50000],
+    stride: -2,
+    maxCount: 16,
+  });
+  assert.equal(negPorts[0], 49999);
+  assert.equal(negPorts[1], 49998);
 });

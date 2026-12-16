@@ -14,10 +14,10 @@ import {
   type P2pSignalPayload,
   type P2pTransportDetails,
   extractCandidateIp,
+  getIpFamily,
   isBlockedCandidateIp,
 } from 'herdr-remote-relay/protocol';
 import type { RTCPeerConnection as WeriftPc } from 'werift';
-import { normalizeIp } from './nat/interface-filter.js';
 import { P2pDataChannelBridge } from './p2p-datachannel.js';
 import type { HostP2pContext } from './p2p-endpoint-host.js';
 import {
@@ -26,6 +26,12 @@ import {
   mergeHostIceServers,
 } from './p2p-ice-helpers.js';
 import type { WeriftModule } from './p2p-loader.js';
+import {
+  P2pPinholeWarmer,
+  type P2pPinholeWarmerOptions,
+  isAllowedCandidatePair,
+  isBlockedLocalCandidateLine,
+} from './p2p-punch.js';
 
 const MAX_PENDING_REMOTE_SIGNALS = 256;
 const DISCONNECT_GRACE_MS = 3_000;
@@ -45,6 +51,7 @@ export interface WebRtcHostSessionOptions {
   iceInterfaceAddresses?: { udp4?: string; udp6?: string };
   iceTimeoutMs?: number;
   upnpMapTimeoutMs?: number;
+  pinholeWarmerOptions?: P2pPinholeWarmerOptions;
 }
 
 interface QueuedRemoteCandidate {
@@ -57,8 +64,10 @@ export class WebRtcHostSession {
   private pc: WeriftPc | null = null;
   private readonly channel: P2pDataChannelBridge;
   private readonly enhancer: HostCandidateEnhancer;
+  private readonly warmer: P2pPinholeWarmer;
   private closed = false;
   private started = false;
+  private hasConcreteIpv4Host = false;
   private remoteDescriptionSet = false;
   private remoteEndOfCandidatesQueued = false;
   private remoteEndOfCandidatesSent = false;
@@ -82,6 +91,7 @@ export class WebRtcHostSession {
     this.channel = new P2pDataChannelBridge({
       onOpen: () => {
         if (this.closed) return;
+        this.warmer.stop();
         if (this.iceTimeoutTimer) {
           clearTimeout(this.iceTimeoutTimer);
           this.iceTimeoutTimer = null;
@@ -105,6 +115,21 @@ export class WebRtcHostSession {
         this.callbacks.onBrowserNatDetected?.(natType, stride);
       },
     });
+    this.warmer = new P2pPinholeWarmer(
+      hostContext,
+      {
+        getPc: () => this.pc,
+        isDone: () =>
+          this.closed ||
+          this.channel.hasOpened() ||
+          this.pc?.iceConnectionState === 'connected' ||
+          this.pc?.iceConnectionState === 'completed' ||
+          this.pc?.connectionState === 'connected',
+        getTarget: () => this.enhancer.getPinholeWarmingTarget(),
+        log: (msg) => this.callbacks.log?.(msg),
+      },
+      options.pinholeWarmerOptions,
+    );
   }
 
   start(): void {
@@ -170,6 +195,7 @@ export class WebRtcHostSession {
     if (this.closed) return;
     this.closed = true;
     this.clearTimers();
+    this.warmer.stop();
     this.channel.close();
     this.enhancer.releaseMappedPorts();
 
@@ -188,19 +214,6 @@ export class WebRtcHostSession {
         // PeerConnection already closed.
       });
     }
-  }
-
-  private isBlockedLocal(host: string | undefined): boolean {
-    if (!host) return true;
-    if (
-      isBlockedCandidateIp(host, {
-        allowLoopback: this.hostContext.allowLoopbackForTest,
-        allowMdns: false,
-      })
-    ) {
-      return true;
-    }
-    return this.hostContext.blockedInterfaceIps.has(normalizeIp(host));
   }
 
   private isBlockedRemote(host: string | undefined): boolean {
@@ -230,16 +243,14 @@ export class WebRtcHostSession {
         iceGatheringCompletion: 'standard',
         iceUseTcp: this.hostContext.iceTcpEnabled,
         iceTcpPassive: this.hostContext.iceTcpEnabled,
-        iceStunGatherTimeout: this.params.strategy === 'tcp_preferred' ? 1 : 4,
+        iceStunGatherTimeout: this.params.strategy === 'tcp_preferred' ? 1 : 3,
         ...(this.hostContext.directPortRange
           ? { icePortRange: this.hostContext.directPortRange }
           : {}),
         ...(this.options.iceInterfaceAddresses
           ? { iceInterfaceAddresses: this.options.iceInterfaceAddresses }
           : {}),
-        iceFilterCandidatePair: (pair) =>
-          !this.isBlockedLocal(pair.localCandidate?.host) &&
-          !this.isBlockedRemote(pair.remoteCandidate?.host),
+        iceFilterCandidatePair: (pair) => isAllowedCandidatePair(pair, this.hostContext),
       });
     } catch (error) {
       this.callbacks.log?.(`failed to create RTCPeerConnection: ${(error as Error).message}`);
@@ -264,7 +275,19 @@ export class WebRtcHostSession {
       }
       const line = cand.candidate;
       const ip = extractCandidateIp(line);
-      if (!ip || this.isBlockedLocal(ip)) return;
+      if (
+        !ip ||
+        isBlockedLocalCandidateLine(
+          line,
+          this.hostContext,
+          this.hasConcreteIpv4Host || Boolean(this.hostContext.preferredIpv4),
+        )
+      ) {
+        return;
+      }
+      if (getIpFamily(ip) === 'ipv4' && /\btyp\s+host\b/i.test(line)) {
+        this.hasConcreteIpv4Host = true;
+      }
 
       const sdpMid = cand.sdpMid ?? undefined;
       const sdpMLineIndex = cand.sdpMLineIndex ?? undefined;
@@ -361,6 +384,9 @@ export class WebRtcHostSession {
       for (const candidate of predicted) {
         await this.enqueueOrAddRemoteCandidate(pc, { candidate, sdpMid, sdpMLineIndex });
       }
+      if (this.enhancer.getPinholeWarmingTarget()) {
+        this.warmer.arm();
+      }
       return;
     }
 
@@ -413,6 +439,7 @@ export class WebRtcHostSession {
     const ice = pc.iceConnectionState;
     const conn = pc.connectionState;
     if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
+      this.warmer.stop();
       this.clearDisconnectGrace();
       return;
     }

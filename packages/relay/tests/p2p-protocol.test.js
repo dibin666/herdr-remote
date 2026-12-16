@@ -30,6 +30,7 @@ import {
   encodeP2pFrame,
   encodeP2pJson,
   extractCandidateIp,
+  extractCandidateRaddr,
   getIpFamily,
   isBlockedCandidateIp,
   isP2pFatalFallbackReason,
@@ -65,9 +66,11 @@ test('WebRTC P2P capability, constants, and curated companion STUN defaults', ()
   assert.equal(P2P_FRAME_HEADER_BYTES, 5);
 
   assert.deepEqual(DEFAULT_COMPANION_STUN_SERVERS, [
-    'stun:stun.miwifi.com:3478',
     'stun:stun.chat.bilibili.com:3478',
+    'stun:stun.miwifi.com:3478',
+    'stun:stun.douyucdn.cn:18002',
     'stun:stun.cloudflare.com:3478',
+    'stun:stun.nextcloud.com:443',
     'stun:stun.l.google.com:19302',
   ]);
   assert.deepEqual(
@@ -233,6 +236,16 @@ test('extractCandidateIp parses RFC 8839 UDP, TCP, IPv6, and mDNS candidate line
   );
   assert.equal(extractCandidateIp('not a candidate'), null);
   assert.equal(extractCandidateIp('candidate:1 1 udp 123 1.2.3.4 5000'), null);
+  assert.equal(
+    extractCandidateRaddr(
+      'candidate:1 1 udp 1686052607 120.235.200.139 55487 typ srflx raddr 192.168.1.10 rport 41297',
+    ),
+    '192.168.1.10',
+  );
+  assert.equal(
+    extractCandidateRaddr('candidate:1 1 udp 2122260223 192.168.1.10 41297 typ host'),
+    null,
+  );
 });
 
 test('ICE server parsing and sanitization accept STUN/TURN with credentials and enforce cap', () => {
@@ -349,6 +362,7 @@ test('host_p2p_status and AutoNAT probe candidate/result sanitizers enforce boun
     ipv6Status: 'open',
     upnpMapped: { udp: true, tcp: false },
     iceTcpEnabled: true,
+    relayStunReachable: false,
     probeCandidates: [
       { ip: '203.0.113.10', port: 40000, proto: 'udp', scope: 'stun' },
       { ip: '203.0.113.10', port: 40000, proto: 'udp', scope: 'stun' }, // duplicate
@@ -366,6 +380,7 @@ test('host_p2p_status and AutoNAT probe candidate/result sanitizers enforce boun
     ipv6Status: 'open',
     upnpMapped: { udp: true, tcp: false },
     iceTcpEnabled: true,
+    relayStunReachable: false,
     probeCandidates: [
       { ip: '203.0.113.10', port: 40000, proto: 'udp', scope: 'stun' },
       { ip: '2409:8a55::1', port: 40001, proto: 'tcp', scope: 'ipv6' },
