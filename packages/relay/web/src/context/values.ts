@@ -72,6 +72,8 @@ export interface ConnectionContextValue {
   fileListSupported?: boolean;
   /** The workstation can focus its Herdr panes and send them the canned keys. */
   paneActionsSupported?: boolean;
+  /** The workstation can send sanitized text replies into its Herdr panes. */
+  paneReplySupported?: boolean;
   /** The workstation's herdr-remote release; null when it is too old to say. */
   hostVersion?: string | null;
   shellProfile: ShellProfile;

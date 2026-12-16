@@ -14,6 +14,7 @@ import type {
   P2pUpnpMapped,
   TransportMode,
 } from './p2p.js';
+import type { AgentStatus } from './status.js';
 
 export interface RelayInfoResponse {
   ok: boolean;
@@ -102,6 +103,12 @@ export interface HostDeviceInfo extends PairedDeviceInfo {
 
 export type HostStatus = 'online' | 'busy' | 'reconnecting' | 'offline';
 
+/** Compact summary of a workstation's agents, exposed in `/api/status`. */
+export interface HostAgentStatusSummary {
+  counts: Partial<Record<AgentStatus, number>>;
+  total: number;
+}
+
 export interface HostInfo {
   id: string;
   hostname: string;
@@ -118,6 +125,8 @@ export interface HostInfo {
   version?: string | null;
   /** A newer release the host found on npm, if it found one. */
   latestVersion?: string | null;
+  /** Latest sanitized agent counts reported by this host, if any. */
+  agentStatus?: HostAgentStatusSummary | null;
   p2pReady?: boolean;
   p2pNatType?: P2pNatType;
   p2pPortStride?: number;

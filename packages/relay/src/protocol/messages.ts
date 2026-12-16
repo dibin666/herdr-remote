@@ -9,10 +9,13 @@
 import type * as Clipboard from './clipboard.js';
 import type * as Fs from './files.js';
 import type * as P2p from './p2p.js';
+import type { ClientPaneActionMessage, PaneActionKind } from './pane-actions.js';
 import type * as Status from './status.js';
 import type { HostTerminalFont, HostTerminalPalette } from './terminal.js';
 
-// Agent and update status moved to ./status; keep the old import paths working.
+// Agent, update and pane-action definitions live in dedicated browser-safe modules.
+export { PANE_REPLY_MAX_CHARS, sanitizePaneReplyText } from './pane-actions.js';
+export type { ClientPaneActionMessage, PaneActionKind };
 export type {
   AgentStatus,
   AgentStatusEntry,
@@ -45,6 +48,8 @@ export const CAPABILITY = {
   fsBrowse: 'fs_browse',
   /** The host can focus one of its Herdr panes and send keys to it. */
   paneActions: 'pane_actions',
+  /** The host can send sanitized text replies (and optional Enter) to a Herdr pane. */
+  paneReply: 'pane_reply',
   /** Direct WebRTC DataChannel peer-to-peer transport coordinated by the relay. */
   p2pWebrtc: 'p2p_webrtc',
 } as const;
@@ -122,15 +127,6 @@ export interface ClientAdminTabOpenMessage {
   type: 'admin_tab_open';
 }
 
-export type PaneActionKind = 'focus' | 'approve' | 'reject' | 'interrupt';
-
-/** Act on one pane of the workstation's Herdr (`focus` moves every client). */
-export interface ClientPaneActionMessage {
-  type: 'pane_action';
-  paneId: string;
-  action: PaneActionKind;
-}
-
 /** One slice of an announced font file, by the file's hash. */
 export interface ClientHostFontChunkRequestMessage {
   type: 'host_font_chunk_request';
@@ -195,6 +191,8 @@ export interface ServerReadyMessage {
   pasteStreamSupported?: boolean;
   /** The workstation can focus its Herdr panes and send them the canned keys. */
   paneActionsSupported?: boolean;
+  /** The workstation can send sanitized text replies into its Herdr panes. */
+  paneReplySupported?: boolean;
   clientId?: string;
   terminalPalette?: HostTerminalPalette | null;
   terminalFont?: HostTerminalFont | null;
@@ -255,6 +253,8 @@ export interface ServerSessionRestartedMessage {
   pasteStreamSupported?: boolean;
   /** As in `ready`: the host may have come back on another release. */
   paneActionsSupported?: boolean;
+  /** As in `ready`: the host may have come back on another release. */
+  paneReplySupported?: boolean;
   terminalPalette?: HostTerminalPalette | null;
   terminalFont?: HostTerminalFont | null;
   /** As in `ready`: the host may have come back on another release. */

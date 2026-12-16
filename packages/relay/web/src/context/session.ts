@@ -24,6 +24,8 @@ export interface SessionState {
   pasteStreamSupported?: boolean;
   /** The workstation can focus its Herdr panes and send them the canned keys. */
   paneActionsSupported?: boolean;
+  /** The workstation can send sanitized text replies into its Herdr panes. */
+  paneReplySupported?: boolean;
   /**
    * The workstation's herdr-remote release: null when it is too old to say,
    * undefined before the relay has said anything.
@@ -88,6 +90,7 @@ export type SessionEvent =
       fileListSupported?: boolean;
       pasteStreamSupported?: boolean;
       paneActionsSupported?: boolean;
+      paneReplySupported?: boolean;
       palette?: HostTerminalPalette | null;
       hostVersion?: string | null;
       herdrPrefixKeys?: string[];
@@ -120,6 +123,7 @@ const HOST_PRESENTATION = {
   fileListSupported: undefined,
   pasteStreamSupported: undefined,
   paneActionsSupported: undefined,
+  paneReplySupported: undefined,
   hostVersion: undefined,
   herdrPrefixKeys: undefined,
   shellProfile: 'posix',
@@ -157,6 +161,7 @@ export function sessionReducer(state: SessionState, event: SessionEvent): Sessio
         fileListSupported: message.fileListSupported,
         pasteStreamSupported: message.pasteStreamSupported,
         paneActionsSupported: message.paneActionsSupported,
+        paneReplySupported: message.paneReplySupported,
         hostVersion: message.hostVersion,
         herdrPrefixKeys: message.herdrPrefixKeys,
         shellProfile: defaultShellProfile(message.platform, message.shellProfile),
@@ -189,6 +194,7 @@ export function sessionReducer(state: SessionState, event: SessionEvent): Sessio
         fileListSupported: event.fileListSupported,
         pasteStreamSupported: event.pasteStreamSupported,
         paneActionsSupported: event.paneActionsSupported,
+        paneReplySupported: event.paneReplySupported,
         hostVersion: event.hostVersion,
         herdrPrefixKeys: event.herdrPrefixKeys,
         shellProfile: defaultShellProfile(event.platform, event.shellProfile),

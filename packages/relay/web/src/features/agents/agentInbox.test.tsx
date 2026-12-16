@@ -272,3 +272,143 @@ describe('agent inbox actions', () => {
     expect(row).not.toHaveAttribute('aria-current');
   });
 });
+
+describe('agent inbox quick options and custom reply', () => {
+  const MIXED_AGENTS = [
+    { paneId: 'p1', workspaceId: 'demo', agent: 'claude', title: 'Choose DB?', status: 'blocked' },
+    { paneId: 'p2', workspaceId: 'api', agent: 'codex', title: 'PR ready', status: 'done' },
+    { paneId: 'p3', workspaceId: 'web', agent: 'pi', title: 'standby', status: 'idle' },
+  ];
+
+  function mountWithReply(
+    paneReplySupported: boolean,
+    role: 'controller' | 'viewer' = 'controller',
+  ) {
+    const inbox = mount();
+    act(() => {
+      // @ts-expect-error test mock
+      inbox.ctx().adapter.emit('ready', {
+        type: 'ready',
+        role,
+        paneActionsSupported: true,
+        paneReplySupported,
+      });
+    });
+    inbox.push({
+      counts: { blocked: 1, done: 1, idle: 1 },
+      total: 3,
+      agents: MIXED_AGENTS,
+    });
+    return inbox;
+  }
+
+  it('shows quick choices 1/2/3 and inline reply on blocked rows when paneReplySupported is true', () => {
+    const inbox = mountWithReply(true);
+    const sendPaneAction = vi.spyOn(inbox.ctx().adapter!, 'sendPaneAction');
+    fireEvent.click(screen.getByTestId('agent-inbox-trigger'));
+
+    const rows = screen.getAllByTestId('agent-inbox-row');
+    const blockedRow = rows[0];
+    // Jump still stays at the trailing edge beside the details and controls.
+    expect(blockedRow.lastElementChild).toBe(within(blockedRow).getByTestId('agent-action-focus'));
+
+    for (const choice of ['1', '2', '3']) {
+      fireEvent.click(within(blockedRow).getByTestId(`agent-quick-choice-${choice}`));
+      expect(sendPaneAction).toHaveBeenLastCalledWith('p1', 'reply', {
+        text: choice,
+        submit: true,
+      });
+    }
+    // Replying keeps the inbox open so multiple agents can be answered in place.
+    expect(screen.getByTestId('agent-inbox-list')).toBeInTheDocument();
+
+    const input = within(blockedRow).getByTestId('agent-reply-input') as HTMLInputElement;
+    const sendBtn = within(blockedRow).getByTestId('agent-reply-send') as HTMLButtonElement;
+    expect(sendBtn).toBeDisabled();
+
+    fireEvent.change(input, { target: { value: '   ' } });
+    expect(sendBtn).toBeDisabled();
+
+    fireEvent.change(input, { target: { value: 'use postgres' } });
+    expect(sendBtn).not.toBeDisabled();
+    fireEvent.submit(within(blockedRow).getByTestId('agent-reply-form'));
+
+    expect(sendPaneAction).toHaveBeenLastCalledWith('p1', 'reply', {
+      text: 'use postgres',
+      submit: true,
+    });
+    expect(input.value).toBe('');
+    expect(screen.getByTestId('agent-inbox-list')).toBeInTheDocument();
+  });
+
+  it('offers a compact Reply toggle on done and idle rows that expands an inline reply input', () => {
+    const inbox = mountWithReply(true);
+    const sendPaneAction = vi.spyOn(inbox.ctx().adapter!, 'sendPaneAction');
+    fireEvent.click(screen.getByTestId('agent-inbox-trigger'));
+
+    const rows = screen.getAllByTestId('agent-inbox-row');
+    const doneRow = rows[1];
+    const idleRow = rows[2];
+
+    // Non-blocked rows stay uncluttered until Reply is toggled.
+    expect(within(doneRow).queryByTestId('agent-reply-input')).not.toBeInTheDocument();
+    expect(within(idleRow).queryByTestId('agent-reply-input')).not.toBeInTheDocument();
+
+    fireEvent.click(within(doneRow).getByTestId('agent-reply-toggle'));
+    const doneInput = within(doneRow).getByTestId('agent-reply-input') as HTMLInputElement;
+    fireEvent.change(doneInput, { target: { value: 'now add docs' } });
+    fireEvent.submit(within(doneRow).getByTestId('agent-reply-form'));
+
+    expect(sendPaneAction).toHaveBeenCalledWith('p2', 'reply', {
+      text: 'now add docs',
+      submit: true,
+    });
+    // Collapses back to compact state after sending.
+    expect(within(doneRow).queryByTestId('agent-reply-input')).not.toBeInTheDocument();
+
+    // Pressing Escape on an expanded empty non-blocked reply input collapses it without closing the inbox.
+    fireEvent.click(within(idleRow).getByTestId('agent-reply-toggle'));
+    const idleInput = within(idleRow).getByTestId('agent-reply-input');
+    fireEvent.keyDown(idleInput, { key: 'Escape' });
+    expect(within(idleRow).queryByTestId('agent-reply-input')).not.toBeInTheDocument();
+    expect(screen.getByTestId('agent-inbox-list')).toBeInTheDocument();
+  });
+
+  it('gates reply controls on paneReplySupported, controller role, and sessionRestarted updates', () => {
+    const inbox = mountWithReply(false);
+    fireEvent.click(screen.getByTestId('agent-inbox-trigger'));
+    expect(screen.queryByTestId('agent-quick-choice-1')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('agent-reply-input')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('agent-reply-toggle')).not.toBeInTheDocument();
+
+    act(() => {
+      const adapter = inbox.ctx().adapter;
+      // @ts-expect-error test mock
+      adapter?.emit(
+        'sessionRestarted',
+        80,
+        24,
+        null,
+        'box',
+        'linux',
+        'posix',
+        false,
+        '0.4.0',
+        [],
+        true,
+        true,
+        true,
+        true,
+      );
+    });
+    expect(screen.getByTestId('agent-quick-choice-1')).toBeInTheDocument();
+    expect(screen.getByTestId('agent-reply-input')).toBeInTheDocument();
+
+    act(() => {
+      // @ts-expect-error test mock
+      inbox.ctx().adapter.emit('roleChange', 'viewer');
+    });
+    expect(screen.queryByTestId('agent-quick-choice-1')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('agent-reply-input')).not.toBeInTheDocument();
+  });
+});

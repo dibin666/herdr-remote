@@ -63,6 +63,8 @@ export interface RelayHost {
   fsBrowse: boolean;
   /** The host can focus its Herdr panes and send them keys on a window's behalf. */
   paneActions: boolean;
+  /** The host can send sanitized text replies into its Herdr panes. */
+  paneReply: boolean;
   /** The host supports direct WebRTC DataChannel sessions. */
   p2pWebrtc: boolean;
   /** Relay-minted nonce used to authenticate AutoNAT v2 dial-back probes to this host. */

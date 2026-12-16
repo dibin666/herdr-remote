@@ -1,8 +1,47 @@
 import type React from 'react';
 import { useEffect, useRef, useState } from 'react';
+import type { HostAgentStatusSummary } from '@protocol/http';
 import { useSettings, useConnection } from '@/context/TerminalContext';
+import type { Translate } from '@/shared/i18n';
 import { cn } from '@/shared/lib/cn';
 import { Button, GLYPH, StatusDot } from '@/shared/ui';
+import { useMultiHostAgents } from './useMultiHostAgents';
+
+function HostAgentBadges({
+  summary,
+  t,
+}: {
+  summary: HostAgentStatusSummary | null | undefined;
+  t: Translate;
+}) {
+  const blocked = summary?.counts?.blocked ?? 0;
+  const done = summary?.counts?.done ?? 0;
+  if (blocked <= 0 && done <= 0) return null;
+  return (
+    <span data-testid="host-agent-badges" className="flex shrink-0 items-center gap-1 text-tui-sm">
+      {blocked > 0 ? (
+        <span
+          data-testid="host-agent-badge-blocked"
+          className="inline-flex items-center gap-0.5 border border-tui-warn/60 bg-tui-warn/10 px-1 text-tui-warn"
+          title={t('profiles.hostAgentsBlocked', { count: blocked })}
+        >
+          <span aria-hidden="true">{GLYPH.warn}</span>
+          <span>{blocked}</span>
+        </span>
+      ) : null}
+      {done > 0 ? (
+        <span
+          data-testid="host-agent-badge-done"
+          className="inline-flex items-center gap-0.5 border border-tui-ok/60 bg-tui-ok/10 px-1 text-tui-ok"
+          title={t('profiles.hostAgentsDone', { count: done })}
+        >
+          <span aria-hidden="true">{GLYPH.check}</span>
+          <span>{done}</span>
+        </span>
+      ) : null}
+    </span>
+  );
+}
 
 interface HostSwitcherProps {
   onAddProfile: () => void;
@@ -30,7 +69,11 @@ export const HostSwitcher: React.FC<HostSwitcherProps> = ({
     removeProfile,
     t,
   } = useSettings();
-  const { connectionState } = useConnection();
+  const { connectionState, agentStatus } = useConnection();
+  const { byProfileId, backgroundBlockedCount, refresh } = useMultiHostAgents(
+    profiles,
+    activeProfileId,
+  );
   const [open, setOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [nameDraft, setNameDraft] = useState('');
@@ -47,6 +90,7 @@ export const HostSwitcher: React.FC<HostSwitcherProps> = ({
       setConfirmingRemove(false);
       return;
     }
+    refresh();
     const handlePointerDown = (event: PointerEvent) => {
       if (rootRef.current && !rootRef.current.contains(event.target as Node)) setOpen(false);
     };
@@ -59,7 +103,7 @@ export const HostSwitcher: React.FC<HostSwitcherProps> = ({
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [open]);
+  }, [open, refresh]);
 
   const beginRename = (profileId: string, currentName: string) => {
     setEditingId(profileId);
@@ -114,6 +158,11 @@ export const HostSwitcher: React.FC<HostSwitcherProps> = ({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={t('profiles.switcherLabel')}
+        title={
+          backgroundBlockedCount > 0
+            ? t('profiles.backgroundBlockedTitle', { count: backgroundBlockedCount })
+            : undefined
+        }
         onClick={() => setOpen((value) => !value)}
         className={cn(
           'tui-focusable flex min-w-0 items-center gap-1.5 border border-transparent text-left text-tui-muted transition-colors hover:border-tui-border hover:text-tui-accent',
@@ -126,6 +175,13 @@ export const HostSwitcher: React.FC<HostSwitcherProps> = ({
       >
         <StatusDot level={statusLevel} />
         <span className={cn('min-w-0 truncate text-tui-text', statusBar && 'flex-1')}>{label}</span>
+        {backgroundBlockedCount > 0 ? (
+          <span
+            data-testid="host-switcher-bg-blocked"
+            title={t('profiles.backgroundBlockedTitle', { count: backgroundBlockedCount })}
+            className="h-1.5 w-1.5 shrink-0 rounded-full bg-tui-warn"
+          />
+        ) : null}
         <span aria-hidden="true" className="shrink-0 text-tui-faint">
           {open ? GLYPH.chevronDown : GLYPH.chevronRight}
         </span>
@@ -154,6 +210,11 @@ export const HostSwitcher: React.FC<HostSwitcherProps> = ({
             profiles.map((profile) => {
               const active = profile.id === activeProfileId;
               const editing = profile.id === editingId;
+              const summary: HostAgentStatusSummary | null | undefined = active
+                ? agentStatus
+                  ? { counts: agentStatus.counts, total: agentStatus.total }
+                  : null
+                : byProfileId[profile.id];
               // A profile named after its host has nothing else to say under
               // itself — printing the same string twice reads as a duplicate
               // row, not a subtitle.
@@ -190,6 +251,7 @@ export const HostSwitcher: React.FC<HostSwitcherProps> = ({
                           </span>
                         ) : null}
                       </span>
+                      <HostAgentBadges summary={summary} t={t} />
                       {active && (
                         <span className="shrink-0 text-tui-sm text-tui-ok">
                           {t('profiles.current')}

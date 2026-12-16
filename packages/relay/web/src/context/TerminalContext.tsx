@@ -180,6 +180,7 @@ export const TerminalProvider: React.FC<{ children: ReactNode }> = ({ children }
       fileListSupported,
       pasteStreamSupported,
       paneActionsSupported,
+      paneReplySupported,
     ) => {
       clearPendingOutput();
       dispatch({
@@ -192,6 +193,7 @@ export const TerminalProvider: React.FC<{ children: ReactNode }> = ({ children }
         fileListSupported,
         pasteStreamSupported,
         paneActionsSupported,
+        paneReplySupported,
         hostVersion,
         herdrPrefixKeys,
       });

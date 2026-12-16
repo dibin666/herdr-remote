@@ -110,6 +110,7 @@ export function startSession(
       fileListSupported: host.fsBrowse,
       pasteStreamSupported: host.pasteStream,
       paneActionsSupported: host.paneActions,
+      paneReplySupported: host.paneReply,
       terminalPalette: host.terminalPalette || null,
       terminalFont: host.terminalFont || null,
       hostVersion: host.version,

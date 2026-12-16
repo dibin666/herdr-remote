@@ -65,6 +65,7 @@ export type AdapterEventMap = {
     fileListSupported?: boolean,
     pasteStreamSupported?: boolean,
     paneActionsSupported?: boolean,
+    paneReplySupported?: boolean,
   ) => void;
   error: (error: { code: string | number; message: string }) => void;
   binaryData: (data: Uint8Array) => void;

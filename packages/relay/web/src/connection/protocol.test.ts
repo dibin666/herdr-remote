@@ -362,4 +362,43 @@ describe('HerdrClientAdapter Protocol', () => {
 
     expect(adapter.getState()).toBe('error');
   });
+
+  it('sends pane_action reply payloads and propagates paneReplySupported on session_restarted', async () => {
+    const adapter = new HerdrClientAdapter(baseConfig);
+    const restartedListener = vi.fn();
+    adapter.on('sessionRestarted', restartedListener);
+
+    adapter.connect();
+    await new Promise((r) => setTimeout(r, 20));
+
+    const ws = MockWebSocket.instances[0];
+    adapter.sendPaneAction('w1:p2', 'reply', { text: '2', submit: true });
+    expect(JSON.parse(ws.sentMessages[ws.sentMessages.length - 1] as string)).toEqual({
+      type: 'pane_action',
+      paneId: 'w1:p2',
+      action: 'reply',
+      text: '2',
+      submit: true,
+    });
+
+    adapter.sendPaneAction('w1:p2', 'reply', { text: 'draft', submit: false });
+    expect(JSON.parse(ws.sentMessages[ws.sentMessages.length - 1] as string)).toEqual({
+      type: 'pane_action',
+      paneId: 'w1:p2',
+      action: 'reply',
+      text: 'draft',
+      submit: false,
+    });
+
+    ws.simulateServerJson({
+      type: 'session_restarted',
+      cols: 100,
+      rows: 30,
+      paneActionsSupported: true,
+      paneReplySupported: true,
+    });
+    expect(restartedListener).toHaveBeenCalledTimes(1);
+    expect(restartedListener.mock.calls[0][11]).toBe(true);
+    expect(restartedListener.mock.calls[0][12]).toBe(true);
+  });
 });

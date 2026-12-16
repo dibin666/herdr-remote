@@ -5,9 +5,11 @@
 import {
   type ClientJsonMessage,
   PASTE_FILE_MIME,
+  type PaneActionKind,
   type RelayFsRequestMessage,
   sanitizeClipboardRequestId,
   sanitizeClipboardText,
+  sanitizePaneReplyText,
   sanitizePasteFileName,
 } from 'herdr-remote-relay/protocol';
 import type { PasteUploads } from '../pasted-files.js';
@@ -35,7 +37,7 @@ export interface P2pDispatchTargets {
   openAdminTab(streamId: string): Promise<void> | undefined;
   runPaneAction(
     streamId: string,
-    message: { paneId: string; action: 'focus' | 'approve' | 'reject' | 'interrupt' },
+    message: { paneId: string; action: PaneActionKind; text?: string; submit?: boolean },
   ): Promise<void> | undefined;
   sendDirectJson(streamId: string, payload: unknown): void;
 }
@@ -121,6 +123,17 @@ export class P2pClientDispatcher {
         const paneId =
           typeof message.paneId === 'string' ? message.paneId.slice(0, MAX_PANE_ID_LENGTH) : '';
         const action = message.action;
+        if (action === 'reply') {
+          const text = sanitizePaneReplyText(message.text);
+          if (!paneId || text === null) return;
+          void this.targets.runPaneAction(streamId, {
+            paneId,
+            action: 'reply',
+            text,
+            submit: message.submit !== false,
+          });
+          return;
+        }
         if (
           !paneId ||
           (action !== 'focus' &&

@@ -55,11 +55,15 @@ export interface RelayAdminTabOpenMessage extends StreamAddressed {
   type: 'admin_tab_open';
 }
 
-/** One canned action a window asked for on a pane of this workstation's Herdr. */
+/** One action a window asked for on a pane of this workstation's Herdr. */
 export interface RelayPaneActionMessage extends StreamAddressed {
   type: 'pane_action';
   paneId: string;
   action: PaneActionKind;
+  /** Sanitized reply text when `action === 'reply'`. */
+  text?: string;
+  /** Press Enter after sending `text` (default `true`). */
+  submit?: boolean;
 }
 
 export interface RelayHostFontRefreshMessage extends StreamAddressed {

@@ -2,9 +2,34 @@
 // the hosts, windows and PTYs it can see, scoped to one tenant when asked.
 
 import { countActiveUsers } from '../metrics.js';
-import type { AdminStatusResponse, HostInfo, PtyInfo } from '../protocol/http.js';
+import type {
+  AdminStatusResponse,
+  HostAgentStatusSummary,
+  HostInfo,
+  PtyInfo,
+} from '../protocol/http.js';
+import type { AgentStatus, ServerAgentStatusMessage } from '../protocol/status.js';
 import { isTurnConfigured } from './p2p-strategy.js';
 import type { RelayClient, RelayContext } from './types.js';
+
+const AGENT_STATUS_KEYS: readonly AgentStatus[] = ['blocked', 'done', 'working', 'idle', 'unknown'];
+
+function summarizeHostAgentStatus(
+  status: ServerAgentStatusMessage | null,
+): HostAgentStatusSummary | null {
+  if (!status) return null;
+  const counts: Partial<Record<AgentStatus, number>> = {};
+  for (const key of AGENT_STATUS_KEYS) {
+    const value = status.counts?.[key];
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+      counts[key] = Math.min(9999, Math.trunc(value));
+    }
+  }
+  return {
+    counts,
+    total: Number.isFinite(status.total) ? Math.max(0, Math.trunc(status.total)) : 0,
+  };
+}
 
 export interface StatusOptions {
   /** Advance the throughput sample; off for reads that must not skew the rates. */
@@ -82,6 +107,7 @@ export function statusSnapshot(
     // which release it runs when it checked npm.
     version: host.version ?? host.updateStatus?.current ?? null,
     latestVersion: host.updateStatus?.updateAvailable ? host.updateStatus.latest : null,
+    ...(host.agentStatus ? { agentStatus: summarizeHostAgentStatus(host.agentStatus) } : {}),
     ...(host.p2pStatus
       ? {
           p2pReady: host.p2pStatus.ready,

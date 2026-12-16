@@ -119,6 +119,7 @@ function createHostRecord(
     pasteStream: capabilities.includes(CAPABILITY.pasteStream),
     fsBrowse: capabilities.includes(CAPABILITY.fsBrowse),
     paneActions: capabilities.includes(CAPABILITY.paneActions),
+    paneReply: capabilities.includes(CAPABILITY.paneReply),
     p2pWebrtc,
     ...(relay.p2pEnabled && p2pWebrtc ? { p2pProbeNonce: generateProbeNonce() } : {}),
     streamIndices: new Map(),

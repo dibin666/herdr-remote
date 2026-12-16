@@ -10,6 +10,7 @@ import {
   type ClientReleaseControlMessage,
   type ClientResizeMessage,
   type ClientRole,
+  type PaneActionKind,
   type ServerJsonMessage,
   type ServerReadyMessage,
 } from '@protocol/messages';
@@ -103,6 +104,7 @@ export class HerdrClientAdapter extends RelaySocket {
           msg.fileListSupported,
           msg.pasteStreamSupported,
           msg.paneActionsSupported,
+          msg.paneReplySupported,
         );
         this.emit('terminalFont', msg.terminalFont ?? null);
         this.applySessionP2p(msg);
@@ -392,8 +394,19 @@ export class HerdrClientAdapter extends RelaySocket {
    */
   public sendPaneAction(
     paneId: string,
-    action: 'focus' | 'approve' | 'reject' | 'interrupt',
+    action: PaneActionKind,
+    options?: { text?: string; submit?: boolean },
   ): void {
+    if (action === 'reply') {
+      this.sendJson({
+        type: 'pane_action',
+        paneId,
+        action,
+        ...(options?.text !== undefined ? { text: options.text } : {}),
+        ...(options?.submit !== undefined ? { submit: options.submit } : {}),
+      });
+      return;
+    }
     this.sendJson({ type: 'pane_action', paneId, action });
   }
 

@@ -463,6 +463,9 @@ export const zh: TranslationSchema = {
     remove: '仅本地移除',
     removeConfirm: '确认从此浏览器移除已保存的连接？',
     removeConfirmYes: '确认移除',
+    hostAgentsBlocked: '{count} 个待确认',
+    hostAgentsDone: '{count} 个已完成',
+    backgroundBlockedTitle: '其他工作站有 {count} 个智能体待确认',
   },
   mobile: {
     sessionControls: '会话控制',
@@ -709,6 +712,7 @@ export const zh: TranslationSchema = {
     admin_terminal_unsupported:
       '当前 relay 或 Windows 主机连接器不支持管理员终端。请升级两端后再试。',
     admin_tab_failed: '无法在 Herdr 中打开管理员标签页，详情见主机连接器日志。',
+    pane_actions_unsupported: '请升级工作站上的 herdr-remote 以操作或回复智能体。',
     herdr_elevated:
       '工作站上的 Herdr 以管理员身份运行，拒绝了 herdr-remote 的连接。请在普通终端中启动 Herdr，或在它的 config.toml 的 [server] 下设置 allow_unelevated_clients = true 后重启 Herdr 服务。',
   },
@@ -760,6 +764,12 @@ export const zh: TranslationSchema = {
     interruptHint: '中断：聚焦该窗格并按 Ctrl+C',
     jumpTo: '跳转',
     jumpToHint: '在 Herdr 中聚焦此窗格',
+    quickChoiceHint: '选择选项 {choice}：聚焦该窗格、输入 {choice} 并按回车',
+    reply: '回复',
+    replyHint: '向此智能体窗格发送自定义回复',
+    replyPlaceholder: '输入回复…',
+    replySend: '发送',
+    replySendHint: '发送回复文本并按回车',
   },
   clipboard: {
     openLink: '打开链接',

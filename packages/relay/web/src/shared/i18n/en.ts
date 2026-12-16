@@ -469,6 +469,9 @@ export const en = {
     remove: 'Remove locally',
     removeConfirm: 'Remove this saved connection from this browser?',
     removeConfirmYes: 'Yes, remove it',
+    hostAgentsBlocked: '{count} blocked',
+    hostAgentsDone: '{count} done',
+    backgroundBlockedTitle: '{count} blocked agent(s) on other workstation(s)',
   },
   mobile: {
     sessionControls: 'Session controls',
@@ -733,6 +736,7 @@ export const en = {
       'This relay or Windows host connector cannot open administrator terminals. Upgrade both, then try again.',
     admin_tab_failed:
       'Could not open the administrator tab in Herdr. The host connector log has the details.',
+    pane_actions_unsupported: 'Update the host connector to act on or reply to agents.',
     herdr_elevated:
       'Herdr on this workstation runs as administrator and turns herdr-remote away. Start Herdr from an ordinary terminal, or set allow_unelevated_clients = true under [server] in its config.toml and restart its server.',
   },
@@ -788,6 +792,12 @@ export const en = {
     interruptHint: 'interrupt: focus the pane and press Ctrl+C',
     jumpTo: 'Jump',
     jumpToHint: 'focus this pane in Herdr',
+    quickChoiceHint: 'choose option {choice}: focus the pane, type {choice} and press Enter',
+    reply: 'Reply',
+    replyHint: 'Send a custom reply to this agent pane',
+    replyPlaceholder: 'Reply to agent…',
+    replySend: 'Send',
+    replySendHint: 'Send reply text and press Enter',
   },
   clipboard: {
     openLink: 'Open Link',

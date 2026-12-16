@@ -13,6 +13,7 @@ import {
   packStreamFrameV2,
   sanitizeClipboardRequestId,
   sanitizeClipboardText,
+  sanitizePaneReplyText,
 } from '../protocol/index.js';
 import { requestPasteFile, requestPasteFileBegin, requestPasteFileChunk } from './paste-proxy.js';
 import { handleClientP2pReport, handleClientP2pRetry, handleClientP2pSignal } from './p2p-proxy.js';
@@ -213,6 +214,7 @@ export function handleClientConnection(
         fileListSupported: host.fsBrowse,
         pasteStreamSupported: host.pasteStream,
         paneActionsSupported: host.paneActions,
+        paneReplySupported: host.paneReply,
         clientId: client.id,
         // Delivered with `ready`, before the first PTY byte, so the terminal
         // is painted in the host's colors from its very first frame.
@@ -363,6 +365,31 @@ function handleClientMessage(
       });
       return;
     }
+    const paneId =
+      typeof message.paneId === 'string' ? message.paneId.slice(0, MAX_PANE_ID_LENGTH) : '';
+    const action = message.action;
+    if (action === 'reply') {
+      if (!host.paneReply) {
+        jsonSend(client.ws, {
+          type: 'error',
+          code: 'pane_actions_unsupported',
+          message: 'Update the host connector to reply to agents.',
+        });
+        return;
+      }
+      const text = sanitizePaneReplyText(message.text);
+      if (!paneId || text === null) return;
+      jsonSend(host.ws, {
+        type: 'pane_action',
+        clientId: client.session.streamId,
+        streamId: client.session.streamId,
+        paneId,
+        action: 'reply',
+        text,
+        submit: message.submit !== false,
+      });
+      return;
+    }
     if (!host.paneActions) {
       jsonSend(client.ws, {
         type: 'error',
@@ -371,9 +398,6 @@ function handleClientMessage(
       });
       return;
     }
-    const paneId =
-      typeof message.paneId === 'string' ? message.paneId.slice(0, MAX_PANE_ID_LENGTH) : '';
-    const action = message.action;
     if (
       !paneId ||
       (action !== 'focus' && action !== 'approve' && action !== 'reject' && action !== 'interrupt')
