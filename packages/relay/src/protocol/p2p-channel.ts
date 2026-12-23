@@ -9,7 +9,11 @@ import {
   P2P_DC_CHUNK_BYTES,
 } from './p2p-types.js';
 
-const MAX_OUTGOING_QUEUE_BYTES = 16 * 1024 * 1024;
+const MAX_OUTGOING_QUEUE_BYTES = 32 * 1024 * 1024;
+/** Pause upstream PTY reads once queued DataChannel output grows past this mark. */
+const BACKPRESSURE_HIGH_BYTES = 1 * 1024 * 1024;
+/** Resume upstream PTY reads once queued DataChannel output drains below this mark. */
+const BACKPRESSURE_LOW_BYTES = 256 * 1024;
 const textEncoder = new TextEncoder();
 
 export interface P2pDataChannelLike<TSend = Uint8Array<ArrayBuffer>> {
@@ -40,6 +44,8 @@ export interface P2pDataChannelOptions<TSend> {
   toSendPayload?: (chunk: Uint8Array) => TSend;
   /** Set `channel.binaryType = 'arraybuffer'` on attach (needed in browsers). */
   setArrayBufferBinaryType?: boolean;
+  /** Called on transitions across the outgoing queue backpressure watermarks. */
+  onBackpressureChange?: (paused: boolean) => void;
 }
 
 function isBlobLike(raw: unknown): raw is { arrayBuffer(): Promise<ArrayBuffer> } {
@@ -66,6 +72,7 @@ export class P2pDataChannelBridge<TSend = Uint8Array<ArrayBuffer>> {
   private queuedChunks: Uint8Array[] = [];
   private queueHead = 0;
   private queuedBytes = 0;
+  private backpressured = false;
   private wasOpen = false;
   private closed = false;
   private inboundBlobChain = Promise.resolve();
@@ -159,6 +166,10 @@ export class P2pDataChannelBridge<TSend = Uint8Array<ArrayBuffer>> {
     this.queuedChunks = [];
     this.queueHead = 0;
     this.queuedBytes = 0;
+    if (this.backpressured) {
+      this.backpressured = false;
+      this.options.onBackpressureChange?.(false);
+    }
     this.decoder.reset();
     if (dc) {
       dc.onopen = null;
@@ -208,6 +219,10 @@ export class P2pDataChannelBridge<TSend = Uint8Array<ArrayBuffer>> {
       this.queuedChunks.push(chunks[i]);
       this.queuedBytes += chunks[i].byteLength;
     }
+    if (!this.backpressured && this.queuedBytes >= BACKPRESSURE_HIGH_BYTES) {
+      this.backpressured = true;
+      this.options.onBackpressureChange?.(true);
+    }
   }
 
   private drainQueue(): void {
@@ -229,6 +244,10 @@ export class P2pDataChannelBridge<TSend = Uint8Array<ArrayBuffer>> {
     } else if (this.queueHead >= 64 && this.queueHead * 2 >= this.queuedChunks.length) {
       this.queuedChunks = this.queuedChunks.slice(this.queueHead);
       this.queueHead = 0;
+    }
+    if (this.backpressured && this.queuedBytes <= BACKPRESSURE_LOW_BYTES) {
+      this.backpressured = false;
+      this.options.onBackpressureChange?.(false);
     }
   }
 

@@ -89,6 +89,16 @@ export function dispatchRelayMessage(
       targets.files.drop(streamId);
       return undefined;
     }
+    case 'session_pause': {
+      const streamId = streamOf(message);
+      if (streamId) targets.sessions.setOutputPaused(streamId, 'relay_flow', true);
+      return undefined;
+    }
+    case 'session_resume': {
+      const streamId = streamOf(message);
+      if (streamId) targets.sessions.setOutputPaused(streamId, 'relay_flow', false);
+      return undefined;
+    }
     case 'e2ee_ack':
       targets.e2ee.handleAck(message);
       return undefined;

@@ -106,7 +106,10 @@ export class BirthdayHostSession {
         onFrame: (frame) => !this.closed && this.callbacks.onFrame(frame),
         onClose: (wasOpen) => !this.closed && this.fail(wasOpen ? 'disconnected' : 'ice_failed'),
       },
-      { toSendPayload: (chunk) => Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) },
+      {
+        toSendPayload: (c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength),
+        onBackpressureChange: (p) => !this.closed && this.callbacks.onBackpressureChange?.(p),
+      },
     );
   }
 
@@ -158,12 +161,9 @@ export class BirthdayHostSession {
     this.clearTimers();
     this.channel.close();
     this.bufferedBeforeBridge = [];
-    const hostSock = this.sHost;
-    this.sHost = null;
-    if (hostSock) closeSocketQuietly(hostSock);
-    const bridge = this.bridgeSock;
-    this.bridgeSock = null;
-    if (bridge) closeSocketQuietly(bridge);
+    if (this.sHost) closeSocketQuietly(this.sHost);
+    if (this.bridgeSock) closeSocketQuietly(this.bridgeSock);
+    this.sHost = this.bridgeSock = null;
     const pc = this.hostPc;
     this.hostPc = null;
     if (pc) {

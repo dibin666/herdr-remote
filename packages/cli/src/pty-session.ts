@@ -165,6 +165,14 @@ class PtySession {
     );
   }
 
+  pause(): void {
+    this.terminal?.pause?.();
+  }
+
+  resume(): void {
+    this.terminal?.resume?.();
+  }
+
   info(): {
     pid: number | null;
     command: string;

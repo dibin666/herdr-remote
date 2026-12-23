@@ -39,6 +39,7 @@ export interface WebRtcHostCallbacks {
   onChannelOpen(): void;
   onFrame(frame: DecodedP2pFrame): void;
   onFailure(reason: P2pFallbackReason): void;
+  onBackpressureChange?(paused: boolean): void;
   onBrowserNatDetected?(natType: P2pNatType, stride?: number): void;
   log?(message: string): void;
 }
@@ -104,7 +105,11 @@ export class WebRtcHostSession {
           if (!this.closed) this.fail(wasOpen ? 'disconnected' : 'ice_failed');
         },
       },
-      { toSendPayload: (chunk) => Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) },
+      {
+        toSendPayload: (chunk) => Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength),
+        onBackpressureChange: (paused) =>
+          !this.closed && this.callbacks.onBackpressureChange?.(paused),
+      },
     );
     this.enhancer = new HostCandidateEnhancer(params, hostContext, {
       isClosed: () => this.closed,

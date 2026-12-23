@@ -26,13 +26,19 @@ import { packRelayOutput, toBrowserJsonPayload } from './p2p-loader.js';
 import { streamOf } from './wire.js';
 
 const E2EE_HANDSHAKE_TIMEOUT_MS = 15_000;
-const MAX_E2EE_HOLD_BYTES = 4 * 1024 * 1024;
+const MAX_E2EE_HOLD_BYTES = 32 * 1024 * 1024;
+/** Pause PTY reads once held handshake output reaches this mark so image bursts cannot overflow it. */
+const E2EE_HANDSHAKE_PAUSE_BYTES = 256 * 1024;
+/** Pause PTY reads while async encryption work piles up beyond this mark. */
+const E2EE_OUTBOUND_HIGH_BYTES = 2 * 1024 * 1024;
+const E2EE_OUTBOUND_LOW_BYTES = 512 * 1024;
 
 export type HostE2eeState = 'handshaking' | 'active' | 'failed';
 
 type PendingOutboundItem =
   | { kind: 'binary'; payload: Buffer; streamIndex: number | null }
-  | { kind: 'json'; payload: Record<string, unknown>; sizeBytes: number };
+  | { kind: 'json'; payload: Record<string, unknown>; sizeBytes: number }
+  | { kind: 'raw_json'; payload: unknown };
 
 interface HostE2eeStream {
   streamId: string;
@@ -43,6 +49,8 @@ interface HostE2eeStream {
   session: E2eeSession | null;
   pendingOutbound: PendingOutboundItem[];
   pendingOutboundBytes: number;
+  inFlightOutboundBytes: number;
+  backpressured: boolean;
   outboundChain: Promise<void>;
   inboundChain: Promise<void>;
   handshakeTimer: NodeJS.Timeout | null;
@@ -54,6 +62,7 @@ export interface HostE2eeLink {
   resolveStreamIndex(streamIndex: number): string | undefined;
   onDecryptedBinary(streamId: string, bytes: Buffer): void;
   onDecryptedJson(streamId: string, rawText: string): void;
+  onBackpressureChange?(streamId: string, paused: boolean): void;
 }
 
 export interface HostE2eeOptions {
@@ -92,6 +101,8 @@ export class HostE2eeManager {
       session: null,
       pendingOutbound: [],
       pendingOutboundBytes: 0,
+      inFlightOutboundBytes: 0,
+      backpressured: false,
       outboundChain: Promise.resolve(),
       inboundChain: Promise.resolve(),
       handshakeTimer: null,
@@ -206,6 +217,7 @@ export class HostE2eeManager {
       }
       stream.pendingOutbound.push({ kind: 'binary', payload: copy, streamIndex });
       stream.pendingOutboundBytes += copy.length;
+      this.syncBackpressure(stream);
       return;
     }
     this.enqueueEncryptedBinary(stream, copy, streamIndex);
@@ -233,13 +245,19 @@ export class HostE2eeManager {
             }
             stream.pendingOutbound.push({ kind: 'json', payload: browserPayload, sizeBytes });
             stream.pendingOutboundBytes += sizeBytes;
+            this.syncBackpressure(stream);
             return;
           }
           this.enqueueEncryptedJson(stream, browserPayload);
           return;
         }
-        // Keep cutover and exit ordered strictly after earlier encrypted relay frames.
+        // Keep cutover and exit ordered strictly after earlier held/encrypted relay frames.
         if (record.type === 'p2p_cutover' || record.type === 'session_exit') {
+          if (stream.state === 'failed' && record.type === 'p2p_cutover') return;
+          if (stream.state === 'handshaking') {
+            stream.pendingOutbound.push({ kind: 'raw_json', payload });
+            return;
+          }
           this.enqueueOutbound(stream, () => {
             if (this.isLive(stream)) this.link.sendRawRelayJson(payload);
           });
@@ -333,6 +351,11 @@ export class HostE2eeManager {
     this.clearTimer(stream);
     stream.pendingOutbound = [];
     stream.pendingOutboundBytes = 0;
+    stream.inFlightOutboundBytes = 0;
+    if (stream.backpressured) {
+      stream.backpressured = false;
+      this.link.onBackpressureChange?.(streamId, false);
+    }
     stream.session = null;
     stream.localKeyPair = null;
   }
@@ -347,10 +370,15 @@ export class HostE2eeManager {
     for (const item of items) {
       if (item.kind === 'binary') {
         this.enqueueEncryptedBinary(stream, item.payload, item.streamIndex);
-      } else {
+      } else if (item.kind === 'json') {
         this.enqueueEncryptedJson(stream, item.payload);
+      } else {
+        this.enqueueOutbound(stream, () => {
+          if (this.isLive(stream)) this.link.sendRawRelayJson(item.payload);
+        });
       }
     }
+    this.syncBackpressure(stream);
   }
 
   private enqueueEncryptedBinary(
@@ -358,13 +386,20 @@ export class HostE2eeManager {
     payload: Buffer,
     streamIndex: number | null,
   ): void {
+    stream.inFlightOutboundBytes += payload.length;
+    this.syncBackpressure(stream);
     this.enqueueOutbound(stream, async () => {
-      if (!this.isLive(stream) || stream.state !== 'active' || !stream.session) return;
-      const encrypted = await stream.session.encryptBinary(payload);
-      if (!this.isLive(stream)) return;
-      this.link.sendRawRelayFrame(
-        packRelayOutput(stream.streamId, Buffer.from(encrypted), streamIndex),
-      );
+      try {
+        if (!this.isLive(stream) || stream.state !== 'active' || !stream.session) return;
+        const encrypted = await stream.session.encryptBinary(payload);
+        if (!this.isLive(stream)) return;
+        this.link.sendRawRelayFrame(
+          packRelayOutput(stream.streamId, Buffer.from(encrypted), streamIndex),
+        );
+      } finally {
+        stream.inFlightOutboundBytes = Math.max(0, stream.inFlightOutboundBytes - payload.length);
+        if (this.isLive(stream)) this.syncBackpressure(stream);
+      }
     });
   }
 
@@ -405,6 +440,11 @@ export class HostE2eeManager {
     stream.localKeyPair = null;
     stream.pendingOutbound = [];
     stream.pendingOutboundBytes = 0;
+    stream.inFlightOutboundBytes = 0;
+    if (stream.backpressured) {
+      stream.backpressured = false;
+      this.link.onBackpressureChange?.(stream.streamId, false);
+    }
     this.link.sendRawRelayJson({
       type: 'error',
       clientId: stream.streamId,
@@ -412,6 +452,19 @@ export class HostE2eeManager {
       code,
       message,
     });
+  }
+
+  private syncBackpressure(stream: HostE2eeStream): void {
+    const shouldPause =
+      (stream.state === 'handshaking' &&
+        stream.pendingOutboundBytes >= Math.min(E2EE_HANDSHAKE_PAUSE_BYTES, this.maxHoldBytes)) ||
+      (stream.state === 'active' &&
+        (stream.backpressured
+          ? stream.inFlightOutboundBytes > E2EE_OUTBOUND_LOW_BYTES
+          : stream.inFlightOutboundBytes >= E2EE_OUTBOUND_HIGH_BYTES));
+    if (shouldPause === stream.backpressured) return;
+    stream.backpressured = shouldPause;
+    this.link.onBackpressureChange?.(stream.streamId, shouldPause);
   }
 
   private isLive(stream: HostE2eeStream): boolean {

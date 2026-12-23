@@ -9,6 +9,7 @@ import {
   CAPABILITY,
   FRAME_TYPE_OUTPUT,
   type HostP2pSessionParams,
+  type P2pBinaryChunkMeta,
   type P2pFallbackReason,
   type P2pNatType,
   type P2pSignalPayload,
@@ -293,6 +294,65 @@ export function buildHostP2pDirectReport(params: {
     ...(params.browserNatType ? { browserNatType: params.browserNatType } : {}),
     strategy: params.strategy,
   };
+}
+
+export type StreamTransportState = 'relay' | 'cutover' | 'direct';
+
+export interface StreamPeerState<TSession> {
+  streamId: string;
+  state: StreamTransportState;
+  activeAttempt: P2pAttemptState<TSession> | null;
+  heldOutput: Array<{ payload: Buffer; streamIndex: number | null }>;
+  heldBytes: number;
+  cutoverPaused: boolean;
+  directPaused: boolean;
+  cutoverTimer: NodeJS.Timeout | null;
+}
+
+export function createStreamPeerState<TSession>(streamId: string): StreamPeerState<TSession> {
+  return {
+    streamId,
+    state: 'relay',
+    activeAttempt: null,
+    heldOutput: [],
+    heldBytes: 0,
+    cutoverPaused: false,
+    directPaused: false,
+    cutoverTimer: null,
+  };
+}
+
+export function clearPeerCutoverTimer<TSession>(peer: StreamPeerState<TSession>): void {
+  if (peer.cutoverTimer) {
+    clearTimeout(peer.cutoverTimer);
+    peer.cutoverTimer = null;
+  }
+}
+
+export interface P2pPeersLink {
+  sendRelayJson(payload: unknown): void;
+  sendRelayFrame(frame: Buffer): void;
+  sendRelayOutput?(streamId: string, payload: Buffer, streamIndex: number | null): void;
+  onClientBinary(streamId: string, bytes: Buffer): void;
+  onClientJson(streamId: string, rawText: string): void;
+  onClientBinaryChunk?(streamId: string, meta: P2pBinaryChunkMeta, data: Buffer): void;
+  onBackpressureChange?(
+    streamId: string,
+    reason: 'p2p_cutover' | 'p2p_direct',
+    paused: boolean,
+  ): void;
+}
+
+export function setStreamPeerPause<TSession>(
+  peer: StreamPeerState<TSession>,
+  link: P2pPeersLink,
+  reason: 'p2p_cutover' | 'p2p_direct',
+  paused: boolean,
+): void {
+  const field = reason === 'p2p_cutover' ? 'cutoverPaused' : 'directPaused';
+  if (peer[field] === paused) return;
+  peer[field] = paused;
+  link.onBackpressureChange?.(peer.streamId, reason, paused);
 }
 
 export function buildHostP2pFallbackReport(params: {

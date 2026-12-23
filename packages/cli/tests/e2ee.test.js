@@ -575,3 +575,151 @@ test('HostE2eeManager skips double-encrypting over direct WebRTC P2P and resumes
   p2p.stopAll();
   e2ee.stopAll();
 });
+
+test('HostConnector pauses PTY on huge initial E2EE handshake burst (> 4 MiB) instead of failing, then delivers all bytes', async (t) => {
+  const pauseEvents = [];
+  class PausableFakePty extends FakePty {
+    pause() {
+      pauseEvents.push('pause');
+    }
+    resume() {
+      pauseEvents.push('resume');
+    }
+  }
+  const { relay, address, hostId, hostToken } = await setupHostAndRelay(t, {
+    PtySession: PausableFakePty,
+  });
+  relay.config.relay.maxBufferedBytesPerClient = 32 * 1024 * 1024;
+  relay.config.relay.maxPayloadBytes = 5 * 1024 * 1024;
+
+  const pairing = await postJson(`http://127.0.0.1:${address.port}/api/pair/start`, {
+    'X-Herdr-Host-Id': hostId,
+    'X-Herdr-Host-Token': hostToken,
+  });
+  const clientWs = await openWebSocket(`ws://127.0.0.1:${address.port}/ws/client`);
+  t.onTestFinished(() => clientWs.close());
+
+  const errors = [];
+  const encryptedFrames = [];
+  clientWs.on('message', (data, isBinary) => {
+    if (isBinary) {
+      encryptedFrames.push(new Uint8Array(data));
+      return;
+    }
+    const msg = JSON.parse(data.toString());
+    if (msg.type === 'error') errors.push(msg);
+  });
+
+  const initPromise = nextJson(clientWs, (msg) => msg.type === 'e2ee_init');
+  clientWs.send(
+    JSON.stringify({
+      type: 'hello',
+      protocol: 1,
+      pairCode: pairing.code,
+      clientId: 'browser-big-images',
+      cols: 80,
+      rows: 24,
+      capabilities: [CAPABILITY.hostHandoff, CAPABILITY.relayE2ee],
+    }),
+  );
+  const init = await initPromise;
+  await waitFor(() => FakePty.instances.length === 1);
+  const pty = FakePty.instances[0];
+
+  // Emit 5 MiB (exceeding the old 4 MiB handshake buffer cap that caused e2ee_handshake_failed).
+  const totalBytes = 5 * 1024 * 1024;
+  const chunkSize = 256 * 1024;
+  const expected = Buffer.alloc(totalBytes);
+  for (let offset = 0; offset < totalBytes; offset += chunkSize) {
+    const slice = expected.subarray(offset, offset + chunkSize);
+    slice.fill((offset / chunkSize) & 0xff);
+    pty.emitOutput(slice);
+  }
+  await waitFor(() => pauseEvents.includes('pause'));
+  assert.deepEqual(errors, [], 'must not fail with e2ee_handshake_failed on 5 MiB initial burst');
+
+  // Complete client E2EE handshake; held output flushes encrypted and PTY resumes.
+  const clientKeys = await generateE2eeKeyPair();
+  const clientSession = await deriveE2eeSession({
+    role: 'client',
+    localKeyPair: clientKeys.keyPair,
+    localPublicKey: clientKeys.publicKeyBytes,
+    remotePublicKey: decodeE2eePublicKey(init.publicKey),
+    salt: decodeE2eeSalt(init.salt),
+  });
+  clientWs.send(
+    JSON.stringify({
+      type: 'e2ee_ack',
+      publicKey: clientKeys.publicKeyBase64Url,
+    }),
+  );
+
+  await waitFor(() => pauseEvents.includes('resume'));
+  const deadline = Date.now() + 10_000;
+  let receivedLen = 0;
+  const decryptedParts = [];
+  while (receivedLen < totalBytes && Date.now() < deadline) {
+    while (decryptedParts.length < encryptedFrames.length) {
+      const frame = encryptedFrames[decryptedParts.length];
+      assert.equal(frame[0], E2EE_MAGIC_BYTE);
+      const plain = await clientSession.decryptBinary(frame);
+      decryptedParts.push(Buffer.from(plain));
+      receivedLen += plain.byteLength;
+    }
+    if (receivedLen < totalBytes) await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+
+  assert.deepEqual(errors, []);
+  assert.equal(receivedLen, totalBytes);
+  assert.ok(Buffer.concat(decryptedParts).equals(expected));
+});
+
+test('HostE2eeManager queues p2p_cutover behind held output while handshaking instead of reordering it', async () => {
+  const wireOrder = [];
+  let initMsg = null;
+
+  const e2ee = new HostE2eeManager({
+    sendRawRelayJson: (payload) => {
+      if (payload.type === 'e2ee_init') initMsg = payload;
+      wireOrder.push(`json:${payload.type}`);
+    },
+    sendRawRelayFrame: () => {
+      wireOrder.push('binary');
+    },
+    resolveStreamIndex: () => undefined,
+    onDecryptedBinary: () => {},
+    onDecryptedJson: () => {},
+  });
+
+  const streamId = 'stream-order-check';
+  e2ee.initSession(streamId);
+  await waitFor(() => initMsg !== null);
+
+  e2ee.sendRelayOutput(streamId, Buffer.from('initial-image-frame'), null);
+  e2ee.sendRelayJson({
+    type: 'p2p_cutover',
+    clientId: streamId,
+    sessionId: 'p2p_order_1',
+    attemptId: 'att_1',
+  });
+
+  // Before e2ee_ack completes, neither the held binary frame nor p2p_cutover may be sent.
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.deepEqual(wireOrder, ['json:e2ee_init']);
+
+  const clientKeys = await generateE2eeKeyPair();
+  e2ee.handleAck({
+    type: 'e2ee_ack',
+    clientId: streamId,
+    publicKey: clientKeys.publicKeyBase64Url,
+  });
+  await waitFor(() => wireOrder.includes('json:p2p_cutover'));
+
+  const binaryIdx = wireOrder.indexOf('binary');
+  const cutoverIdx = wireOrder.indexOf('json:p2p_cutover');
+  assert.ok(
+    binaryIdx > 0 && cutoverIdx > binaryIdx,
+    `expected binary before cutover, got ${wireOrder}`,
+  );
+  e2ee.stopAll();
+});

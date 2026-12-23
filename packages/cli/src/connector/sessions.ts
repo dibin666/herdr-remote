@@ -23,7 +23,7 @@ import {
 } from '../herdr-server.js';
 import { PtySession } from '../pty-session.js';
 import { inspectSocket } from '../socket-discovery.js';
-import { streamOf } from './wire.js';
+import { StreamPauseTracker, emitSlicedOutput, streamOf } from './wire.js';
 
 /**
  * A session that dies this fast never really started. Anything longer is a
@@ -90,6 +90,8 @@ export class Sessions {
   readonly waitingForHerdr = new Map<string, StartRequest>();
   /** Session starts between their liveness check and their PTY, by stream. */
   private readonly probingStarts = new Map<string, { message: StartRequest }>();
+  /** Active backpressure reasons pausing PTY reads, per stream. */
+  private readonly pauseTracker = new StreamPauseTracker();
   /** One start at a time, however many windows asked for it. */
   private herdrLaunch: Promise<{ started: boolean }> | null = null;
   private herdrVersionWarned = false;
@@ -297,18 +299,13 @@ export class Sessions {
       flushTimeout: null,
     };
     const flushOutput = () => {
-      if (session.flushImmediate) {
-        clearImmediate(session.flushImmediate);
-        session.flushImmediate = null;
-      }
-      if (session.flushTimeout) {
-        clearTimeout(session.flushTimeout);
-        session.flushTimeout = null;
-      }
+      clearFlushTimers(session);
       if (session.pendingOutput.length === 0) return;
       const payload = Buffer.concat(session.pendingOutput);
       session.pendingOutput = [];
-      this.link.sendOutput(streamId, payload, session.streamIndex);
+      emitSlicedOutput(payload, (chunk) =>
+        this.link.sendOutput(streamId, chunk, session.streamIndex),
+      );
     };
     try {
       pty.start({
@@ -341,8 +338,24 @@ export class Sessions {
     }
     this.byStream.set(streamId, session);
     if (streamIndex !== null) this.streamIndexToId.set(streamIndex, streamId);
+    if (this.pauseTracker.isPaused(streamId)) pty.pause?.();
     this.link.send({ type: 'session_ready', clientId: streamId });
     this.link.changed();
+  }
+
+  /** Pause or resume PTY reads for one stream under a named backpressure reason. */
+  setOutputPaused(streamId: string, reason: string, paused: boolean): void {
+    const next = this.pauseTracker.set(streamId, reason, paused);
+    if (next === null) return;
+    const session = this.byStream.get(streamId);
+    if (next) session?.pty.pause?.();
+    else session?.pty.resume?.();
+  }
+
+  /** Apply a socket-wide backpressure reason to every live stream. */
+  setAllOutputPaused(reason: string, paused: boolean): void {
+    const ids = new Set<string>([...this.byStream.keys(), ...this.pauseTracker.streamIds()]);
+    for (const streamId of ids) this.setOutputPaused(streamId, reason, paused);
   }
 
   /**
@@ -421,6 +434,7 @@ export class Sessions {
   stop(streamId: string): void {
     this.waitingForHerdr.delete(streamId);
     this.probingStarts.delete(streamId);
+    this.pauseTracker.delete(streamId);
     const session = this.byStream.get(streamId);
     if (!session) return;
     this.forget(session);
@@ -437,6 +451,7 @@ export class Sessions {
     this.streamIndexToId.clear();
     this.waitingForHerdr.clear();
     this.probingStarts.clear();
+    this.pauseTracker.clear();
   }
 
   /** The running PTYs, as the relay's status page lists them. */
@@ -455,19 +470,20 @@ export class Sessions {
 
   private forget(session: LiveSession): void {
     this.byStream.delete(session.id);
+    this.pauseTracker.delete(session.id);
     if (session.streamIndex !== null) this.streamIndexToId.delete(session.streamIndex);
     discardOutput(session);
   }
 }
 
+function clearFlushTimers(session: LiveSession): void {
+  if (session.flushImmediate) clearImmediate(session.flushImmediate);
+  if (session.flushTimeout) clearTimeout(session.flushTimeout);
+  session.flushImmediate = null;
+  session.flushTimeout = null;
+}
+
 function discardOutput(session: LiveSession): void {
-  if (session.flushImmediate) {
-    clearImmediate(session.flushImmediate);
-    session.flushImmediate = null;
-  }
-  if (session.flushTimeout) {
-    clearTimeout(session.flushTimeout);
-    session.flushTimeout = null;
-  }
+  clearFlushTimers(session);
   session.pendingOutput = [];
 }

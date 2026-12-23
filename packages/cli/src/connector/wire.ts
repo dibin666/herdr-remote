@@ -94,3 +94,104 @@ export function parseRelayJson<T>(raw: unknown): T | null {
     return null;
   }
 }
+
+const HOST_WS_PAUSE_HIGH_BYTES = 2 * 1024 * 1024;
+const HOST_WS_PAUSE_LOW_BYTES = 512 * 1024;
+const HOST_WS_DRAIN_POLL_MS = 50;
+/** Cap each outbound terminal frame well below WS maxPayload (5 MiB) and P2P max (8 MiB). */
+const MAX_OUTPUT_FRAME_BYTES = 256 * 1024;
+
+/** Deliver `payload` in `<= MAX_OUTPUT_FRAME_BYTES` slices without copying when already small. */
+export function emitSlicedOutput(payload: Buffer, emit: (chunk: Buffer) => void): void {
+  if (payload.length <= MAX_OUTPUT_FRAME_BYTES) {
+    emit(payload);
+    return;
+  }
+  for (let offset = 0; offset < payload.length; offset += MAX_OUTPUT_FRAME_BYTES) {
+    emit(payload.subarray(offset, Math.min(payload.length, offset + MAX_OUTPUT_FRAME_BYTES)));
+  }
+}
+
+/** Tracks named backpressure reasons per stream so multiple layers pause/resume safely. */
+export class StreamPauseTracker {
+  private readonly reasonsByStream = new Map<string, Set<string>>();
+
+  isPaused(streamId: string): boolean {
+    return (this.reasonsByStream.get(streamId)?.size ?? 0) > 0;
+  }
+
+  /** Returns the new aggregate pause state only when it transitions, otherwise null. */
+  set(streamId: string, reason: string, paused: boolean): boolean | null {
+    let reasons = this.reasonsByStream.get(streamId);
+    const wasPaused = (reasons?.size ?? 0) > 0;
+    if (paused) {
+      if (!reasons) {
+        reasons = new Set();
+        this.reasonsByStream.set(streamId, reasons);
+      }
+      reasons.add(reason);
+    } else if (reasons) {
+      reasons.delete(reason);
+      if (reasons.size === 0) this.reasonsByStream.delete(streamId);
+    }
+    const isPaused = this.isPaused(streamId);
+    return wasPaused === isPaused ? null : isPaused;
+  }
+
+  streamIds(): IterableIterator<string> {
+    return this.reasonsByStream.keys();
+  }
+
+  delete(streamId: string): void {
+    this.reasonsByStream.delete(streamId);
+  }
+
+  clear(): void {
+    this.reasonsByStream.clear();
+  }
+}
+
+/** Track outbound WebSocket buffering so bursts pause PTY reads until the link drains. */
+export class SocketBackpressure {
+  private paused = false;
+  private timer: NodeJS.Timeout | null = null;
+
+  constructor(private readonly onChange: (paused: boolean) => void) {}
+
+  observe(ws: HostSocket | null | undefined): void {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      this.reset();
+      return;
+    }
+    const buffered = Number(ws.bufferedAmount) || 0;
+    if (!this.paused && buffered >= HOST_WS_PAUSE_HIGH_BYTES) {
+      this.paused = true;
+      this.onChange(true);
+      this.startPolling(ws);
+    }
+  }
+
+  reset(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    if (this.paused) {
+      this.paused = false;
+      this.onChange(false);
+    }
+  }
+
+  private startPolling(ws: HostSocket): void {
+    if (this.timer) return;
+    this.timer = setInterval(() => {
+      if (
+        ws.readyState !== WebSocket.OPEN ||
+        (Number(ws.bufferedAmount) || 0) <= HOST_WS_PAUSE_LOW_BYTES
+      ) {
+        this.reset();
+      }
+    }, HOST_WS_DRAIN_POLL_MS);
+    this.timer.unref?.();
+  }
+}

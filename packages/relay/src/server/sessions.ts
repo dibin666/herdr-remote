@@ -5,7 +5,7 @@ import { WebSocket } from 'ws';
 import type { P2pBootstrapConfig } from '../protocol/index.js';
 import { prepareP2pAttempt } from './p2p-proxy.js';
 import { closeSocket, isOpen, jsonSend, randomId, terminateSocket } from './sockets.js';
-import { broadcastToClients, notifyHostClientCount } from './transport.js';
+import { broadcastToClients, clearClientBackpressure, notifyHostClientCount } from './transport.js';
 import type { RelayClient, RelayContext, RelayHost } from './types.js';
 
 /** Never shrink an individual session grid below something a program can still draw in. */
@@ -40,6 +40,7 @@ export function releaseSession(
   host: RelayHost | null | undefined,
   client: RelayClient,
 ): void {
+  clearClientBackpressure(client);
   const session = client.session;
   if (!session) return;
   if (session.streamIndex !== null && session.streamIndex !== undefined && host) {
@@ -176,6 +177,7 @@ export function detachClient(
   }: DetachOptions = {},
 ): void {
   if (!client || !relay.clients.has(client.id)) return;
+  clearClientBackpressure(client);
   relay.clients.delete(client.id);
   relay.metrics.syncClientTransports(relay.clients.values());
   const host = relay.hosts.get(client.hostId);

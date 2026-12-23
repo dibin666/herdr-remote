@@ -161,6 +161,10 @@ export interface RelayClient {
   fsUploads?: Map<string, FsUpload>;
   /** Chunked uploads this window announced, by request id. */
   pasteUploads?: Map<string, PasteUpload>;
+  /** True while the relay has asked the host to pause PTY reads for this client. */
+  outputPaused?: boolean;
+  /** Cleanup callback for the active socket drain/poll backpressure watcher. */
+  clearOutputBackpressure?: () => void;
 }
 
 /** What the relay remembers about one direct directory upload a window announced. */

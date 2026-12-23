@@ -85,7 +85,8 @@ while `clientCount > 0`; when no browser is attached it pauses business telemetr
 maintaining a low-frequency transport keepalive (minimal idle heartbeat alongside WebSocket
 ping/pong watchdog probes) so reverse proxies keep the connection active and the relay
 refreshes host liveness. The relay sends `session_start`, `session_stop`,
-and `resize` messages back to the host.
+`resize`, and backpressure hints (`session_pause`, `session_resume`) back to
+the host so slow browser links pause PTY reads before overflowing buffers.
 
 A host advertising `host_handoff` may temporarily disconnect without dropping
 already-authorized browser sockets. The relay sends `host_reconnecting`, keeps

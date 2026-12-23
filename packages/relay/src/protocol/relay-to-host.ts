@@ -44,6 +44,16 @@ export interface RelaySessionStopMessage extends StreamAddressed {
   type: 'session_stop';
 }
 
+/** Backpressure hint: the browser socket queue is full; pause PTY reads until resumed. */
+export interface RelaySessionPauseMessage extends StreamAddressed {
+  type: 'session_pause';
+}
+
+/** Backpressure cleared: the browser socket drained; resume PTY reads. */
+export interface RelaySessionResumeMessage extends StreamAddressed {
+  type: 'session_resume';
+}
+
 export interface RelayResizeMessage extends StreamAddressed {
   type: 'resize';
   cols: number;
@@ -124,6 +134,8 @@ export type RelayToHostMessage =
   | RelayClientCountMessage
   | RelaySessionStartMessage
   | RelaySessionStopMessage
+  | RelaySessionPauseMessage
+  | RelaySessionResumeMessage
   | RelayResizeMessage
   | RelayHerdrStartMessage
   | RelayAdminTabOpenMessage

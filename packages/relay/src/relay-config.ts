@@ -116,9 +116,10 @@ const DEFAULTS: RelayConfig = {
     maxClientsPerHost: 16,
     maxHosts: 1_024,
     maxPendingHandshakes: 1_024,
-    // Kitty image uploads burst to several megabytes of base64; the cap has
-    // to leave room for them or slow links lose images to a forced reconnect.
-    maxBufferedBytesPerClient: 16 * 1024 * 1024,
+    // Kitty image bursts can reach tens of megabytes of base64; backpressure
+    // pauses modern hosts far earlier, while this cap protects legacy hosts
+    // and slow links from forced reconnects.
+    maxBufferedBytesPerClient: 32 * 1024 * 1024,
     allowedOrigins: [],
     trustProxy: false,
     hostReconnectGraceMs: 30_000,

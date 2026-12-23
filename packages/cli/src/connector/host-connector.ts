@@ -31,6 +31,7 @@ import { acquireHostLock, releaseHostLock } from './lock.js';
 import { Sessions } from './sessions.js';
 import { UpdateReport } from './update-report.js';
 import {
+  SocketBackpressure,
   closeSocket,
   disableNagle,
   hostHeartbeat,
@@ -64,6 +65,7 @@ export class HostConnector {
   readonly e2ee: HostE2eeManager;
   readonly p2p: P2pPeers;
   private readonly p2pDispatch: P2pClientDispatcher;
+  private readonly wsBackpressure: SocketBackpressure;
   ws: HostSocket | null = null;
   reconnectTimer: NodeJS.Timeout | null = null;
   heartbeatTimer: NodeJS.Timeout | null = null;
@@ -160,8 +162,14 @@ export class HostConnector {
         runPaneActionFor(id, { type: 'pane_action', ...msg }, actionContext),
       sendDirectJson: (id, payload) => this.p2p.sendDirectJson(id, payload),
     });
+    this.wsBackpressure = new SocketBackpressure((paused) =>
+      this.sessions.setAllOutputPaused('ws_backpressure', paused),
+    );
     const sendRawFrame = (frame: Buffer) => {
-      if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(frame);
+      if (this.ws?.readyState === WebSocket.OPEN) {
+        this.ws.send(frame);
+        this.wsBackpressure.observe(this.ws);
+      }
     };
     this.e2ee = new HostE2eeManager(
       {
@@ -170,6 +178,8 @@ export class HostConnector {
         resolveStreamIndex: (idx) => this.sessions.streamIndexToId.get(idx),
         onDecryptedBinary: (streamId, bytes) => this.sessions.write({ streamId }, bytes),
         onDecryptedJson: (streamId, rawText) => this.p2pDispatch.dispatch(streamId, rawText),
+        onBackpressureChange: (streamId, paused) =>
+          this.sessions.setOutputPaused(streamId, 'e2ee', paused),
       },
       options.e2ee,
     );
@@ -183,6 +193,8 @@ export class HostConnector {
         onClientJson: (streamId, rawText) => this.p2pDispatch.dispatch(streamId, rawText),
         onClientBinaryChunk: (streamId, meta, data) =>
           this.p2pDispatch.dispatchBinaryChunk(streamId, meta, data),
+        onBackpressureChange: (streamId, reason, paused) =>
+          this.sessions.setOutputPaused(streamId, reason, paused),
       },
       { maxPayloadBytes: config.relay?.maxPayloadBytes, ...options.p2p },
     );
@@ -251,6 +263,7 @@ export class HostConnector {
     this.e2ee.stopAll();
     this.p2p.stopAll();
     this.p2pDispatch.clear();
+    this.wsBackpressure.reset();
     this.sessions.stopAll();
   }
 

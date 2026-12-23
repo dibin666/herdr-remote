@@ -6,6 +6,7 @@ import path from 'node:path';
 import { WebSocket } from 'ws';
 import { RelayServer } from '../src/relay-server';
 import { heartbeat, sweep } from '../src/server/maintenance';
+import { sendClientBinary } from '../src/server/transport';
 import { packStreamFrame, unpackStreamFrame } from '../src/protocol';
 import { loadRelayConfig } from '../src/relay-config';
 import manifest from '../package.json';
@@ -2044,4 +2045,70 @@ test('windows and the operator board learn which herdr-remote each workstation r
   client.close();
   current.close();
   old.close();
+});
+
+test('sendClientBinary emits session_pause at high-water and session_resume after draining', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-remote-relay-backpressure-'));
+  t.onTestFinished(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const relayConfig = config({ maxBufferedBytesPerClient: 1 * 1024 * 1024 });
+  const relay = new RelayServer(relayConfig, { stateFile: path.join(directory, 'auth.json') });
+
+  const hostMessages = [];
+  const host = {
+    id: 'host-bp',
+    ws: {
+      readyState: WebSocket.OPEN,
+      send(raw) {
+        hostMessages.push(JSON.parse(raw));
+      },
+    },
+    clients: new Set(['client-bp']),
+  };
+
+  let drainListener = null;
+  const clientWs = {
+    readyState: WebSocket.OPEN,
+    bufferedAmount: 0,
+    send(payload) {
+      this.bufferedAmount += payload.length;
+    },
+    _socket: {
+      once(event, listener) {
+        if (event === 'drain') drainListener = listener;
+      },
+      off(event, listener) {
+        if (event === 'drain' && drainListener === listener) drainListener = null;
+      },
+    },
+  };
+  const client = {
+    id: 'client-bp',
+    ws: clientWs,
+    session: { streamId: 'stream-bp' },
+    bytesSent: 0,
+  };
+  t.onTestFinished(() => {
+    client.clearOutputBackpressure?.();
+  });
+
+  // High-water for 1 MiB limit is 512 KiB; first 300 KiB stays below, second crosses it.
+  assert.equal(sendClientBinary(relay, host, client, Buffer.alloc(300 * 1024)), true);
+  assert.equal(hostMessages.length, 0);
+
+  assert.equal(sendClientBinary(relay, host, client, Buffer.alloc(300 * 1024)), true);
+  assert.deepEqual(hostMessages, [
+    { type: 'session_pause', clientId: 'stream-bp', streamId: 'stream-bp' },
+  ]);
+
+  // Additional writes while paused do not spam duplicate session_pause messages.
+  assert.equal(sendClientBinary(relay, host, client, Buffer.alloc(64 * 1024)), true);
+  assert.equal(hostMessages.length, 1);
+
+  // Draining below low-water (128 KiB) triggers session_resume immediately on socket drain.
+  clientWs.bufferedAmount = 0;
+  drainListener?.();
+  assert.deepEqual(hostMessages, [
+    { type: 'session_pause', clientId: 'stream-bp', streamId: 'stream-bp' },
+    { type: 'session_resume', clientId: 'stream-bp', streamId: 'stream-bp' },
+  ]);
 });

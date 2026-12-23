@@ -27,16 +27,22 @@ import { DirectEndpointHost, type DirectEndpointHostOptions } from './p2p-endpoi
 import {
   P2P_DIRECT_HOST_TYPES,
   type P2pAttemptState,
+  type P2pPeersLink,
+  type StreamPeerState,
+  type StreamTransportState,
   type WeriftModule,
   buildHostP2pDirectReport,
   buildHostP2pFallbackReport,
+  clearPeerCutoverTimer,
   createP2pAttemptState,
+  createStreamPeerState,
   disposeP2pAttempt,
   isHostP2pEnabled,
   isMatchingCutoverAck,
   isValidHostP2pParams,
   loadWeriftModule,
   packRelayOutput,
+  setStreamPeerPause,
   toBrowserJsonPayload,
 } from './p2p-loader.js';
 import {
@@ -46,33 +52,16 @@ import {
 } from './p2p-webrtc.js';
 import { streamOf } from './wire.js';
 
-const CUTOVER_TIMEOUT_MS = 2_000;
+const CUTOVER_TIMEOUT_MS = 5_000;
 const HELLO_AUTH_TIMEOUT_MS = 4_000;
 const AUTH_TOKEN_TTL_MS = 30_000;
-const MAX_HOLD_BUFFER_BYTES = 4 * 1024 * 1024;
+const MAX_HOLD_BUFFER_BYTES = 16 * 1024 * 1024;
+const CUTOVER_PAUSE_BYTES = 256 * 1024;
 const MAX_EARLY_SIGNALS = 256;
 
-export type StreamTransportState = 'relay' | 'cutover' | 'direct';
 type HostDirectSession = WebRtcHostSession | BirthdayHostSession;
 type ActiveAttempt = P2pAttemptState<HostDirectSession>;
-
-interface StreamPeer {
-  streamId: string;
-  state: StreamTransportState;
-  activeAttempt: ActiveAttempt | null;
-  heldOutput: Array<{ payload: Buffer; streamIndex: number | null }>;
-  heldBytes: number;
-  cutoverTimer: NodeJS.Timeout | null;
-}
-
-export interface P2pPeersLink {
-  sendRelayJson(payload: unknown): void;
-  sendRelayFrame(frame: Buffer): void;
-  sendRelayOutput?(streamId: string, payload: Buffer, streamIndex: number | null): void;
-  onClientBinary(streamId: string, bytes: Buffer): void;
-  onClientJson(streamId: string, rawText: string): void;
-  onClientBinaryChunk?(streamId: string, meta: P2pBinaryChunkMeta, data: Buffer): void;
-}
+type StreamPeer = StreamPeerState<HostDirectSession>;
 
 export interface P2pPeersOptions {
   enabled?: boolean;
@@ -148,14 +137,7 @@ export class P2pPeers {
 
   initSession(streamId: string, opts: { p2p?: HostP2pSessionParams } = {}): void {
     this.drop(streamId);
-    const peer: StreamPeer = {
-      streamId,
-      state: 'relay',
-      activeAttempt: null,
-      heldOutput: [],
-      heldBytes: 0,
-      cutoverTimer: null,
-    };
+    const peer = createStreamPeerState<HostDirectSession>(streamId);
     this.peers.set(streamId, peer);
     if (opts.p2p && this.available) this.startAttempt(peer, opts.p2p);
   }
@@ -206,6 +188,9 @@ export class P2pPeers {
       }
       peer.heldOutput.push({ payload, streamIndex });
       peer.heldBytes += payload.length;
+      if (!peer.cutoverPaused && peer.heldBytes >= CUTOVER_PAUSE_BYTES) {
+        this.setPause(peer, 'p2p_cutover', true);
+      }
       return;
     }
     if (
@@ -260,7 +245,8 @@ export class P2pPeers {
     const peer = this.peers.get(streamId);
     if (!peer) return;
     this.peers.delete(streamId);
-    this.clearCutoverTimer(peer);
+    clearPeerCutoverTimer(peer);
+    this.setPause(peer, 'p2p_cutover', false);
     this.closeAttempt(peer);
     peer.heldOutput = [];
     peer.heldBytes = 0;
@@ -328,6 +314,9 @@ export class P2pPeers {
       onFailure: (reason) => {
         if (this.isLive(peer, attempt)) this.fallbackToRelay(peer, true, reason);
       },
+      onBackpressureChange: (paused) => {
+        if (this.isLive(peer, attempt)) this.setPause(peer, 'p2p_direct', paused);
+      },
       onBrowserNatDetected: (natType, stride) => {
         attempt.browserNatType = natType;
         this.log(
@@ -385,7 +374,7 @@ export class P2pPeers {
   }
 
   private beginCutover(peer: StreamPeer, attempt: ActiveAttempt): void {
-    this.clearCutoverTimer(peer);
+    clearPeerCutoverTimer(peer);
     peer.state = 'cutover';
     const { streamId } = peer;
     const { sessionId, attemptId } = attempt;
@@ -406,10 +395,11 @@ export class P2pPeers {
   }
 
   private activateDirect(peer: StreamPeer, attempt: ActiveAttempt): void {
-    this.clearCutoverTimer(peer);
+    clearPeerCutoverTimer(peer);
     peer.state = 'direct';
     const buffered = peer.heldOutput.splice(0);
     peer.heldBytes = 0;
+    this.setPause(peer, 'p2p_cutover', false);
     for (let i = 0; i < buffered.length; i += 1) {
       if (sendHostDirectBinary(attempt.session, buffered[i].payload, attempt.compressEnabled)) {
         continue;
@@ -426,16 +416,14 @@ export class P2pPeers {
       .getTransportDetails()
       .then((stats) => {
         if (!this.isLive(peer, attempt) || peer.state !== 'direct') return;
-        const { sessionId, attemptId, browserNatType, strategy } = attempt;
-        const hostNatType = this.host.getContext().natType;
         this.link.sendRelayJson(
           buildHostP2pDirectReport({
             streamId: peer.streamId,
-            sessionId,
-            attemptId,
-            hostNatType,
-            browserNatType,
-            strategy,
+            sessionId: attempt.sessionId,
+            attemptId: attempt.attemptId,
+            hostNatType: this.host.getContext().natType,
+            browserNatType: attempt.browserNatType,
+            strategy: attempt.strategy,
             stats,
           }),
         );
@@ -449,8 +437,9 @@ export class P2pPeers {
     reportReason?: P2pFallbackReason,
   ): void {
     const attempt = peer.activeAttempt;
-    this.clearCutoverTimer(peer);
+    clearPeerCutoverTimer(peer);
     peer.state = 'relay';
+    this.setPause(peer, 'p2p_cutover', false);
     if (closeAttempt) this.closeAttempt(peer);
     for (const item of peer.heldOutput.splice(0)) {
       this.sendOutputViaRelay(peer.streamId, item.payload, item.streamIndex);
@@ -459,14 +448,22 @@ export class P2pPeers {
     if (reportReason && attempt) this.emitFallbackReport(peer.streamId, attempt, reportReason);
   }
 
+  private setPause(peer: StreamPeer, reason: 'p2p_cutover' | 'p2p_direct', paused: boolean): void {
+    setStreamPeerPause(peer, this.link, reason, paused);
+  }
+
   private emitFallbackReport(
     streamId: string,
     info: Pick<ActiveAttempt, 'sessionId' | 'attemptId' | 'strategy' | 'browserNatType'>,
     fallbackReason: P2pFallbackReason,
   ): void {
-    const hostNatType = this.host.getContext().natType;
     this.link.sendRelayJson(
-      buildHostP2pFallbackReport({ streamId, ...info, hostNatType, fallbackReason }),
+      buildHostP2pFallbackReport({
+        streamId,
+        ...info,
+        hostNatType: this.host.getContext().natType,
+        fallbackReason,
+      }),
     );
   }
 
@@ -480,18 +477,13 @@ export class P2pPeers {
     if (this.link.sendRelayOutput) this.link.sendRelayOutput(streamId, payload, streamIndex);
     else this.link.sendRelayFrame(packRelayOutput(streamId, payload, streamIndex));
   }
+
   private closeAttempt(peer: StreamPeer): void {
+    this.setPause(peer, 'p2p_direct', false);
     const attempt = peer.activeAttempt;
     if (!attempt) return;
     peer.activeAttempt = null;
     disposeP2pAttempt(attempt);
-  }
-
-  private clearCutoverTimer(peer: StreamPeer): void {
-    if (peer.cutoverTimer) {
-      clearTimeout(peer.cutoverTimer);
-      peer.cutoverTimer = null;
-    }
   }
 
   private log(message: string): void {

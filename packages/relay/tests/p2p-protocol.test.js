@@ -31,6 +31,7 @@ import {
   P2P_NAT_TYPES,
   P2P_SCOPES,
   P2P_STRATEGIES,
+  P2pDataChannelBridge,
   P2pFatalFallbackReasons,
   P2pFrameDecoder,
   PROTOCOL_VERSION,
@@ -838,4 +839,52 @@ test('browser-safe protocol modules contain zero Node Buffer or node: imports', 
     assert.doesNotMatch(source, /\bfrom\s+['"]node:/, `${name} must not import node:*`);
     assert.doesNotMatch(source, /\bBuffer\./, `${name} must not use Node Buffer`);
   }
+});
+
+test('P2pDataChannelBridge signals backpressure across high/low watermarks and clears on close', () => {
+  const transitions = [];
+  const bridge = new P2pDataChannelBridge(
+    { onOpen() {}, onFrame() {}, onClose() {} },
+    { onBackpressureChange: (paused) => transitions.push(paused) },
+  );
+
+  // Mock DataChannel whose bufferedAmount is already above P2P_DC_BUFFERED_HIGH_BYTES so frames queue.
+  const sent = [];
+  const dc = {
+    readyState: 'open',
+    bufferedAmount: P2P_DC_BUFFERED_HIGH_BYTES + 1,
+    bufferedAmountLowThreshold: 0,
+    onopen: null,
+    onmessage: null,
+    onbufferedamountlow: null,
+    onclose: null,
+    onerror: null,
+    send(chunk) {
+      sent.push(chunk);
+    },
+    close() {
+      this.readyState = 'closed';
+    },
+  };
+  bridge.attach(dc);
+
+  // Push > 1 MiB of encoded frames to cross BACKPRESSURE_HIGH_BYTES.
+  const chunk = encodeP2pBinary(new Uint8Array(256 * 1024));
+  for (let i = 0; i < 5; i += 1) {
+    assert.equal(bridge.sendFrame(chunk), true);
+  }
+  assert.deepEqual(transitions, [true]);
+
+  // Simulate DataChannel draining -> triggers bufferedamountlow and flushes queued chunks.
+  dc.bufferedAmount = 0;
+  dc.onbufferedamountlow?.();
+  assert.ok(sent.length > 0);
+  assert.deepEqual(transitions, [true, false]);
+
+  // Backpressure also clears cleanly if the channel closes while paused.
+  dc.bufferedAmount = P2P_DC_BUFFERED_HIGH_BYTES + 1;
+  for (let i = 0; i < 5; i += 1) assert.equal(bridge.sendFrame(chunk), true);
+  assert.deepEqual(transitions, [true, false, true]);
+  bridge.close();
+  assert.deepEqual(transitions, [true, false, true, false]);
 });
