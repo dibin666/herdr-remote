@@ -18,6 +18,7 @@ import { TerminalCopySurface } from './TerminalCopySurface';
 import { nativeCopyPane } from './nativeCopy';
 import { hostPaletteToTheme } from './theme';
 import { ImageLightbox } from './images/ImageLightbox';
+import type { TerminalImageHit, TerminalImages } from './images/attachTerminalImages';
 import { TerminalFindBar } from './find/TerminalFindBar';
 import { useTerminalFind } from './find/useTerminalFind';
 import {
@@ -81,6 +82,49 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   const [rendererKind, setRendererKind] = useState<string | null>(null);
   /** The pane image open in the zoom overlay, while one is. */
   const [previewImage, setPreviewImage] = useState<ImageBitmap | null>(null);
+  const previewStateRef = useRef<{
+    token: number;
+    image: ImageBitmap;
+    owned: boolean;
+    images: TerminalImages;
+  } | null>(null);
+  const previewTokenRef = useRef(0);
+
+  const closeImagePreview = React.useCallback(() => {
+    previewTokenRef.current += 1;
+    const active = previewStateRef.current;
+    previewStateRef.current = null;
+    if (active) {
+      if (active.owned) active.image.close?.();
+      else active.images.unpinImage(active.image);
+    }
+    setPreviewImage(null);
+  }, []);
+
+  const openImagePreview = React.useCallback(
+    (hit: TerminalImageHit, images: TerminalImages) => {
+      closeImagePreview();
+      const token = ++previewTokenRef.current;
+      images.pinImage(hit.image);
+      previewStateRef.current = { token, image: hit.image, owned: false, images };
+      setPreviewImage(hit.image);
+      if (hit.imageId !== 0) {
+        void images.decodeFullRes(hit.imageId).then((fullRes) => {
+          if (!fullRes) return;
+          if (previewTokenRef.current !== token || previewStateRef.current?.token !== token) {
+            fullRes.close?.();
+            return;
+          }
+          images.unpinImage(hit.image);
+          previewStateRef.current = { token, image: fullRes, owned: true, images };
+          setPreviewImage(fullRes);
+        });
+      }
+    },
+    [closeImagePreview],
+  );
+
+  useEffect(() => () => closeImagePreview(), [closeImagePreview]);
 
   const {
     settings,
@@ -159,7 +203,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     glyphScan: hostFont.glyphs.status === 'ready',
     platform,
     reportShellProfile,
-    openImagePreview: setPreviewImage,
+    openImagePreview,
   });
   const isActiveRef = useLatest(isActive);
 
@@ -404,9 +448,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         onClose={find.close}
       />
 
-      {previewImage ? (
-        <ImageLightbox image={previewImage} onClose={() => setPreviewImage(null)} />
-      ) : null}
+      {previewImage ? <ImageLightbox image={previewImage} onClose={closeImagePreview} /> : null}
     </main>
   );
 };

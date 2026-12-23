@@ -8,15 +8,17 @@ import { attachTerminalImages } from './attachTerminalImages';
 function setup() {
   const term = new Terminal({ cols: 40, rows: 10, allowProposedApi: true });
   const decoded: number[] = [];
+  const writtenSizes: number[] = [];
   const images = attachTerminalImages(term as unknown as BrowserTerminal, async (bytes) => {
     decoded.push(bytes.length);
     return { width: 1, height: 1 } as ImageBitmap;
   });
-  const write = (text: string) =>
-    new Promise<void>((resolve) =>
-      term.write(images.rewrite(new TextEncoder().encode(text)), resolve),
-    );
-  return { term, images, decoded, write };
+  const write = (text: string) => {
+    const rewritten = images.rewrite(new TextEncoder().encode(text));
+    writtenSizes.push(rewritten.byteLength);
+    return new Promise<void>((resolve) => term.write(rewritten, resolve));
+  };
+  return { term, images, decoded, writtenSizes, write };
 }
 
 describe('attachTerminalImages', () => {
@@ -31,11 +33,35 @@ describe('attachTerminalImages', () => {
     expect(images.placements()).toMatchObject([{ imageId: 5, col: 26, line: 2, cols: 10 }]);
   });
 
-  it('forgets placements when Herdr leaves the alternate screen', async () => {
+  it('strips multi-megabyte image payloads before xterm.write while decoding all bytes', async () => {
+    const { images, decoded, writtenSizes, write } = setup();
+    // 1.5 MiB raw bytes -> 2 MiB base64 payload; xterm only ever sees a tiny OSC marker.
+    const rawBytes = 1_500_000;
+    const b64 = 'AAAA'.repeat(rawBytes / 3);
+    await write(`\x1b[?1049h\x1b[2;5H\x1b_Ga=T,t=d,f=100,i=11,p=1,c=8,r=4;${b64}\x1b\\`);
+    expect(writtenSizes[0]).toBeLessThan(128);
+    expect(decoded).toEqual([rawBytes]);
+    expect(images.placements()).toMatchObject([{ imageId: 11, col: 4, line: 1, cols: 8, rows: 4 }]);
+  });
+
+  it('anchors chunked a=T placements to the cursor position of the first chunk', async () => {
+    const { images, decoded, write } = setup();
+    await write('\x1b[?1049h\x1b[4;6H\x1b_Ga=T,t=d,f=100,i=12,p=1,m=1;aGVs\x1b\\');
+    await write('\x1b[9;20H\x1b_Gm=0;bG8=\x1b\\');
+    expect(decoded).toEqual([5]);
+    expect(images.placements()).toMatchObject([{ imageId: 12, col: 5, line: 3 }]);
+  });
+
+  it('forgets placements when Herdr leaves the alternate screen or issues RIS (ESC c)', async () => {
     const { images, write } = setup();
     await write('\x1b[?1049h\x1b_Ga=T,f=100,i=1,p=1;AAAA\x1b\\');
     expect(images.placements()).toHaveLength(1);
     await write('\x1b[?1049l');
+    expect(images.placements()).toEqual([]);
+
+    await write('\x1b[?1049h\x1b_Ga=T,f=100,i=2,p=1;AAAA\x1b\\');
+    expect(images.placements()).toHaveLength(1);
+    await write('\x1bc');
     expect(images.placements()).toEqual([]);
   });
 });

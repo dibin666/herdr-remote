@@ -1,6 +1,13 @@
 import type { Terminal } from '@xterm/xterm';
 import { measureCellDimensions } from '@/features/terminal/terminalFit';
-import type { DecodedImage, KittyGraphics, Placement } from './kittyGraphics';
+import { ImageBlitCache, releaseCanvas } from './imageBlitCache';
+import type { KittyGraphics } from './kittyGraphics';
+import {
+  type DecodedImage,
+  isConstrainedDevice,
+  type Placement,
+  type VisibleImageDemand,
+} from './kittyProtocol';
 
 /** The on-screen box a placement draws into, in CSS pixels. */
 export interface PlacementBox {
@@ -8,6 +15,20 @@ export interface PlacementBox {
   y: number;
   w: number;
   h: number;
+}
+
+export interface HitImageResult<T extends DecodedImage> {
+  imageId: number;
+  image: T;
+}
+
+export interface ImageLayerOptions {
+  /** True while Herdr is between `?2026h` and `?2026l`; holds draws to avoid flicker. */
+  isSynchronizing?: () => boolean;
+  /** Longest a frame is held back waiting for `?2026l`. */
+  maxSyncHoldMs?: number;
+  /** Blit cache GPU memory budget in bytes. */
+  maxBlitBytes?: number;
 }
 
 /**
@@ -31,9 +52,9 @@ export function placementBox(
     dw = sw;
     dh = sh;
   } else if (!dw) {
-    dw = (sw * dh) / sh;
+    dw = sh > 0 ? (sw * dh) / sh : 0;
   } else if (!dh) {
-    dh = (sh * dw) / sw;
+    dh = sw > 0 ? (sh * dw) / sw : 0;
   }
   return {
     x: placement.col * cellWidth + placement.offsetX,
@@ -52,21 +73,43 @@ export function hitImage<T extends DecodedImage>(
   viewportY: number,
   x: number,
   y: number,
+  naturalSizeOf?: (imageId: number) => DecodedImage | null,
 ): T | null {
-  // `placements` is bottom layer first, so scan from the end for the hit a
-  // click actually sees.
-  for (let i = placements.length - 1; i >= 0; i--) {
+  return (
+    hitImageEntry(placements, imageOf, cellWidth, cellHeight, viewportY, x, y, naturalSizeOf)
+      ?.image ?? null
+  );
+}
+
+/** Like `hitImage`, also returning the Kitty image id for pinning or full-res zoom. */
+export function hitImageEntry<T extends DecodedImage>(
+  placements: Placement[],
+  imageOf: (imageId: number) => T | null,
+  cellWidth: number,
+  cellHeight: number,
+  viewportY: number,
+  x: number,
+  y: number,
+  naturalSizeOf?: (imageId: number) => DecodedImage | null,
+): HitImageResult<T> | null {
+  for (let i = placements.length - 1; i >= 0; i -= 1) {
     const placement = placements[i];
     const image = imageOf(placement.imageId);
     if (!image) continue;
-    const box = placementBox(placement, image, cellWidth, cellHeight, viewportY);
-    if (x >= box.x && x < box.x + box.w && y >= box.y && y < box.y + box.h) return image;
+    const size = naturalSizeOf?.(placement.imageId) ?? image;
+    const box = placementBox(placement, size, cellWidth, cellHeight, viewportY);
+    if (x >= box.x && x < box.x + box.w && y >= box.y && y < box.y + box.h) {
+      return { imageId: placement.imageId, image };
+    }
   }
   return null;
 }
 
-/** Blit memory budget: a few full-viewport images at phone densities. */
-const MAX_BLIT_BYTES = 64 * 1024 * 1024;
+const DEFAULT_DESKTOP_BLIT_BYTES = 48 * 1024 * 1024;
+const DEFAULT_MOBILE_BLIT_BYTES = 24 * 1024 * 1024;
+const MAX_BLIT_EDGE_PX = 2_048;
+const BLIT_DOWNSCALE_THRESHOLD = 1.25;
+const DEFAULT_MAX_SYNC_HOLD_MS = 150;
 
 /**
  * One canvas over the terminal's cells, holding every visible placement.
@@ -75,21 +118,21 @@ const MAX_BLIT_BYTES = 64 * 1024 * 1024;
  */
 export class ImageLayer {
   private readonly canvas: HTMLCanvasElement;
+  private readonly blitCache: ImageBlitCache;
   private frame = 0;
+  private syncTimer: ReturnType<typeof setTimeout> | null = null;
+  private syncHoldStartedAt: number | null = null;
   private drawn = false;
-  /** Set when placements or decoded pixels changed since the last draw. */
   private dirty = true;
-  /** Geometry the last draw was computed from; repaints alone don't redraw. */
   private lastKey = '';
-  /**
-   * Placement blits at device-pixel size, so a scroll redraw is a 1:1 copy.
-   * Keyed by the bitmap itself: a re-uploaded image id decodes to a new
-   * bitmap, and its blits go stale only until the next draw drops them.
-   */
-  private blits = new Map<ImageBitmap, Map<string, HTMLCanvasElement>>();
-  private blitBytes = 0;
+  private readonly isSynchronizing: () => boolean;
+  private readonly maxSyncHoldMs: number;
 
-  static create(term: Terminal, graphics: KittyGraphics<ImageBitmap>): ImageLayer | null {
+  static create(
+    term: Terminal,
+    graphics: KittyGraphics<ImageBitmap>,
+    options: ImageLayerOptions = {},
+  ): ImageLayer | null {
     const screen = term.element?.querySelector<HTMLElement>('.xterm-screen');
     if (!screen) return null;
     const canvas = screen.ownerDocument.createElement('canvas');
@@ -100,7 +143,7 @@ export class ImageLayer {
       // No 2D canvas here: images stay undrawn, as they always were.
     }
     if (!context) return null;
-    return new ImageLayer(screen, canvas, context, term, graphics);
+    return new ImageLayer(screen, canvas, context, term, graphics, options);
   }
 
   private constructor(
@@ -109,8 +152,15 @@ export class ImageLayer {
     private readonly context: CanvasRenderingContext2D,
     private readonly term: Terminal,
     private readonly graphics: KittyGraphics<ImageBitmap>,
+    options: ImageLayerOptions,
   ) {
     this.canvas = canvas;
+    this.isSynchronizing = options.isSynchronizing ?? (() => false);
+    this.maxSyncHoldMs = options.maxSyncHoldMs ?? DEFAULT_MAX_SYNC_HOLD_MS;
+    const maxBlitBytes =
+      options.maxBlitBytes ??
+      (isConstrainedDevice() ? DEFAULT_MOBILE_BLIT_BYTES : DEFAULT_DESKTOP_BLIT_BYTES);
+    this.blitCache = new ImageBlitCache(screen.ownerDocument, maxBlitBytes);
     canvas.classList.add('xterm-image-layer');
     Object.assign(canvas.style, {
       position: 'absolute',
@@ -127,14 +177,39 @@ export class ImageLayer {
     this.dirty = true;
   }
 
+  /** Herdr closed a `?2026` frame: paint any held image updates right away. */
+  flushHeld(): void {
+    this.clearSyncHold();
+    if (this.dirty || this.drawn || this.graphics.hasPlacements()) {
+      this.schedule();
+    }
+  }
+
   /**
-   * Redraws on the next frame; many changes in one frame draw once. Text
-   * repaints run here too but only geometry changes cost an actual draw.
+   * Redraws on the next frame; many changes in one frame draw once. Skips even
+   * scheduling an rAF when nothing is drawn and no placements exist.
    */
   schedule(): void {
+    if (!this.dirty && !this.drawn && !this.graphics.hasPlacements()) return;
     if (this.frame) return;
     this.frame = requestAnimationFrame(() => {
       this.frame = 0;
+      if (this.isSynchronizing()) {
+        const now = performance.now();
+        if (this.syncHoldStartedAt === null) this.syncHoldStartedAt = now;
+        const remaining = this.maxSyncHoldMs - (now - this.syncHoldStartedAt);
+        if (remaining > 0) {
+          if (!this.syncTimer) {
+            this.syncTimer = setTimeout(() => {
+              this.syncTimer = null;
+              this.syncHoldStartedAt = null;
+              this.schedule();
+            }, remaining);
+          }
+          return;
+        }
+      }
+      this.clearSyncHold();
       const { cellWidth, cellHeight } = measureCellDimensions(this.term);
       const viewportY = this.term.buffer.active.viewportY;
       const dpr = window.devicePixelRatio || 1;
@@ -147,14 +222,14 @@ export class ImageLayer {
   }
 
   /** The image under these client coordinates — the one a click would open. */
-  hitAt(clientX: number, clientY: number): ImageBitmap | null {
+  hitAt(clientX: number, clientY: number): HitImageResult<ImageBitmap> | null {
     if (typeof this.screen.getBoundingClientRect !== 'function') return null;
     const rect = this.screen.getBoundingClientRect();
     const x = clientX - rect.left;
     const y = clientY - rect.top;
     if (x < 0 || y < 0) return null;
     const { cellWidth, cellHeight } = measureCellDimensions(this.term);
-    return hitImage(
+    return hitImageEntry(
       this.graphics.placements(),
       (imageId) => this.graphics.image(imageId),
       cellWidth,
@@ -162,26 +237,35 @@ export class ImageLayer {
       this.term.buffer.active.viewportY,
       x,
       y,
+      (imageId) => this.graphics.naturalSize(imageId),
     );
   }
 
   dispose(): void {
     if (this.frame) cancelAnimationFrame(this.frame);
     this.frame = 0;
-    this.blits.clear();
-    this.blitBytes = 0;
+    this.clearSyncHold();
+    this.blitCache.clear();
+    releaseCanvas(this.canvas);
     this.canvas.remove();
   }
 
-  /**
-   * Paints each visible placement. Rescaling a megapixel bitmap every frame
-   * was the scroll stutter, so the scaled copy is kept per placement
-   * geometry; positions change on scroll while sizes stay put.
-   */
+  private clearSyncHold(): void {
+    if (this.syncTimer) {
+      clearTimeout(this.syncTimer);
+      this.syncTimer = null;
+    }
+    this.syncHoldStartedAt = null;
+  }
+
   private draw(cellWidth: number, cellHeight: number, dpr: number, viewportY: number): void {
     const placements = this.graphics.placements();
-    // Herdr redraws its screen constantly; with nothing shown, do nothing.
-    if (!placements.length && !this.drawn) return;
+    if (!placements.length && !this.drawn) {
+      this.graphics.syncVisible([]);
+      this.blitCache.dropUnusedImages(new Set());
+      return;
+    }
+
     const width = cellWidth * this.term.cols;
     const height = cellHeight * this.term.rows;
     const deviceWidth = Math.round(width * dpr);
@@ -199,83 +283,130 @@ export class ImageLayer {
     this.drawn = false;
 
     const liveImages = new Set<ImageBitmap>();
-    const usedBlits = new Set<HTMLCanvasElement>();
+    const usedBlitKeys = new Set<string>();
+    const demands: VisibleImageDemand[] = [];
+
     for (const placement of placements) {
-      const image = this.graphics.image(placement.imageId);
-      if (!image) continue;
-      liveImages.add(image);
-      const sx = Math.min(placement.sx, image.width);
-      const sy = Math.min(placement.sy, image.height);
-      const sw = Math.min(placement.sw || image.width, image.width - sx);
-      const sh = Math.min(placement.sh || image.height, image.height - sy);
+      const entry = this.graphics.imageEntry(placement.imageId);
+      const natural = entry
+        ? { width: entry.naturalWidth, height: entry.naturalHeight }
+        : this.graphics.naturalSize(placement.imageId);
+
+      if (!natural) {
+        const approxY = (placement.line - viewportY) * cellHeight + placement.offsetY;
+        const approxH = (placement.rows || this.term.rows) * cellHeight;
+        const inViewport = approxY < height && approxY + approxH > 0;
+        const nearViewport = approxY < height * 2 && approxY + approxH > -height;
+        if (nearViewport) {
+          demands.push({
+            imageId: placement.imageId,
+            targetWidth: Math.max(
+              1,
+              Math.round((placement.cols || this.term.cols) * cellWidth * dpr),
+            ),
+            targetHeight: Math.max(1, Math.round(approxH * dpr)),
+            visible: inViewport,
+          });
+        }
+        continue;
+      }
+
+      const sx = Math.min(placement.sx, natural.width);
+      const sy = Math.min(placement.sy, natural.height);
+      const sw = Math.min(placement.sw || natural.width, natural.width - sx);
+      const sh = Math.min(placement.sh || natural.height, natural.height - sy);
       if (sw <= 0 || sh <= 0) continue;
-      const box = placementBox(placement, image, cellWidth, cellHeight, viewportY);
-      if (box.y >= height || box.y + box.h <= 0) continue;
-      const devW = Math.max(1, Math.round(box.w * dpr));
-      const devH = Math.max(1, Math.round(box.h * dpr));
-      const blit = this.blit(image, sx, sy, sw, sh, devW, devH);
-      if (!blit) continue;
-      usedBlits.add(blit);
-      context.drawImage(blit, box.x, box.y, box.w, box.h);
+
+      const box = placementBox(placement, natural, cellWidth, cellHeight, viewportY);
+      if (box.w <= 0 || box.h <= 0) continue;
+      const inViewport = box.y < height && box.y + box.h > 0 && box.x < width && box.x + box.w > 0;
+      const nearViewport =
+        box.y < height * 2 && box.y + box.h > -height && box.x < width && box.x + box.w > 0;
+
+      // Full image device dimensions stay constant while scrolling clips sy/sh.
+      const fullDevW = Math.max(1, Math.round(box.w * dpr * (natural.width / sw)));
+      const fullDevH = Math.max(1, Math.round(box.h * dpr * (natural.height / sh)));
+
+      if (nearViewport) {
+        demands.push({
+          imageId: placement.imageId,
+          targetWidth: fullDevW,
+          targetHeight: fullDevH,
+          visible: inViewport,
+        });
+      }
+
+      if (!entry) continue;
+      const bitmap = entry.bitmap;
+      liveImages.add(bitmap);
+      if (!inViewport) continue;
+
+      const drawnBlit = this.drawPlacement(
+        context,
+        bitmap,
+        natural.width,
+        natural.height,
+        sx,
+        sy,
+        sw,
+        sh,
+        fullDevW,
+        fullDevH,
+        box,
+      );
+      if (drawnBlit) usedBlitKeys.add(drawnBlit);
       this.drawn = true;
     }
-    // Blits of images nothing references are dropped outright; blits whose
-    // placement merely scrolled away stay for the scroll back, unless the
-    // budget forces the oldest unused ones out.
-    for (const image of this.blits.keys()) {
-      if (!liveImages.has(image)) this.dropImageBlits(image);
-    }
-    while (this.blitBytes > MAX_BLIT_BYTES) {
-      let evicted = false;
-      for (const inner of this.blits.values()) {
-        for (const [key, canvas] of inner) {
-          if (usedBlits.has(canvas)) continue;
-          this.blitBytes -= canvas.width * canvas.height * 4;
-          inner.delete(key);
-          evicted = true;
-          break;
-        }
-        if (evicted) break;
-      }
-      if (!evicted) return;
-    }
+
+    this.graphics.syncVisible(demands);
+    this.blitCache.dropUnusedImages(liveImages);
+    this.blitCache.evictToBudget(usedBlitKeys);
   }
 
-  private blit(
-    image: ImageBitmap,
+  private drawPlacement(
+    context: CanvasRenderingContext2D,
+    bitmap: ImageBitmap,
+    naturalW: number,
+    naturalH: number,
     sx: number,
     sy: number,
     sw: number,
     sh: number,
-    devW: number,
-    devH: number,
-  ): HTMLCanvasElement | null {
-    const key = `${sx},${sy},${sw},${sh}:${devW}x${devH}`;
-    const inner = this.blits.get(image);
-    const existing = inner?.get(key);
-    if (existing) return existing;
-    const blit = this.screen.ownerDocument.createElement('canvas');
-    blit.width = devW;
-    blit.height = devH;
-    const context = blit.getContext('2d');
-    if (!context) return null;
-    context.drawImage(image, sx, sy, sw, sh, 0, 0, devW, devH);
-    let target = inner;
-    if (!target) {
-      target = new Map();
-      this.blits.set(image, target);
-    }
-    target.set(key, blit);
-    this.blitBytes += devW * devH * 4;
-    return blit;
-  }
+    fullDevW: number,
+    fullDevH: number,
+    box: PlacementBox,
+  ): string | null {
+    const needsDownscaleBlit =
+      (bitmap.width > fullDevW * BLIT_DOWNSCALE_THRESHOLD ||
+        bitmap.height > fullDevH * BLIT_DOWNSCALE_THRESHOLD) &&
+      fullDevW <= MAX_BLIT_EDGE_PX &&
+      fullDevH <= MAX_BLIT_EDGE_PX;
 
-  private dropImageBlits(image: ImageBitmap): void {
-    const inner = this.blits.get(image);
-    if (!inner) return;
-    for (const canvas of inner.values()) {
-      this.blitBytes -= canvas.width * canvas.height * 4;
+    if (needsDownscaleBlit) {
+      const blit = this.blitCache.getOrCreate(bitmap, fullDevW, fullDevH);
+      if (blit) {
+        const bx = (sx / naturalW) * blit.canvas.width;
+        const by = (sy / naturalH) * blit.canvas.height;
+        const bw = (sw / naturalW) * blit.canvas.width;
+        const bh = (sh / naturalH) * blit.canvas.height;
+        context.drawImage(blit.canvas, bx, by, bw, bh, box.x, box.y, box.w, box.h);
+        return blit.key;
+      }
     }
-    this.blits.delete(image);
+
+    const scaleX = bitmap.width / naturalW;
+    const scaleY = bitmap.height / naturalH;
+    context.drawImage(
+      bitmap,
+      sx * scaleX,
+      sy * scaleY,
+      sw * scaleX,
+      sh * scaleY,
+      box.x,
+      box.y,
+      box.w,
+      box.h,
+    );
+    return null;
   }
 }

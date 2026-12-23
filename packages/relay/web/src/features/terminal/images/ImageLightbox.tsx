@@ -42,6 +42,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, onClose }) 
   // style directly, so a pinch at 120 Hz does not render 120 times.
   const transformRef = useRef<ZoomTransform>({ scale: 1, tx: 0, ty: 0 });
   const fitScaleRef = useRef(1);
+  const lastImageSizeRef = useRef<{ w: number; h: number }>({ w: image.width, h: image.height });
   /** Once the user has zoomed, a viewport resize leaves their framing alone. */
   const touchedRef = useRef(false);
   const gestureRef = useRef<Gesture>('idle');
@@ -79,19 +80,40 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, onClose }) 
   useEffect(() => {
     const canvas = canvasRef.current;
     const ctx = canvas?.getContext('2d');
-    if (!canvas || !ctx) return;
+    if (!canvas || !ctx || !image.width || !image.height) return;
     canvas.width = image.width;
     canvas.height = image.height;
     ctx.drawImage(image, 0, 0);
   }, [image]);
 
   // Fit on mount and whenever the viewport changes, until the user frames it.
+  // If a full-resolution upgrade arrives while zoomed, preserve the visual framing.
   // biome-ignore lint/correctness/useExhaustiveDependencies: the helpers read refs; `image` covers reopening
   useEffect(() => {
     const root = rootRef.current;
-    if (!root) return;
+    if (!root || !image.width || !image.height) return;
+    const prev = lastImageSizeRef.current;
+    if (touchedRef.current && prev.w > 0 && prev.w !== image.width) {
+      const ratio = prev.w / image.width;
+      const rect = root.getBoundingClientRect();
+      fitScaleRef.current = fitTransform(rect.width, rect.height, image.width, image.height).scale;
+      transformRef.current = clampToViewport(
+        {
+          scale: transformRef.current.scale * ratio,
+          tx: transformRef.current.tx,
+          ty: transformRef.current.ty,
+        },
+        rect.width,
+        rect.height,
+        image.width,
+        image.height,
+      );
+      applyTransform();
+    }
+    lastImageSizeRef.current = { w: image.width, h: image.height };
+
     const refit = () => {
-      if (touchedRef.current) return;
+      if (touchedRef.current || !image.width || !image.height) return;
       const rect = root.getBoundingClientRect();
       const fit = fitTransform(rect.width, rect.height, image.width, image.height);
       fitScaleRef.current = fit.scale;

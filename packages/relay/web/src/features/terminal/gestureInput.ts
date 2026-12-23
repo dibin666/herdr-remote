@@ -215,7 +215,9 @@ export function attachGestureInput({
       if (selectionOwnsGesture()) return;
       if (mouseImagePress) {
         if (event.pointerId === mouseImagePress.pointerId) {
-          if (mouseImagePress.stillATap) onImage?.(mouseImagePress.image);
+          if (mouseImagePress.stillATap && mouseImagePress.image.width > 0) {
+            onImage?.(mouseImagePress.image);
+          }
           mouseImagePress = null;
           if (event.cancelable) event.preventDefault();
           event.stopPropagation();

@@ -1,100 +1,109 @@
 /**
- * The part of the Kitty graphics protocol Herdr speaks to its outer terminal:
- * images sent inline (`t=d`) as RGB, RGBA or PNG, optionally zlib-compressed
- * and in chunks; placements, which Herdr re-sends at absolute positions
- * whenever its layout moves them; and deletions.
- *
- * Herdr asks for no replies (`q=2`), so none are sent. Images on the host's
- * disk or in its shared memory (`t=f`, `t=t`, `t=s`) cannot be read from a
- * browser and are ignored, as are animation frames.
+ * Stateful Kitty graphics store with bounded concurrency decoding, two-tier
+ * memory budgets (compact source RAM + decoded GPU bitmap LRU), explicit
+ * `ImageBitmap.close()` lifecycle management, and lightbox pinning.
  */
 
-/** Pixels ready to draw; `ImageBitmap` in the browser. */
-export interface DecodedImage {
-  readonly width: number;
-  readonly height: number;
+import { decodeBase64String } from './base64Stream';
+import { readPngDimensions } from './decodeImage';
+import { ImageDecodeQueue, ImagePinPool } from './imageDecodeQueue';
+import type { ExtractedKittyCommand } from './kittyApc';
+import {
+  bitmapSatisfiesTarget,
+  type Cursor,
+  type DecodedImage,
+  type DecodeTargetSize,
+  type ImageDecoder,
+  type ImageEntry,
+  isConstrainedDevice,
+  type KittyKeys,
+  KittyPlacementStore,
+  kittyNum,
+  MAX_LIGHTBOX_EDGE_PX,
+  mergeVisibleDemands,
+  normalizeTarget,
+  type Placement,
+  parseKittyControl,
+  type StoredImage,
+  targetCovers,
+  type VisibleImageDemand,
+} from './kittyProtocol';
+
+export interface KittyGraphicsOptions {
+  maxDecodedBytes?: number;
+  maxSourceBytes?: number;
+  maxConcurrentDecodes?: number;
+  /**
+   * When true (live browser ImageLayer), decode images on demand at display
+   * scale based on `syncVisible`. When false (headless/tests), decode eagerly.
+   */
+  demandDriven?: boolean;
 }
 
-export interface ImageFormat {
-  /** 24 (RGB), 32 (RGBA) or 100 (PNG). */
-  format: number;
-  /** Pixel size the sender declared; PNG carries its own. */
-  width: number;
-  height: number;
-  compressed: boolean;
-}
-
-export type ImageDecoder<T extends DecodedImage> = (
-  bytes: Uint8Array,
-  format: ImageFormat,
-) => Promise<T>;
-
-export interface Placement {
-  imageId: number;
-  /** Column and absolute buffer line of the top-left cell. */
-  col: number;
-  line: number;
-  /** Cells to fill; 0 means follow the image's own size. */
-  cols: number;
-  rows: number;
-  /** Source rectangle in image pixels; a width or height of 0 runs to the edge. */
-  sx: number;
-  sy: number;
-  sw: number;
-  sh: number;
-  /** Offset into the top-left cell, in pixels. */
-  offsetX: number;
-  offsetY: number;
-  z: number;
-}
-
-export interface Cursor {
-  col: number;
-  line: number;
-}
-
-/**
- * What a phone can hold. Herdr frees what it no longer shows; this only stops
- * a sender that never does from growing the tab without bound.
- */
-const STORAGE_LIMIT_BYTES = 192 * 1024 * 1024;
+const DEFAULT_DESKTOP_DECODED_BYTES = 96 * 1024 * 1024;
+const DEFAULT_MOBILE_DECODED_BYTES = 48 * 1024 * 1024;
+const DEFAULT_DESKTOP_SOURCE_BYTES = 96 * 1024 * 1024;
+const DEFAULT_MOBILE_SOURCE_BYTES = 48 * 1024 * 1024;
+const DEFAULT_MAX_CONCURRENT_DECODES = 2;
 const SUPPORTED_FORMATS = new Set([24, 32, 100]);
-
-interface StoredImage<T> {
-  decoded: T | null;
-  bytes: number;
-}
-
-type Keys = Map<string, string>;
 
 export class KittyGraphics<T extends DecodedImage> {
   private readonly images = new Map<number, StoredImage<T>>();
-  private readonly placementsByKey = new Map<string, Placement>();
-  /** The first chunk's keys and every chunk's payload, until `m=0`. */
-  private pending: { keys: Keys; payload: string[] } | null = null;
+  /** Insertion-ordered LRU set of image ids currently holding a decoded bitmap. */
+  private readonly decodedOrder = new Set<number>();
+  private readonly placementStore = new KittyPlacementStore();
+  private readonly visibleIds = new Set<number>();
+  private readonly decodeQueue: ImageDecodeQueue;
+  private readonly pins = new ImagePinPool<T>();
+  private pending: { keys: KittyKeys; payload: string[] } | null = null;
   private nextAnonymous = -1;
   private generation = 0;
+  private decodedBytesTotal = 0;
+  private sourceBytesTotal = 0;
+
+  private readonly maxDecodedBytes: number;
+  private readonly maxSourceBytes: number;
+  private demandDriven: boolean;
 
   constructor(
     private readonly decode: ImageDecoder<T>,
     private readonly onChange: () => void,
-  ) {}
+    options: KittyGraphicsOptions = {},
+  ) {
+    const mobile = isConstrainedDevice();
+    this.maxDecodedBytes =
+      options.maxDecodedBytes ??
+      (mobile ? DEFAULT_MOBILE_DECODED_BYTES : DEFAULT_DESKTOP_DECODED_BYTES);
+    this.maxSourceBytes =
+      options.maxSourceBytes ??
+      (mobile ? DEFAULT_MOBILE_SOURCE_BYTES : DEFAULT_DESKTOP_SOURCE_BYTES);
+    this.decodeQueue = new ImageDecodeQueue(
+      Math.max(1, options.maxConcurrentDecodes ?? DEFAULT_MAX_CONCURRENT_DECODES),
+    );
+    this.demandDriven = options.demandDriven ?? false;
+  }
 
-  /** One command: control data, then `;` and the payload. */
+  setDemandDriven(enabled: boolean): void {
+    this.demandDriven = enabled;
+  }
+
+  handleCommand(command: ExtractedKittyCommand, cursor: Cursor): void {
+    const action = command.keys.get('a') ?? 't';
+    if (action === 't' || action === 'T') {
+      if (command.invalidPayload || command.payload === null) return;
+      this.applyAction(action, command.keys, command.payload, cursor);
+      return;
+    }
+    this.applyAction(action, command.keys, null, cursor);
+  }
+
   handle(data: string, cursor: Cursor): void {
     const separator = data.indexOf(';');
     const control = separator === -1 ? data : data.slice(0, separator);
     const payload = separator === -1 ? '' : data.slice(separator + 1);
-    const keys: Keys = new Map();
-    for (const pair of control.split(',')) {
-      const eq = pair.indexOf('=');
-      if (eq > 0) keys.set(pair.slice(0, eq), pair.slice(eq + 1));
-    }
+    const keys = parseKittyControl(control);
 
     if (this.pending) {
-      // A continuation carries only `m` (and perhaps `q`); anything else is a
-      // new command, so the interrupted transfer is dropped rather than fed
-      // a foreign chunk that would corrupt the image and eat the command.
       const foreign = [...keys.keys()].some((key) => key !== 'm' && key !== 'q');
       if (foreign) {
         this.pending = null;
@@ -103,7 +112,7 @@ export class KittyGraphics<T extends DecodedImage> {
         if (keys.get('m') === '1') return;
         const { keys: first, payload: parts } = this.pending;
         this.pending = null;
-        this.run(first, parts.join(''), cursor);
+        this.runString(first, parts.join(''), cursor);
         return;
       }
     }
@@ -111,163 +120,352 @@ export class KittyGraphics<T extends DecodedImage> {
       this.pending = { keys, payload: [payload] };
       return;
     }
-    this.run(keys, payload, cursor);
+    this.runString(keys, payload, cursor);
+  }
+
+  hasPlacements(): boolean {
+    return this.placementStore.hasAny();
   }
 
   placements(): Placement[] {
-    return [...this.placementsByKey.values()].sort((a, b) => a.z - b.z);
+    return this.placementStore.sorted();
+  }
+
+  naturalSize(id: number): { width: number; height: number } | null {
+    const entry = this.images.get(id);
+    if (!entry) return null;
+    const width = entry.naturalWidth || entry.decoded?.width || 0;
+    const height = entry.naturalHeight || entry.decoded?.height || 0;
+    return width > 0 && height > 0 ? { width, height } : null;
   }
 
   image(id: number): T | null {
-    return this.images.get(id)?.decoded ?? null;
+    return this.imageEntry(id)?.bitmap ?? null;
   }
 
-  /** The other screen buffer has its own images; the ones placed here are gone from view. */
+  imageEntry(id: number): ImageEntry<T> | null {
+    const entry = this.images.get(id);
+    if (!entry?.decoded) return null;
+    this.touchDecoded(id);
+    return {
+      bitmap: entry.decoded,
+      naturalWidth: entry.naturalWidth || entry.decoded.width,
+      naturalHeight: entry.naturalHeight || entry.decoded.height,
+    };
+  }
+
+  syncVisible(demands: readonly VisibleImageDemand[]): void {
+    this.visibleIds.clear();
+    const merged = mergeVisibleDemands(demands);
+    for (const demand of merged.values()) {
+      if (demand.visible) this.visibleIds.add(demand.imageId);
+    }
+    if (this.demandDriven) this.decodeQueue.retainOnly(new Set(merged.keys()));
+    for (const demand of merged.values()) {
+      const entry = this.images.get(demand.imageId);
+      if (!entry || entry.failed || !entry.source) continue;
+      const target = normalizeTarget(
+        entry.naturalWidth,
+        entry.naturalHeight,
+        demand.targetWidth,
+        demand.targetHeight,
+      );
+      if (bitmapSatisfiesTarget(entry, target)) {
+        this.touchDecoded(demand.imageId);
+        continue;
+      }
+      if (entry.decodingTarget && targetCovers(entry.decodingTarget, target)) continue;
+      this.decodeQueue.enqueue(demand.imageId, demand.visible ? 2 : 1, target);
+    }
+    this.decodeQueue.pump((jobId, job) => this.startDecodeJob(jobId, job.target));
+    this.evictDecoded();
+  }
+
+  async decodeFullRes(id: number): Promise<T | null> {
+    const entry = this.images.get(id);
+    if (!entry?.source || entry.failed) return null;
+    const fullTarget = { maxWidth: MAX_LIGHTBOX_EDGE_PX, maxHeight: MAX_LIGHTBOX_EDGE_PX };
+    if (bitmapSatisfiesTarget(entry, fullTarget)) return null;
+    try {
+      return await this.decode(entry.source.bytes, entry.source.format, fullTarget);
+    } catch {
+      // Fall back to the already-displayed terminal bitmap if full-res decode fails.
+      return null;
+    }
+  }
+
+  pin(bitmap: T): void {
+    this.pins.pin(bitmap);
+  }
+
+  unpin(bitmap: T): void {
+    this.pins.unpin(bitmap);
+  }
+
   clearPlacements(): void {
-    if (!this.placementsByKey.size) return;
-    this.placementsByKey.clear();
+    if (!this.placementStore.clear()) return;
+    this.visibleIds.clear();
     this.onChange();
   }
 
   reset(): void {
     this.generation += 1;
+    this.decodeQueue.clear();
+    this.visibleIds.clear();
+    for (const entry of this.images.values()) this.pins.release(entry.decoded);
     this.images.clear();
-    this.placementsByKey.clear();
+    this.decodedOrder.clear();
+    this.decodedBytesTotal = 0;
+    this.sourceBytesTotal = 0;
+    this.placementStore.clear();
     this.pending = null;
     this.onChange();
   }
 
-  private run(keys: Keys, payload: string, cursor: Cursor): void {
+  dispose(): void {
+    this.reset();
+    this.pins.disposeAll();
+  }
+
+  private runString(keys: KittyKeys, payload: string, cursor: Cursor): void {
     const action = keys.get('a') ?? 't';
     if (action === 't' || action === 'T') {
-      const id = this.transmit(keys, payload);
+      let bytes: Uint8Array;
+      try {
+        bytes = decodeBase64String(payload);
+      } catch {
+        // A corrupt payload is one lost image, not a broken terminal.
+        return;
+      }
+      this.applyAction(action, keys, bytes, cursor);
+      return;
+    }
+    this.applyAction(action, keys, null, cursor);
+  }
+
+  private applyAction(
+    action: string,
+    keys: KittyKeys,
+    bytes: Uint8Array | null,
+    cursor: Cursor,
+  ): void {
+    if (action === 't' || action === 'T') {
+      if (!bytes) return;
+      const id = this.transmitBytes(keys, bytes);
       if (action === 'T' && id !== null) this.place(id, keys, cursor);
     } else if (action === 'p') {
-      const id = num(keys, 'i');
+      const id = kittyNum(keys, 'i');
       if (this.images.has(id)) this.place(id, keys, cursor);
     } else if (action === 'd') {
-      this.delete(keys);
+      this.delete(keys, cursor);
     }
   }
 
-  private transmit(keys: Keys, payload: string): number | null {
+  private transmitBytes(keys: KittyKeys, bytes: Uint8Array): number | null {
     const medium = keys.get('t') ?? 'd';
-    const format = num(keys, 'f') || 32;
+    const format = kittyNum(keys, 'f') || 32;
     if (medium !== 'd' || !SUPPORTED_FORMATS.has(format)) return null;
-    const id = num(keys, 'i') || this.nextAnonymous--;
-    let bytes: Uint8Array;
-    try {
-      bytes = decodeBase64(payload);
-    } catch {
-      // A corrupt payload is one lost image, not a broken terminal.
-      return null;
+    const id = kittyNum(keys, 'i') || this.nextAnonymous--;
+    const compressed = keys.get('o') === 'z';
+    let naturalWidth = kittyNum(keys, 's');
+    let naturalHeight = kittyNum(keys, 'v');
+    if (format === 100 && !compressed && (!naturalWidth || !naturalHeight)) {
+      const dims = readPngDimensions(bytes);
+      if (dims) {
+        naturalWidth = dims.width;
+        naturalHeight = dims.height;
+      }
     }
-    const image: StoredImage<T> = { decoded: null, bytes: bytes.length };
-    this.images.delete(id);
-    this.images.set(id, image);
-    this.evict();
-    const generation = this.generation;
-    this.decode(bytes, {
-      format,
-      width: num(keys, 's'),
-      height: num(keys, 'v'),
-      compressed: keys.get('o') === 'z',
-    }).then(
-      (decoded) => {
-        if (this.generation !== generation || this.images.get(id) !== image) return;
-        image.decoded = decoded;
-        image.bytes = decoded.width * decoded.height * 4;
-        this.evict();
-        this.onChange();
+
+    this.removeImage(id);
+    const entry: StoredImage<T> = {
+      id,
+      decoded: null,
+      decodedBytes: 0,
+      decodedTarget: null,
+      naturalWidth,
+      naturalHeight,
+      source: {
+        bytes,
+        format: { format, width: naturalWidth, height: naturalHeight, compressed },
       },
-      (error: unknown) => {
-        console.debug('Kitty graphics: image could not be decoded:', error);
-        if (this.images.get(id) === image) this.images.delete(id);
-      },
-    );
+      sourceBytes: bytes.byteLength,
+      decodingTarget: null,
+      version: 0,
+      failed: false,
+    };
+    this.images.set(id, entry);
+    this.sourceBytesTotal += entry.sourceBytes;
+    this.evictSources(id);
+
+    if (!this.demandDriven) this.requestDecode(id, 1, undefined);
+    else if (this.placementStore.isPlaced(id)) this.onChange();
     return id;
   }
 
-  private place(imageId: number, keys: Keys, cursor: Cursor): void {
-    const placementId = num(keys, 'p');
-    // Placing the same image and placement id again moves it; without an id
-    // every placement is a new one.
-    const key = placementId ? `${imageId}:${placementId}` : `${imageId}:${this.nextAnonymous--}`;
-    this.placementsByKey.delete(key);
-    this.placementsByKey.set(key, {
-      imageId,
-      col: cursor.col,
-      line: cursor.line,
-      cols: num(keys, 'c'),
-      rows: num(keys, 'r'),
-      sx: num(keys, 'x'),
-      sy: num(keys, 'y'),
-      sw: num(keys, 'w'),
-      sh: num(keys, 'h'),
-      offsetX: num(keys, 'X'),
-      offsetY: num(keys, 'Y'),
-      z: num(keys, 'z'),
-    });
-    this.onChange();
+  private place(imageId: number, keys: KittyKeys, cursor: Cursor): void {
+    if (this.placementStore.place(imageId, keys, cursor)) this.onChange();
   }
 
-  private delete(keys: Keys): void {
+  private delete(keys: KittyKeys, cursor: Cursor): void {
     const what = keys.get('d') ?? 'a';
+    const selector = what.toLowerCase();
     const free = what === what.toUpperCase();
-    const imageId = num(keys, 'i');
-    const placementId = num(keys, 'p');
-    const touched = new Set<number>();
-    for (const [key, placement] of this.placementsByKey) {
-      const matches =
-        what.toLowerCase() === 'a' ||
-        (what.toLowerCase() === 'i' &&
-          placement.imageId === imageId &&
-          (!placementId || key === `${imageId}:${placementId}`));
-      if (!matches) continue;
-      this.placementsByKey.delete(key);
-      touched.add(placement.imageId);
-    }
+    const result = this.placementStore.deleteMatching(selector, keys, cursor);
+    let changed = result.changed;
+    const { touched } = result;
+
     if (free) {
-      if (what === 'I' && !placementId) touched.add(imageId);
+      if (what === 'I' && !kittyNum(keys, 'p')) touched.add(kittyNum(keys, 'i'));
       if (what === 'A') for (const id of this.images.keys()) touched.add(id);
-      for (const id of touched) if (!this.isPlaced(id)) this.images.delete(id);
+      if (what === 'R') {
+        const minId = kittyNum(keys, 'x');
+        const maxId = kittyNum(keys, 'y');
+        for (const id of this.images.keys()) {
+          if (id >= minId && id <= maxId) touched.add(id);
+        }
+      }
+      for (const id of touched) {
+        if (!this.placementStore.isPlaced(id) && this.removeImage(id)) changed = true;
+      }
     }
-    this.onChange();
+    if (changed) this.onChange();
   }
 
-  private isPlaced(imageId: number): boolean {
-    for (const placement of this.placementsByKey.values()) {
-      if (placement.imageId === imageId) return true;
-    }
-    return false;
+  private requestDecode(id: number, priority: number, target?: DecodeTargetSize): void {
+    const entry = this.images.get(id);
+    if (!entry || entry.failed || !entry.source) return;
+    if (entry.decodingTarget && targetCovers(entry.decodingTarget, target)) return;
+    this.decodeQueue.enqueue(id, priority, target);
+    this.decodeQueue.pump((jobId, job) => this.startDecodeJob(jobId, job.target));
   }
 
-  /** Drops the oldest images nothing shows until the store fits its budget. */
-  private evict(): void {
-    let total = 0;
-    for (const image of this.images.values()) total += image.bytes;
-    for (const [id, image] of this.images) {
-      if (total <= STORAGE_LIMIT_BYTES) return;
-      if (this.isPlaced(id)) continue;
-      this.images.delete(id);
-      total -= image.bytes;
+  private startDecodeJob(id: number, target?: DecodeTargetSize): Promise<void> | null {
+    const entry = this.images.get(id);
+    if (!entry || entry.failed || !entry.source) return null;
+    if (bitmapSatisfiesTarget(entry, target)) return null;
+
+    entry.version += 1;
+    const requestedTarget = target ?? { maxWidth: Infinity, maxHeight: Infinity };
+    entry.decodingTarget = requestedTarget;
+    const version = entry.version;
+    const generation = this.generation;
+    const { bytes, format } = entry.source;
+
+    return this.decode(bytes, format, target).then(
+      (decoded) => {
+        if (
+          this.generation !== generation ||
+          this.images.get(id) !== entry ||
+          entry.version !== version
+        ) {
+          this.pins.release(decoded);
+          return;
+        }
+        entry.decodingTarget = null;
+        this.clearDecodedBitmap(entry);
+        entry.decoded = decoded;
+        entry.decodedTarget = requestedTarget;
+        entry.decodedBytes = decoded.width * decoded.height * 4;
+        if (!entry.naturalWidth || !entry.naturalHeight) {
+          entry.naturalWidth = decoded.width;
+          entry.naturalHeight = decoded.height;
+        }
+        this.decodedBytesTotal += entry.decodedBytes;
+        this.touchDecoded(id);
+        if (
+          entry.source &&
+          entry.source.format.format !== 100 &&
+          !entry.source.format.compressed &&
+          decoded.width >= entry.naturalWidth &&
+          decoded.height >= entry.naturalHeight
+        ) {
+          this.clearSource(entry);
+        }
+        this.evictDecoded(id);
+        this.onChange();
+      },
+      (error: unknown) => {
+        if (
+          this.generation === generation &&
+          this.images.get(id) === entry &&
+          entry.version === version
+        ) {
+          entry.decodingTarget = null;
+          entry.failed = true;
+          console.debug('Kitty graphics: image could not be decoded:', error);
+          if (!entry.decoded) this.removeImage(id);
+        }
+      },
+    );
+  }
+
+  private removeImage(id: number): boolean {
+    const entry = this.images.get(id);
+    if (!entry) return false;
+    entry.version += 1;
+    this.decodeQueue.delete(id);
+    this.clearDecodedBitmap(entry);
+    this.clearSource(entry);
+    this.images.delete(id);
+    return true;
+  }
+
+  private clearDecodedBitmap(entry: StoredImage<T>): void {
+    if (!entry.decoded) return;
+    this.pins.release(entry.decoded);
+    this.decodedBytesTotal = Math.max(0, this.decodedBytesTotal - entry.decodedBytes);
+    entry.decoded = null;
+    entry.decodedBytes = 0;
+    entry.decodedTarget = null;
+    this.decodedOrder.delete(entry.id);
+  }
+
+  private clearSource(entry: StoredImage<T>): void {
+    if (!entry.source) return;
+    this.sourceBytesTotal = Math.max(0, this.sourceBytesTotal - entry.sourceBytes);
+    entry.source = null;
+    entry.sourceBytes = 0;
+  }
+
+  private touchDecoded(id: number): void {
+    if (this.decodedOrder.has(id)) this.decodedOrder.delete(id);
+    this.decodedOrder.add(id);
+  }
+
+  private evictDecoded(protectedId?: number): void {
+    if (this.decodedBytesTotal <= this.maxDecodedBytes) return;
+    const placedIds = this.placementStore.placedImageIds();
+    for (const pass of [0, 1, 2]) {
+      for (const id of [...this.decodedOrder]) {
+        if (this.decodedBytesTotal <= this.maxDecodedBytes) return;
+        if (id === protectedId) continue;
+        if (pass === 0 && placedIds.has(id)) continue;
+        if (pass === 1 && this.visibleIds.has(id)) continue;
+        const entry = this.images.get(id);
+        if (!entry) {
+          this.decodedOrder.delete(id);
+          continue;
+        }
+        this.clearDecodedBitmap(entry);
+        if (!entry.source && !placedIds.has(id)) this.images.delete(id);
+      }
     }
   }
-}
 
-function num(keys: Keys, key: string): number {
-  const value = Number(keys.get(key));
-  return Number.isFinite(value) ? value : 0;
-}
-
-const nativeFromBase64 = (Uint8Array as { fromBase64?: (text: string) => Uint8Array }).fromBase64;
-
-function decodeBase64(text: string): Uint8Array {
-  // The native decoder is an order of magnitude faster than the JS loop on
-  // the multi-megabyte payloads a pane image sends.
-  if (nativeFromBase64) return nativeFromBase64(text);
-  const binary = atob(text);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-  return bytes;
+  private evictSources(protectedId?: number): void {
+    if (this.sourceBytesTotal <= this.maxSourceBytes) return;
+    const placedIds = this.placementStore.placedImageIds();
+    for (const pass of [0, 1, 2, 3]) {
+      for (const [id, entry] of [...this.images]) {
+        if (this.sourceBytesTotal <= this.maxSourceBytes) return;
+        if (id === protectedId || !entry.source) continue;
+        if (pass === 0 && placedIds.has(id)) continue;
+        if (pass === 1 && this.visibleIds.has(id)) continue;
+        if (pass === 2 && !entry.decoded) continue;
+        this.clearSource(entry);
+        if (!entry.decoded && !placedIds.has(id)) this.images.delete(id);
+      }
+    }
+  }
 }

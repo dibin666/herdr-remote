@@ -30,7 +30,11 @@ import type { hostPaletteToTheme } from './theme';
 import { writeBanner } from './banner';
 import { createTerminal } from './createTerminal';
 import { attachGestureInput } from './gestureInput';
-import { attachTerminalImages, type TerminalImages } from './images/attachTerminalImages';
+import {
+  attachTerminalImages,
+  type TerminalImageHit,
+  type TerminalImages,
+} from './images/attachTerminalImages';
 import { attachOsc52Clipboard } from './osc52Clipboard';
 import { attachLinkClickBridge } from './terminalLinks';
 import type { TouchDebugUpdate } from './touchDebug';
@@ -59,7 +63,7 @@ export interface XtermLive {
   platform?: string;
   reportShellProfile: (profile: ShellProfile) => void;
   /** A click landed on a pane image; show it big enough to read. */
-  openImagePreview: (image: ImageBitmap) => void;
+  openImagePreview: (hit: TerminalImageHit, images: TerminalImages) => void;
 }
 
 function refresh(term: Terminal | null): void {
@@ -209,12 +213,15 @@ export function useXterm({
       const field = fieldProbe.detect();
       return field && { row: field.row, startCol: field.startCol, endCol: field.endCol };
     });
-    // Herdr closed a frame whose pieces the renderer held back: draw it whole, now.
-    const syncEndDispose = screenState.onSyncEnd(() => rendererRef.current?.canvas?.flushHeld());
-    rendererRef.current = renderer;
-    const images = attachTerminalImages(term);
+    const images = attachTerminalImages(term, undefined, {
+      isSynchronizing: screenState.isSynchronizing,
+    });
     imagesRef.current = images;
-    // Writes a remote program emits on the escape path reach this clipboard.
+    const syncEndDispose = screenState.onSyncEnd(() => {
+      rendererRef.current?.canvas?.flushHeld();
+      images.flushHeld();
+    });
+    rendererRef.current = renderer;
     const osc52 = attachOsc52Clipboard(term, (text) => void copyText(text));
     container.dataset.renderer = renderer.kind;
     onRendererKind(renderer.kind);
@@ -225,14 +232,13 @@ export function useXterm({
       live.current.t('terminal.bannerSubtitle'),
     );
     initialBannerWrittenRef.current = true;
-    // Probe once the banner has been parsed, so there is something to have drawn.
     term.write('', () => void renderer.verify());
 
     if (!isTouchDevice) {
       try {
         term.focus();
       } catch {
-        // ignore
+        // Focusing a detached terminal can fail; safe to ignore.
       }
     }
 
@@ -329,6 +335,7 @@ export function useXterm({
 
     // A Ctrl/Cmd-click on a link opens here and nowhere else.
     const detachLinkClicks = attachLinkClickBridge(container, term, () => currentScaleRef.current);
+    let lastImageHit: TerminalImageHit | null = null;
     const detachGestures = attachGestureInput({
       container,
       term,
@@ -337,8 +344,15 @@ export function useXterm({
       getIsController: () => live.current.isController,
       getScale: () => currentScaleRef.current,
       getSurfaceElement: () => surfaceRef.current,
-      getImageAt: (p) => images.imageAt(p.clientX, p.clientY),
-      onImage: (image) => live.current.openImagePreview(image),
+      getImageAt: (p) => {
+        lastImageHit = images.imageEntryAt(p.clientX, p.clientY);
+        return lastImageHit?.image ?? null;
+      },
+      onImage: (image) => {
+        const hit = lastImageHit?.image === image ? lastImageHit : { imageId: 0, image };
+        lastImageHit = null;
+        live.current.openImagePreview(hit, images);
+      },
       onFocus: () => live.current.onTerminalFocus?.(),
       getTapOpensKeyboard: () => live.current.tapOpensKeyboard,
       onKeyboardOffer: () => live.current.offerKeyboard(),
